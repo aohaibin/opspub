@@ -4,8 +4,6 @@ use tauri::{
     Manager,
 };
 
-use crate::state::AppState;
-
 pub(crate) const TRAY_ID: &str = "opspub-main";
 
 pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -46,9 +44,7 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "quit" => {
-                app.state::<AppState>().terminals.close_all();
-                app.state::<AppState>().sftps.close_all();
-                app.exit(0);
+                tauri::async_runtime::spawn(crate::services::app_update::quit(app.clone()));
             }
             _ => {}
         })

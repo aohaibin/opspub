@@ -1,4 +1,5 @@
 pub mod alerts;
+pub mod app_update;
 pub mod audit;
 pub mod backup;
 pub mod batch;

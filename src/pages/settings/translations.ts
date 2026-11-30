@@ -20,7 +20,7 @@ const en: Record<string, string> = {
   "选中文本自动复制": "Copy selected text automatically", "在终端拖选文本后写入系统剪贴板。": "Copy terminal text to the clipboard after selecting it with the mouse.",
   "鼠标右键点击行为": "Right-click behavior", "弹出快捷菜单": "Open context menu", "粘贴剪贴板": "Paste from clipboard", "历史回滚缓冲区": "Scrollback buffer", "行": "lines",
   "设置分区": "Settings sections",
-  "工作区": "Workspace", "文件传输": "File Transfer", "终端": "Terminal", "智能运维": "AI Operations", "本地数据": "Local Data", "通用": "General", "AI 助手": "AI Copilot", "安全与控制": "Security & Controls", "数据与关于": "Data & About",
+  "工作区": "Workspace", "文件传输": "File Transfer", "终端": "Terminal", "智能运维": "AI Operations", "本地数据": "Local Data", "通用": "General", "AI 助手": "AI Copilot", "安全与控制": "Security & Controls", "数据与同步": "Data & Sync", "发现新版本": "New version available",
   "切换后立即生效，并保存语言偏好。": "Applies immediately and saves your language preference.",
   "明暗模式": "Color mode",
   "午夜耀石": "Midnight Obsidian", "石墨暗黑": "Graphite", "暮薇暖橙": "Amber",

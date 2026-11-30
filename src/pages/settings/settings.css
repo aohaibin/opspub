@@ -651,3 +651,106 @@
     padding: 18px;
   }
 }
+.ops-about-card {
+  display: grid;
+  gap: 16px;
+  color: var(--text-primary);
+}
+
+.ops-about-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.ops-about-logo {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: 44px;
+  block-size: 44px;
+  border: 1px solid var(--nav-active-border);
+  border-radius: 14px;
+  background: var(--nav-active-bg);
+}
+
+.ops-about-badge,
+.ops-about-nav-badge {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--nav-active-border);
+  border-radius: 999px;
+  background: var(--nav-active-bg);
+  color: var(--nav-active-text);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ops-about-nav-badge {
+  margin-inline-start: auto;
+  padding: 1px 5px;
+  font: 600 10px var(--font-mono);
+}
+
+.ops-about-fact,
+.ops-about-choices > button {
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  border-radius: 10px;
+}
+
+.ops-about-fact {
+  padding: 10px 12px;
+}
+
+.ops-about-fact dt svg {
+  color: var(--nav-active-text);
+}
+
+.ops-about-setting {
+  padding-block-start: 14px;
+  border-block-start: 1px solid var(--border);
+}
+
+.ops-about-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ops-about-choices > button {
+  padding: 6px 10px;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.ops-about-choices > button[aria-pressed="true"] {
+  background: var(--nav-active-bg);
+  border-color: var(--nav-active-border);
+  color: var(--nav-active-text);
+}
+
+.ops-about-choices > button:hover:not(:disabled),
+.ops-about-choices > button:focus-visible {
+  border-color: var(--accent);
+}
+
+.ops-about-choices > button:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.ops-about-modes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 8px;
+}
+
+.ops-about-modes > button {
+  padding: 10px 12px;
+  text-align: start;
+}

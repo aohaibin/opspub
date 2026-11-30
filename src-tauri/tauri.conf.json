@@ -29,6 +29,7 @@
   },
   "plugins": {
     "updater": {
+      "windows": { "installMode": "basicUi" },
       "endpoints": [
         "https://www.opspub.com/download/update.json",
         "https://gitee.com/aohai/opspub/raw/master/update.json"

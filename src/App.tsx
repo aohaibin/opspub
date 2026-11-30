@@ -11,6 +11,7 @@ import { getAntdTheme } from "@/theme/antdTheme";
 import { AppRouter } from "@/Router";
 import { logoUrl } from "@/lib/logo";
 import { loadSettings, useSettingsStore } from "@/store/settings";
+import { AppUpdater } from "@/components/ui/AppUpdater";
 
 function App() {
   const appTheme = useAppStore((s) => s.theme);
@@ -166,6 +167,7 @@ function App() {
             </div>
           )}
         </ErrorBoundary>
+        <AppUpdater />
         <GlobalNativeTooltip />
       </ConfigProvider>
     </StyleProvider>

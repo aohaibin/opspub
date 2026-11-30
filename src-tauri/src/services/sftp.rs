@@ -223,6 +223,10 @@ impl SftpManager {
         self.session_info.remove(&server_id);
     }
 
+    pub fn has_active_transfers(&self) -> bool {
+        !self.transfers.is_empty()
+    }
+
     pub fn close_all(&self) {
         for task in &self.transfers {
             task.value().store(true, Ordering::Release);

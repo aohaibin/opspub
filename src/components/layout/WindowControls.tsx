@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { getCurrentWindow, type Window } from "@tauri-apps/api/window";
 import { Checkbox, Modal, Radio, theme as antdTheme } from "antd";
-import { exit } from "@tauri-apps/plugin-process";
 import { Check, Copy, Minus, Minimize2, Power, Square, X } from "lucide-react";
-import { configApi } from "@/lib/api";
-import { terminalApi } from "@/lib/api/terminal";
-import { sftpApi } from "@/lib/api/sftp";
+import { configApi, updaterApi } from "@/lib/api";
 import { useSettingsStore } from "@/store";
 import { SETTINGS_KEYS } from "@/store/settings";
 import { BrandLogo } from "./BrandLogo";
@@ -42,13 +39,7 @@ export function WindowControls() {
       await windowRef.current?.hide();
       return;
     }
-    // 彻底退出前通知 Rust 端关闭所有后台 PTY；切换菜单/最小化不会走这里。
-    try {
-      await terminalApi.closeAll();
-      await sftpApi.closeAll();
-    } finally {
-      await exit(0);
-    }
+    await updaterApi.quit();
   }, []);
 
   const requestClose = useCallback(() => {

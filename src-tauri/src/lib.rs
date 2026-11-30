@@ -102,6 +102,7 @@ pub fn run() {
 
             // 注册全局状态
             app.manage(AppState::new(db, verifier));
+            app.manage(services::app_update::AppUpdateService::default());
             app.manage(services::server_import::ServerImportService::default());
             app.manage(services::server_form::ServerFormService::default());
 
@@ -173,6 +174,11 @@ pub fn run() {
             // 系统模块
             commands::system::greet,
             commands::system::get_system_info,
+            commands::app_update::check_app_update,
+            commands::app_update::download_app_update,
+            commands::app_update::install_app_update,
+            commands::app_update::discard_app_update,
+            commands::app_update::quit_app,
             // 配置模块
             commands::config::get_all_config,
             commands::config::get_config,

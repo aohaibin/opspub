@@ -58,6 +58,8 @@ import {
 } from "lucide-react";
 import { backupApi, configApi, getErrorMessage } from "@/lib/api";
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
+import { useUpdaterStore } from "@/store/updater";
+import { AboutSettings } from "./AboutSettings";
 import type { BackupStorageEndpoint, BackupStorageInput } from "@/lib/api/backup";
 import { DeviceChannelSettings, MobilePairingSettings } from "./DeviceSettings";
 import { LogoColorSettings } from "./LogoColorSettings";
@@ -103,7 +105,8 @@ const SETTINGS_PANELS = [
   { id: "terminal", label: "终端", icon: Terminal },
   { id: "ai", label: "AI 助手", icon: Sparkles },
   { id: "security", label: "安全与控制", icon: ShieldCheck },
-  { id: "data", label: "数据与关于", icon: Database },
+  { id: "data", label: "数据与同步", icon: Database },
+  { id: "about", label: "关于", icon: Info },
 ] as const;
 
 export default function SettingsPage() {
@@ -114,6 +117,7 @@ export default function SettingsPage() {
   const activePanel = SETTINGS_PANELS.find(({ id }) => id === searchParams.get("section"))
     ?? (returnToCopilot ? SETTINGS_PANELS[3] : SETTINGS_PANELS[0]);
   const settings = useSettingsStore();
+  const availableVersion = useUpdaterStore((state) => state.update?.version);
   const t = (text: string) => translateSettings(text, settings.language);
   const theme = useAppStore((state) => state.theme);
   const skin = useAppStore((state) => state.skin);
@@ -352,6 +356,9 @@ export default function SettingsPage() {
                 >
                   <Icon size={14} aria-hidden />
                   <span>{t(label)}</span>
+                  {id === "about" && availableVersion && (
+                    <em className="ops-about-nav-badge" aria-label={`${t("发现新版本")} v${availableVersion}`}>NEW</em>
+                  )}
                 </button>
               ))}
           </div>
@@ -539,7 +546,10 @@ export default function SettingsPage() {
         <SettingCard id="device-channel" icon={<RadioIcon size={15} />} title="设备通道" desc="让配对过的手机连回这台电脑，进行审批、应急锁定、AI 对话和知识库查询。">
           <DeviceChannelSettings />
         </SettingCard>
+        </>}
 
+        {activePanel.id === "about" && <>
+        <AboutSettings />
         <SettingCard id="legal" icon={<FileText size={15} />} title="法律声明与隐私保障" desc="全量数据优先驻留本地，未经授权不向外部发送敏感信息。" hideHeader>
           <LegalNotice />
         </SettingCard>

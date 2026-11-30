@@ -1,179 +1,63 @@
-import { useEffect, useRef, useState } from "react";
-import { Modal, Button, Progress, Space } from "antd";
-import { CheckCircleOutlined, DownloadOutlined, SyncOutlined } from "@ant-design/icons";
-import type { Update } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
-import { getErrorMessage } from "@/lib/api";
+import { Button, Modal, Progress } from "antd";
+import { Download, RefreshCw } from "lucide-react";
 import { formatReleaseDate, parseReleaseNotes } from "@/lib/release-notes.mjs";
+import { useSettingsStore } from "@/store/settings";
+import { percentDownloaded, useUpdaterStore } from "@/store/updater";
 
-type UpdateStatus = "found" | "downloading" | "downloaded";
-
-interface UpdateModalProps {
-  open: boolean;
-  onClose: () => void;
-  update: Update | null;
-  currentVersion?: string;
-  autoDownload?: boolean;
-  onProgress?: (progress: number) => void;
-  onStatusChange?: (status: UpdateStatus) => void;
-}
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-export function UpdateModal({
-  open,
-  onClose,
-  update,
-  currentVersion,
-  autoDownload = false,
-  onProgress,
-  onStatusChange,
-}: UpdateModalProps) {
-  const [status, setStatus] = useState<UpdateStatus>("found");
-  const [progress, setProgress] = useState(0);
-  const [downloadedSize, setDownloadedSize] = useState(0);
-  const [totalSize, setTotalSize] = useState(0);
-  const totalSizeRef = useRef(0);
-  const autoStartedRef = useRef<string | null>(null);
-
-  function changeStatus(next: UpdateStatus) {
-    setStatus(next);
-    onStatusChange?.(next);
-  }
-
-  useEffect(() => {
-    if (!update) return;
-    changeStatus("found");
-    setProgress(0);
-    setDownloadedSize(0);
-    setTotalSize(0);
-    totalSizeRef.current = 0;
-    autoStartedRef.current = null;
-    onProgress?.(0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [update?.version]);
-
-  async function handleInstall() {
-    if (!update) return;
-
-    if (status === "downloading") return;
-    changeStatus("downloading");
-    setProgress(0);
-    setDownloadedSize(0);
-    setTotalSize(0);
-    totalSizeRef.current = 0;
-    onProgress?.(0);
-
-    try {
-      await update.downloadAndInstall((event) => {
-        if (event.event === "Started") {
-          const contentLength = event.data.contentLength ?? 0;
-          totalSizeRef.current = contentLength;
-          setTotalSize(contentLength);
-        } else if (event.event === "Progress") {
-          setDownloadedSize((previous) => {
-            const newSize = previous + event.data.chunkLength;
-            const nextProgress = totalSizeRef.current > 0
-              ? Math.min(100, Math.round((newSize / totalSizeRef.current) * 100))
-              : 0;
-            setProgress(nextProgress);
-            onProgress?.(nextProgress);
-            return newSize;
-          });
-        } else if (event.event === "Finished") {
-          setProgress(100);
-          onProgress?.(100);
-        }
-      });
-
-      changeStatus("downloaded");
-      setProgress(100);
-      onProgress?.(100);
-    } catch (error) {
-      changeStatus("found");
-      onProgress?.(0);
-      Modal.error({ title: "更新失败", content: getErrorMessage(error) });
-    }
-  }
-
-  useEffect(() => {
-    if (!open || !update || !autoDownload || autoStartedRef.current === update.version) return;
-    autoStartedRef.current = update.version;
-    void handleInstall();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, update, autoDownload]);
-
-  async function handleRelaunch() {
-    await relaunch();
-  }
-
-  function handleClose() {
-    if (status === "downloading") return;
-    if (status !== "downloaded") {
-      changeStatus("found");
-      setProgress(0);
-      setDownloadedSize(0);
-      setTotalSize(0);
-      onProgress?.(0);
-    }
-    onClose();
-  }
-
-  const releaseDate = formatReleaseDate(update?.date);
-  const releaseNotes = parseReleaseNotes(update?.body);
+export function UpdateModal() {
+  const { update, status, progress, error, info, preferences, modalOpen, setModalOpen, download, install } = useUpdaterStore();
+  const english = useSettingsStore((state) => state.language) === "en-US";
+  const copy = (zh: string, en: string) => english ? en : zh;
+  if (!update) return null;
+  const progressPercent = status === "ready" || status === "installing" ? 100 : percentDownloaded(progress);
+  const releaseNotes = update.body ? parseReleaseNotes(update.body) : [];
+  const busy = status === "installing";
 
   return (
     <Modal
-      title={<span className="flex items-center gap-2 text-[15px] font-semibold"><DownloadOutlined style={{ color: "var(--success)" }} />OpsPub 软件更新</span>}
-      open={open}
+      title={copy("OpsPub 软件更新", "OpsPub Software Update")}
+      open={modalOpen}
       width={540}
-      onCancel={handleClose}
-      closable={status !== "downloading"}
-      maskClosable={status !== "downloading"}
-      footer={
-        status === "found" ? (
-          <Space>
-            <Button onClick={handleClose}>稍后</Button>
-            <Button type="primary" icon={<DownloadOutlined />} onClick={() => void handleInstall()}>
-              下载并安装
-            </Button>
-          </Space>
-        ) : status === "downloaded" ? (
-          <Button type="primary" icon={<SyncOutlined />} onClick={() => void handleRelaunch()}>
-            立即安装并重启
+      centered
+      onCancel={() => setModalOpen(false)}
+      closable={!busy}
+      keyboard={!busy}
+      mask={{ closable: !busy }}
+      footer={<>
+        <Button disabled={busy} onClick={() => setModalOpen(false)}>{copy("稍后", "Later")}</Button>
+        {status === "available" && <Button type="primary" icon={<Download size={14} />} onClick={() => void download()}>{copy("下载更新", "Download update")}</Button>}
+        {(status === "ready" || status === "installing") && (
+          <Button type="primary" icon={<RefreshCw size={14} />} loading={busy} onClick={() => void install()}>
+            {preferences.downloadMode === "auto_quiet" ? copy("立即安装", "Install now") : copy("安装并重启", "Install and restart")}
           </Button>
-        ) : null
-      }
+        )}
+      </>}
     >
-      {update && (
-        <div className="space-y-4 text-[13px]">
-          <div className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--surface-950)] px-4 py-3">
-            <div><div className="text-[12px] text-[var(--text-muted)]">当前运行版本</div><div className="mt-1 font-mono text-base font-bold">v{currentVersion ?? "-"}</div></div>
-            <span className="text-[var(--text-muted)]">→</span>
-            <div className="text-right"><div className="text-[12px] text-[var(--text-muted)]">发现最新版本</div><div className="mt-1 flex items-center justify-end gap-2 font-mono text-base font-bold text-[var(--success)]">v{update.version}<span className="rounded border border-[var(--brand-500)]/40 bg-[var(--brand-500)]/10 px-1.5 py-0.5 text-[10px] text-[var(--brand-400)]">NEW</span></div></div>
-          </div>
-          <div className="rounded-xl border border-[var(--success)]/30 bg-[var(--success)]/5 p-4">
-            <div className="flex items-center justify-between"><span className="flex items-center gap-2 font-medium">{status === "downloading" ? <SyncOutlined spin /> : <CheckCircleOutlined style={{ color: "var(--success)" }} />}{status === "found" && "发现新版本，可开始下载"}{status === "downloading" && "正在下载更新包"}{status === "downloaded" && "更新包已下载完毕，随时可安装"}</span><span className="font-mono font-bold text-[var(--success)]">{progress}%</span></div>
-            <Progress percent={progress} showInfo={false} strokeColor="var(--success)" trailColor="var(--border)" className="mb-1 mt-2" />
-            <div className="flex justify-between font-mono text-[11px] text-[var(--text-muted)]"><span>{totalSize > 0 ? `${formatSize(downloadedSize)} / ${formatSize(totalSize)}` : status === "found" ? "等待下载" : "正在准备下载"}</span><span>官方稳定源</span></div>
-          </div>
-          <div>
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 font-semibold">
-              <span>v{update.version} 更新内容</span>
-              <span className="text-[11px] font-normal text-[var(--text-muted)]">发布时间：{releaseDate}</span>
-            </div>
-            <div className="max-h-48 overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface-950)] p-3.5 text-[13px] leading-6 text-[var(--text-secondary)]">
-              <ol className="m-0 list-decimal space-y-2 pl-5">
-                {releaseNotes.map((note, index) => <li key={`${index}:${note}`}>{note}</li>)}
-              </ol>
-            </div>
-          </div>
+      <div className="space-y-4 text-sm">
+        <div className="flex items-center justify-between rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] px-4 py-3">
+          <div><div className="text-xs text-[var(--text-muted)]">{copy("当前版本", "Current version")}</div><div className="font-mono font-bold">{info ? `v${info.appVersion}` : "—"}</div></div>
+          <span aria-hidden>→</span>
+          <div className="text-right"><div className="text-xs text-[var(--text-muted)]">{copy("新版本", "New version")}</div><div className="font-mono font-bold text-[var(--success)]">v{update.version}</div></div>
         </div>
-      )}
+        <div aria-live="polite">
+          {status === "downloading" && copy("正在下载并验证更新", "Downloading and verifying the update")}
+          {status === "ready" && copy("更新包已验证，可以安装", "The update has been verified and is ready to install")}
+          {status === "installing" && copy("正在启动安装程序", "Starting the installer")}
+          {status !== "available" && <Progress percent={progressPercent} status={status === "downloading" ? "active" : undefined} />}
+          {error && <p role="alert" className="text-[var(--warning)]">{error}</p>}
+        </div>
+        <div>
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-semibold">
+            <span>{copy("更新内容", "Release notes")}</span>
+            {update.date && <span className="text-xs font-normal text-[var(--text-muted)]">{formatReleaseDate(update.date)}</span>}
+          </div>
+          {releaseNotes.length > 0 ? (
+            <ol className="max-h-48 list-decimal space-y-2 overflow-y-auto rounded-xl border border-[var(--border)] p-3.5 pl-8 leading-6 text-[var(--text-secondary)]">
+              {releaseNotes.map((note, index) => <li key={`${index}:${note}`}>{note}</li>)}
+            </ol>
+          ) : <p className="text-xs text-[var(--text-muted)]">{copy("这个版本暂无更新说明。", "Release notes are unavailable for this version.")}</p>}
+        </div>
+      </div>
     </Modal>
   );
 }

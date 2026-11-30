@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Button, Drawer, Input, Tabs, Tag } from "antd";
-import { Code2, Eye, FileCode2, LockKeyhole, Pencil, Save } from "lucide-react";
+import { Button, Drawer, Input, Select, Tabs, Tag } from "antd";
+import { Code2, Eye, FileCode2, FolderPlus, LockKeyhole, Pencil, Save } from "lucide-react";
 import type { ChatSkill } from "@/lib/copilot-skills";
 
 export const DEFAULT_SKILL_BODY = "## 操作步骤\n\n1. 先收集只读信息并确认影响范围。\n2. 根据结果给出可回滚的处理建议。\n3. 涉及变更时，说明审批和验证要求。\n\n## 注意事项\n\n- 不要把敏感信息写入输出。\n- 高危操作必须经过人工审批。";
@@ -8,6 +8,16 @@ export const DEFAULT_SKILL_BODY = "## 操作步骤\n\n1. 先收集只读信息�
 export type SkillPanel = {
   mode: "detail" | "edit" | "create";
   skill: ChatSkill;
+};
+
+type SkillDrawerProps = {
+  panel: SkillPanel | null;
+  saving: boolean;
+  categories: string[];
+  onCreateCategory: () => void;
+  onClose: () => void;
+  onEdit: (skill: ChatSkill) => void;
+  onSave: (skill: ChatSkill) => void;
 };
 
 function splitValues(value: string) {
@@ -21,6 +31,7 @@ export function skillHeader(skill: ChatSkill) {
     `name: ${JSON.stringify(skill.name)}`,
     `description: ${JSON.stringify(skill.description)}`,
     `triggers: ${JSON.stringify(skill.triggers)}`,
+    `category: ${JSON.stringify(skill.category ?? "我的自定义")}`,
   ];
   if (skill.dangerous.length) {
     fields.push("dangerous_commands:", ...skill.dangerous.map((command) => `  - ${JSON.stringify(command)}`));
@@ -34,6 +45,8 @@ function SkillDetails({ skill, preview = false }: { skill: ChatSkill; preview?: 
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-4 gap-y-3 m-0">
         <dt className="text-[var(--text-secondary)]">描述</dt>
         <dd className="m-0">{skill.description || "尚未填写"}</dd>
+        <dt className="text-[var(--text-secondary)]">所属分类</dt>
+        <dd className="m-0"><Tag className="m-0" color="purple">{skill.category ?? "我的自定义"}</Tag></dd>
         <dt className="text-[var(--text-secondary)]">触发词</dt>
         <dd className="m-0 flex flex-wrap gap-1.5">
           {skill.triggers.length ? [...new Set(skill.triggers)].map((trigger) => (
@@ -55,19 +68,23 @@ function SkillDetails({ skill, preview = false }: { skill: ChatSkill; preview?: 
   );
 }
 
-function SkillEditor({ initial, saving, onSave }: {
+function SkillEditor({ initial, saving, categories, onCreateCategory, onSave }: {
   initial: ChatSkill;
   saving: boolean;
+  categories: string[];
+  onCreateCategory: () => void;
   onSave: (skill: ChatSkill) => void;
 }) {
   const [name, setName] = useState(initial.name);
   const [description, setDescription] = useState(initial.description);
+  const [category, setCategory] = useState(initial.category ?? "我的自定义");
   // 保留输入原文，避免键入分隔符后立即被 trim 移除。
   const [triggerText, setTriggerText] = useState(initial.triggers.join(", "));
   const [dangerousText, setDangerousText] = useState(initial.dangerous.join(", "));
   const [content, setContent] = useState(initial.content);
   const draft = {
     ...initial,
+    category,
     name: name.trim(),
     description: description.trim(),
     triggers: splitValues(triggerText),
@@ -99,6 +116,13 @@ function SkillEditor({ initial, saving, onSave }: {
                   <label className="block text-sm">一句话描述 <span className="text-[var(--danger)]">*</span>
                     <Input className="mt-1.5" value={description} aria-required="true" placeholder="技能解决什么问题"
                       onChange={(event) => setDescription(event.target.value)} />
+                  </label>
+                  <label className="block text-sm">所属分类 <span className="text-[var(--danger)]">*</span>
+                    <div className="mt-1.5 flex gap-2">
+                      <Select className="min-w-0 flex-1" value={category} onChange={setCategory}
+                        options={categories.map((item) => ({ value: item, label: item }))} />
+                      <Button htmlType="button" type="default" icon={<FolderPlus size={14} />} onClick={onCreateCategory}>新建分类</Button>
+                    </div>
                   </label>
                   <label className="block text-sm">触发词（逗号分隔） <span className="text-[var(--danger)]">*</span>
                     <Input className="mt-1.5" value={triggerText} aria-required="true" placeholder="redis, cluster, 集群"
@@ -137,13 +161,7 @@ function SkillEditor({ initial, saving, onSave }: {
   );
 }
 
-export function SkillDrawer({ panel, saving, onClose, onEdit, onSave }: {
-  panel: SkillPanel | null;
-  saving: boolean;
-  onClose: () => void;
-  onEdit: (skill: ChatSkill) => void;
-  onSave: (skill: ChatSkill) => void;
-}) {
+export function SkillDrawer({ panel, saving, categories, onCreateCategory, onClose, onEdit, onSave }: SkillDrawerProps) {
   const detail = panel?.mode === "detail";
   const skill = panel?.skill;
   return (
@@ -177,7 +195,7 @@ export function SkillDrawer({ panel, saving, onClose, onEdit, onSave }: {
     >
       {skill && (detail
         ? <div className="custom-scrollbar h-full overflow-y-auto p-5"><SkillDetails skill={skill} /></div>
-        : <SkillEditor key={skill.id} initial={skill} saving={saving} onSave={onSave} />)}
+        : <SkillEditor key={skill.id} initial={skill} saving={saving} categories={categories} onCreateCategory={onCreateCategory} onSave={onSave} />)}
     </Drawer>
   );
 }

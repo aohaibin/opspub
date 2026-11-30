@@ -2,6 +2,7 @@ export interface ChatSkill {
   id: string;
   name: string;
   source: "builtin" | "user";
+  category?: string;
   description: string;
   triggers: string[];
   dangerous: string[];
@@ -57,6 +58,30 @@ function parseDangerousCommands(content: string): string[] {
     .filter(Boolean);
 }
 
+export const DEFAULT_SKILL_CATEGORIES = [
+  "系统与安全",
+  "网站与证书",
+  "数据库与缓存",
+  "容器与中间件",
+  "网络与传输",
+  "部署与监控",
+  "我的自定义",
+] as const;
+
+export function inferSkillCategory(name: string, description: string, triggers: string[], source: ChatSkill["source"]): string {
+  const value = `${name} ${description} ${triggers.join(" ")}`.toLowerCase();
+  const rules: Array<[string, string[]]> = [
+    ["数据库与缓存", ["mysql", "postgres", "pgsql", "redis", "mongodb", "slow", "deadlock", "主从", "缓存", "数据库", "索引"]],
+    ["网站与证书", ["nginx", "haproxy", "keepalived", "ssl", "cert", "https", "证书", "域名", "反向代理", "502", "504"]],
+    ["容器与中间件", ["docker", "k8s", "pod", "kubernetes", "elasticsearch", "kafka", "rabbitmq", "minio", "容器", "队列"]],
+    ["网络与传输", ["tcp", "dns", "wireguard", "vpn", "rsync", "网络", "同步", "抓包"]],
+    ["部署与监控", ["deploy", "opspub", "ruoyi", "zabbix", "prometheus", "grafana", "发布", "部署", "监控", "告警"]],
+    ["系统与安全", ["ssh", "selinux", "systemd", "iptables", "ufw", "disk", "inode", "oom", "cron", "logrotate", "swap", "sysctl", "安全", "防火墙", "内核"]],
+  ];
+  const match = rules.find(([, keywords]) => keywords.some((keyword) => value.includes(keyword)));
+  return match?.[0] ?? (source === "user" ? "我的自定义" : "系统与安全");
+}
+
 export function parseBuiltinSkills(index: string): ChatSkill[] {
   const headings = [...index.matchAll(/^## (\d+)\. `([^`]+)`[^\r\n]*$/gm)];
   return headings.flatMap((heading, position) => {
@@ -71,7 +96,7 @@ export function parseBuiltinSkills(index: string): ChatSkill[] {
     const toolHints = skillToolHints(heading[2], triggers);
     const body = BUILTIN_BODIES[`../../docs/skills/${heading[2]}.md`];
     const content = body ?? builtinSkillGuide(heading[2], description, toolHints);
-    return [{ id: `builtin-${heading[2]}`, name: heading[2], source: "builtin" as const, description, triggers, dangerous: parseDangerousCommands(content), content, toolHints }];
+    return [{ id: `builtin-${heading[2]}`, name: heading[2], source: "builtin" as const, category: inferSkillCategory(heading[2], description, triggers, "builtin"), description, triggers, dangerous: parseDangerousCommands(content), content, toolHints }];
   });
 }
 
@@ -85,7 +110,9 @@ export function parseUserSkills(stored: string | null): ChatSkill[] {
       if (skill.source !== "user" || typeof skill.id !== "string" || typeof skill.name !== "string" || !skill.name.trim()) return [];
       const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string" && !!entry.trim()) : [];
       const triggers = strings(skill.triggers);
-      return [{ ...skill, id: skill.id, name: skill.name, source: "user" as const, description: typeof skill.description === "string" ? skill.description : "", content: typeof skill.content === "string" ? skill.content : "", triggers, dangerous: strings(skill.dangerous), toolHints: Array.isArray(skill.toolHints) ? strings(skill.toolHints) : skillToolHints(skill.name, triggers) }];
+      const description = typeof skill.description === "string" ? skill.description : "";
+      const category = typeof skill.category === "string" && skill.category.trim() ? skill.category.trim() : inferSkillCategory(skill.name, description, triggers, "user");
+      return [{ ...skill, id: skill.id, name: skill.name, source: "user" as const, category, description, content: typeof skill.content === "string" ? skill.content : "", triggers, dangerous: strings(skill.dangerous), toolHints: Array.isArray(skill.toolHints) ? strings(skill.toolHints) : skillToolHints(skill.name, triggers) }];
     });
   } catch {
     return [];
@@ -125,7 +152,7 @@ export function chatSkillContext(skills: ChatSkill[]): string {
   return context;
 }
 
-export function skillDocument(skill: Pick<ChatSkill, "name" | "description" | "triggers" | "content">): string {
+export function skillDocument(skill: Pick<ChatSkill, "name" | "description" | "triggers" | "content" | "category">): string {
   // JSON 引号也是合法的 YAML 字符串，避免描述中的冒号或换行破坏 frontmatter。
-  return `---\nname: ${JSON.stringify(skill.name)}\ndescription: ${JSON.stringify(`${skill.description}\n\n触发词：${skill.triggers.join("、")}`)}\ntriggers: ${JSON.stringify(skill.triggers)}\n---\n\n# ${skill.name}\n\n${skill.content}\n`;
+  return `---\nname: ${JSON.stringify(skill.name)}\ndescription: ${JSON.stringify(`${skill.description}\n\n触发词：${skill.triggers.join("、")}`)}\ntriggers: ${JSON.stringify(skill.triggers)}\ncategory: ${JSON.stringify(skill.category ?? "我的自定义")}\n---\n\n# ${skill.name}\n\n${skill.content}\n`;
 }

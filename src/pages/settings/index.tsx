@@ -91,8 +91,7 @@ type SettingsSection =
   | "mobile-pairing"
   | "device-channel"
   | "legal"
-  | "community"
-  | "apps";
+  | "community";
 
 const SETTINGS_PANELS = [
   { id: "general", label: "通用", icon: AppWindow },
@@ -556,16 +555,12 @@ export default function SettingsPage() {
           <CommunitySettings />
         </SettingCard>
 
-          <SettingCard id="apps" icon={<Sparkles size={15} />} title="推荐应用" desc="与 OpsPub 配合使用的终端、编辑器和安全工具。">
-            <div className="grid gap-2 sm:grid-cols-3"><AppTile name="Windows Terminal" desc="终端会话" /><AppTile name="VS Code" desc="配置与脚本" /><AppTile name="1Password" desc="凭据托管" /></div>
-          </SettingCard>
         </>}
         </div>
       </div>
     </>
   );
 }
-
 function SettingCard({ id, icon, title, desc, children, hideHeader = false }: { id: SettingsSection; icon: ReactNode; title: string; desc: string; children: ReactNode; hideHeader?: boolean }) {
   const language = useSettingsStore((state) => state.language);
   const label = translateSettings(title, language);
@@ -1069,7 +1064,6 @@ function SftpSettings({ disabled }: { disabled: boolean }) {
     </SettingCard>
   </>;
 }
-
 interface ModelDraft {
   id?: string;
   name: string;
@@ -1743,9 +1737,4 @@ function LegalNotice() {
       </div>
     </Modal>
   </>;
-}
-
-function AppTile({ name, desc }: { name: string; desc: string }) {
-  const language = useSettingsStore((state) => state.language);
-  return <div className="rounded-lg border border-[var(--border)] bg-surface-900/60 p-3"><div className="text-sm font-semibold text-[var(--text-primary)]">{translateSettings(name, language)}</div><div className="mt-1 text-xs text-[var(--text-secondary)]">{translateSettings(desc, language)}</div></div>;
 }

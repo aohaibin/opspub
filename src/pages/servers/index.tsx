@@ -870,7 +870,7 @@ export default function ServersPage() {
         </div>
 
         <div className="ops-server-actions ops-asset-header-actions">
-          <Tooltip title="Windows 服务器？点这里获取准备脚本（开通 SSH / 装 Chocolatey）" placement="bottom" styles={{ container: { padding: "10px 12px", borderRadius: 12, fontSize: 12, textAlign: "center", border: "1px solid var(--border)" } }}>
+          <Tooltip title="Windows 服务器？点这里获取准备脚本（开通 SSH / 装 Chocolatey）" placement="bottom" styles={{ container: { padding: "10px 12px", borderRadius: 12, fontSize: `calc(12px * var(--ui-font-scale, 1))`, textAlign: "center", border: "1px solid var(--border)" } }}>
           <Button
             icon={<Monitor size={14} style={{ color: "var(--info)" }} />}
             onClick={() => setWindowsGuideOpen(true)}

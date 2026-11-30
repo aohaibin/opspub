@@ -90,7 +90,7 @@ export function McpAiUnlockModal() {
         <Button key="cancel" disabled={saving} onClick={close}>暂不开启</Button>,
         <Button key="unlock" type="primary" loading={saving} onClick={() => void unlock()} icon={<Unlock size={16} />}>确认开启</Button>,
       ]}
-      styles={{ body: { fontSize: 15, lineHeight: 1.8, paddingTop: 12 } }}
+      styles={{ body: { fontSize: `calc(15px * var(--ui-font-scale, 1))`, lineHeight: 1.8, paddingTop: 12 } }}
     >
       <div className="flex flex-col gap-4" style={{ color: "var(--text-secondary)" }}>
         <p style={{ margin: 0 }}>外部 MCP 客户端正在请求操作服务器，当前 AI 操作总开关处于锁定状态。</p>

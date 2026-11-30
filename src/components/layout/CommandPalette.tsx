@@ -105,7 +105,7 @@ export function CommandPalette() {
             outline: "none",
             background: "transparent",
             color: "var(--text-primary)",
-            fontSize: 13,
+            fontSize: `calc(13px * var(--ui-font-scale, 1))`,
           }}
         />
         <kbd
@@ -115,7 +115,7 @@ export function CommandPalette() {
             background: "var(--surface-950)",
             border: "1px solid var(--border)",
             fontFamily: "var(--font-mono)",
-            fontSize: 10,
+            fontSize: `max(12px, calc(10px * var(--ui-font-scale, 1)))`,
             color: "var(--text-muted)",
           }}
         >
@@ -125,7 +125,7 @@ export function CommandPalette() {
 
       <div className="custom-scrollbar" style={{ maxHeight: 360, overflowY: "auto", padding: 8 }}>
         {results.length === 0 ? (
-          <div style={{ padding: "28px 0", textAlign: "center", fontSize: 12, color: "var(--text-muted)" }}>
+          <div style={{ padding: "28px 0", textAlign: "center", fontSize: `calc(12px * var(--ui-font-scale, 1))`, color: "var(--text-muted)" }}>
             没有匹配的模块
           </div>
         ) : (
@@ -153,13 +153,13 @@ export function CommandPalette() {
                 <span style={{ flex: 1, minWidth: 0 }}>
                   <span
                     className="block truncate"
-                    style={{ fontSize: 13, color: "var(--text-primary)" }}
+                    style={{ fontSize: `calc(13px * var(--ui-font-scale, 1))`, color: "var(--text-primary)" }}
                   >
                     {m.title}
                   </span>
                   <span
                     className="block truncate"
-                    style={{ fontSize: 11, color: "var(--text-muted)" }}
+                    style={{ fontSize: `max(12px, calc(11px * var(--ui-font-scale, 1)))`, color: "var(--text-muted)" }}
                   >
                     {m.subtitle || m.desc}
                   </span>
@@ -171,7 +171,7 @@ export function CommandPalette() {
                       padding: "1px 6px",
                       borderRadius: 4,
                       border: "1px solid var(--border)",
-                      fontSize: 10,
+                      fontSize: `max(12px, calc(10px * var(--ui-font-scale, 1)))`,
                       color: "var(--text-muted)",
                     }}
                   >
@@ -209,7 +209,7 @@ export function CommandPaletteButton() {
           background: "var(--surface-950)",
           border: "1px solid var(--border)",
           fontFamily: "var(--font-mono)",
-          fontSize: 10,
+          fontSize: `max(12px, calc(10px * var(--ui-font-scale, 1)))`,
           fontWeight: 600,
           color: "var(--text-muted)",
         }}

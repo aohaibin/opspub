@@ -79,20 +79,22 @@ function App() {
   useLayoutEffect(() => {
     const root = document.documentElement;
     const scale = uiFontSize / 14;
-    const font = (value: number) => `${Math.max(10, Math.round(value * scale))}px`;
+    // 原型将辅助文字的可读下限设为 12px，避免 8/9/10px 标签在桌面窗口中失去辨识度。
+    const font = (value: number) => `${Math.max(12, Math.round(value * scale))}px`;
     root.style.setProperty("--font-size", `${uiFontSize}px`);
     root.style.setProperty("--font-size-sm", font(12));
     root.style.setProperty("--font-size-lg", font(14));
     root.style.setProperty("--ui-base-font-size", `${uiFontSize}px`);
     root.style.setProperty("--ui-font-scale", scale.toFixed(3));
-    root.style.setProperty("--font-ui", uiFontFamily === "rounded"
-      ? 'var(--font-rounded-ui)'
+    const fontStack = uiFontFamily === "rounded"
+      ? '"YouYuan", "幼圆", "Yuanti SC", "Hiragino Maru Gothic ProN", "Microsoft YaHei UI", sans-serif'
       : uiFontFamily === "inter"
         ? 'Inter, "Microsoft YaHei UI", sans-serif'
-        : '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", sans-serif');
+        : '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", sans-serif';
+    root.style.setProperty("--font-ui", fontStack);
+    root.style.setProperty("--font-sans", fontStack);
 
-    // 页面中仍有少量 Tailwind 固定字号，按原型的整数像素阶梯同步覆盖，
-    // 终端输出区域继续由终端专属字号设置控制。
+    // Tailwind 工具类继续按原型字号阶梯调整。固定像素字号由 CSS 规则引用同一比例变量。
     let styleTag = document.getElementById("dynamic-ui-font-scale-style");
     if (!styleTag) {
       styleTag = document.createElement("style");
@@ -116,6 +118,27 @@ function App() {
       #root .text-\\[11px\\],
       #root .header-tool-tooltip {
         font-size: ${font(12)} !important;
+      }
+      #root .text-\\[12px\\] {
+        font-size: ${font(13)} !important;
+      }
+      #root .text-\\[13px\\] {
+        font-size: ${font(14)} !important;
+      }
+      #root .text-\\[14px\\] {
+        font-size: ${font(15)} !important;
+      }
+      #root .text-\\[15px\\] {
+        font-size: ${font(16)} !important;
+      }
+      #root .text-\\[16px\\] {
+        font-size: ${font(17)} !important;
+      }
+      #root .text-\\[18px\\] {
+        font-size: ${font(18)} !important;
+      }
+      #root .text-\\[20px\\] {
+        font-size: ${font(20)} !important;
       }
       #root .text-xs {
         font-size: ${font(13)} !important;
@@ -144,10 +167,14 @@ function App() {
     };
   }, [uiFontSize, uiFontFamily]);
 
-  const antdTheme = useMemo(
-    () => getAntdTheme(resolved, skin, uiFontSize),
-    [resolved, skin, uiFontSize]
-  );
+  const antdTheme = useMemo(() => {
+    const fontFamily = uiFontFamily === "rounded"
+      ? '"YouYuan", "幼圆", "Yuanti SC", "Hiragino Maru Gothic ProN", "Microsoft YaHei UI", sans-serif'
+      : uiFontFamily === "inter"
+        ? 'Inter, "Microsoft YaHei UI", sans-serif'
+        : '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", sans-serif';
+    return getAntdTheme(resolved, skin, uiFontSize, fontFamily);
+  }, [resolved, skin, uiFontSize, uiFontFamily]);
 
   return (
     // StyleProvider layer：把 antd 运行时注入的样式装进 @layer antd。
@@ -161,7 +188,7 @@ function App() {
           ) : (
             <div
               className="flex h-full items-center justify-center"
-              style={{ color: "var(--text-secondary)", fontSize: 13 }}
+              style={{ color: "var(--text-secondary)", fontSize: `calc(13px * var(--ui-font-scale, 1))` }}
             >
               正在恢复 SSH 凭据…
             </div>

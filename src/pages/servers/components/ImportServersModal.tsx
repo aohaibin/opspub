@@ -101,13 +101,13 @@ export function ImportServersModal({ source, open, onCancel, onImported }: Props
   return <Modal open={open} centered width={700} title={<span className="flex items-center gap-2.5 text-sm font-bold"><Icon size={17} />{title}</span>}
     onCancel={() => { if (!importing) onCancel(); }} maskClosable={false} keyboard={!importing} closable={!importing} styles={serverSetupStyles}
     footer={<div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3" style={{ textAlign: "left" }}>
-      {source !== "ssh_config" ? <div className="flex flex-wrap items-center gap-2" style={{ color: "var(--text-secondary)", fontSize: 13 }}>
+      {source !== "ssh_config" ? <div className="flex flex-wrap items-center gap-2" style={{ color: "var(--text-secondary)", fontSize: `calc(13px * var(--ui-font-scale, 1))` }}>
         <span className="whitespace-nowrap">导入后的 AI 档位</span><ImportPolicySelect value={policy} disabled={importing} onChange={setPolicy} />
         <Tooltip title="导入后可在服务器列表调整 AI 权限；RDP 条目始终禁用 AI"><button type="button" aria-label="AI 档位说明" className="flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"><HelpCircle size={15} /></button></Tooltip>
       </div> : <span className="text-xs" style={{ color: "var(--text-muted)" }}>已选 {selected.length} / 可导入 {available.length}</span>}
       <div className="flex gap-2"><Button disabled={importing} onClick={onCancel}>取消</Button><Button type="primary" disabled={!preview || !selected.length || loading} loading={importing} onClick={() => void submit()}>导入 {selected.length} 台</Button></div>
     </div>}>
-    <div className="flex flex-col gap-4" style={source !== "ssh_config" ? { fontSize: 14 } : undefined}>
+    <div className="flex flex-col gap-4" style={source !== "ssh_config" ? { fontSize: `calc(14px * var(--ui-font-scale, 1))` } : undefined}>
       <p style={{ color: "var(--text-secondary)", margin: 0 }}>{description}</p>
       {source === "ssh_config" && <div className="space-y-2"><div style={{ color: "var(--text-secondary)" }}>默认认证方式</div>
         <Radio.Group value={auth} disabled={importing} onChange={e => setAuth(e.target.value)} className="grid grid-cols-1 gap-y-2 sm:grid-cols-2">

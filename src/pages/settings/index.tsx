@@ -11,7 +11,6 @@ import {
   AppWindow,
   Archive,
   AlertCircle,
-  Bot,
   Check,
   ClipboardList,
   CircleHelp,
@@ -19,7 +18,6 @@ import {
   Database,
   ExternalLink,
   FileText,
-  FileCheck,
   Download,
   Cloud,
   Database as DatabaseIcon,
@@ -27,7 +25,6 @@ import {
   HardDrive,
   Info,
   KeyRound,
-  Layers,
   Lock,
   MessageSquare,
   Minus,
@@ -41,10 +38,8 @@ import {
   Upload,
   Power,
   ShieldCheck,
-  Shield,
   Smartphone,
   Sparkles,
-  Scale,
   Terminal,
   User,
   Users,
@@ -397,8 +392,8 @@ export default function SettingsPage() {
           <p className="mt-3 text-xs leading-relaxed text-[var(--text-secondary)]">{t("关闭后仍可保持后台服务与连接会话，双击托盘图标可以重新打开主窗口。")}</p>
         </SettingCard>
 
-        <SettingCard id="window-config" icon={<LayoutTemplate size={15} />} title="窗口配置" desc="自定义窗口、终端、SFTP 与侧边栏中已有工具的显示、顺序和停靠位置。">
-          <WindowConfigurationSettings disabled={settingsLoading} />
+        <SettingCard id="window-config" icon={<LayoutTemplate size={15} />} title="主窗口栏与侧边栏" desc="配置主窗口顶部快捷入口和左侧业务菜单的显示与排序。">
+          <WindowConfigurationSettings disabled={settingsLoading} categories={["window", "sidebar"]} />
         </SettingCard>
 
         <SettingCard id="appearance" icon={<Palette size={15} />} title="外观主题" desc="选择应用皮肤和明暗模式，预览会同步到整个应用。">
@@ -431,6 +426,7 @@ export default function SettingsPage() {
         </>}
 
         {activePanel.id === "sftp" && <SftpSettings disabled={settingsLoading} />}
+        {activePanel.id === "sftp" && <WindowConfigurationSettings disabled={settingsLoading} categories={["sftp"]} />}
 
         {activePanel.id === "terminal" && <>
         <SettingCard id="terminal-theme" icon={<Terminal size={15} />} title="终端主题与渲染" desc="控制内嵌 SSH 终端的配色方案、字号与光标渲染样式。更改会立即应用到已连接的终端。">
@@ -459,6 +455,8 @@ export default function SettingsPage() {
           </div>
           <p className="mt-2 text-xs text-[var(--text-secondary)]">{t("心跳间隔对新建或重新连接的 SSH 终端生效。")}</p>
         </SettingCard>
+
+        <WindowConfigurationSettings disabled={settingsLoading} categories={["terminal"]} />
 
         </>}
 
@@ -675,7 +673,7 @@ function cloneWindowConfig(config: WindowConfig): WindowConfig {
   ])) as WindowConfig;
 }
 
-function WindowConfigurationSettings({ disabled }: { disabled: boolean }) {
+function WindowConfigurationSettings({ disabled, categories: visibleCategories }: { disabled: boolean; categories: WindowConfigCategory[] }) {
   const language = useSettingsStore((state) => state.language);
   const config = useSettingsStore((state) => state.windowConfig);
   const setConfig = useSettingsStore((state) => state.setWindowConfig);
@@ -795,15 +793,17 @@ function WindowConfigurationSettings({ disabled }: { disabled: boolean }) {
   const categories = Object.keys(WINDOW_CONFIG_META) as WindowConfigCategory[];
   return (
     <div className="ops-window-config">
-      <div className="ops-window-config-intro">
+      {visibleCategories.length > 1 && <div className="ops-window-config-intro">
         <span>{t("仅配置当前应用中已经存在的控件，调整会立即应用并保存到本机。")}</span>
         <Button type="text" icon={<RotateCcw size={14} />} disabled={disabled || saving} onClick={() => {
           const previous = cloneWindowConfig(config);
-          void commit(cloneWindowConfig(WINDOW_CONFIG_DEFAULTS), previous);
-        }}>{t("全部恢复默认")}</Button>
-      </div>
+          const next = cloneWindowConfig(config);
+          visibleCategories.forEach((category) => { next[category] = WINDOW_CONFIG_DEFAULTS[category].map((item) => ({ ...item })); });
+          void commit(next, previous);
+        }}>{t("恢复当前分区默认")}</Button>
+      </div>}
       <div className="ops-window-config-groups">
-        {categories.map((category) => {
+        {categories.filter((category) => visibleCategories.includes(category)).map((category) => {
           const items = config[category];
           const enabledCount = items.filter((item) => item.enabled && item.location !== "hidden").length;
           return (
@@ -1397,8 +1397,6 @@ function PreviewTerminal({ title, background, foreground, selected }: { title: s
   return <div className="rounded-md p-2.5 font-mono text-xs leading-relaxed" style={{ background, color: foreground }}><div className="mb-1 font-semibold">{title}</div><div aria-hidden>$ <span className={selected ? "motion-safe:animate-pulse" : ""}>█</span></div></div>;
 }
 
-type LegalTab = "eula" | "privacy" | "aiops" | "sbom";
-
 function CommunitySettings() {
   const language = useSettingsStore((state) => state.language);
   const copy = (zh: string, en: string) => language === "en-US" ? en : zh;
@@ -1683,11 +1681,8 @@ function BackupEmptyState({ icon, title, description, onClick }: { icon: ReactNo
 
 function LegalNotice() {
   const language = useSettingsStore((state) => state.language);
-  const [activeTab, setActiveTab] = useState<LegalTab>("eula");
+  const [agreementOpen, setAgreementOpen] = useState(false);
   const copy = (zh: string, en: string) => language === "en-US" ? en : zh;
-  const tabClass = (tab: LegalTab) => activeTab === tab
-    ? "border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] text-[var(--nav-active-text)]"
-    : "border-transparent bg-surface-850 text-[var(--text-secondary)] hover:text-[var(--text-primary)]";
 
   function downloadText(filename: string, content: string) {
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -1724,56 +1719,30 @@ function LegalNotice() {
     message.success(copy("本地合规报告已生成", "Local compliance report generated"));
   }
 
-  const tabs: Array<{ key: LegalTab; label: string; en: string; icon: ReactNode }> = [
-    { key: "eula", label: "最终用户许可协议 (EULA)", en: "End User License Agreement (EULA)", icon: <FileText size={14} /> },
-    { key: "privacy", label: "数据安全与隐私政策", en: "Data Security & Privacy", icon: <Shield size={14} /> },
-    { key: "aiops", label: "AI 运维免责与安全边界", en: "AI Operations Safety Boundary", icon: <Bot size={14} /> },
-    { key: "sbom", label: "第三方开源许可证清单 (SBOM)", en: "Third-party Open Source Licenses (SBOM)", icon: <Layers size={14} /> },
-  ];
-
-  return <div className="space-y-5 rounded-xl border border-[var(--border)] bg-surface-900 p-4 shadow-[var(--shadow-sm)] sm:p-5">
-    <div className="flex flex-col justify-between gap-3 border-b border-[var(--border)] pb-3 sm:flex-row sm:items-center">
-      <div className="space-y-1">
-        <div className="flex items-center gap-2 text-sm font-bold text-[var(--text-primary)]"><span className="flex h-6 w-6 items-center justify-center rounded-lg border border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] text-[var(--nav-active-text)]"><Scale size={14} /></span><span>{copy("法律声明、隐私主权与合规保障", "Legal, Privacy & Compliance")}</span><span className="rounded-full border border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--nav-active-text)]">Legal & Compliance</span></div>
-        <p className="text-xs text-[var(--text-secondary)]">{copy("OpsPub 遵循本地优先与数据主权原则。敏感凭据由本机安全存储托管，外部通信仅在用户配置并授权后发生。", "OpsPub follows local-first and data sovereignty principles. Sensitive credentials stay in local secure storage and external communication requires user configuration and authorization.")}</p>
-      </div>
-      <div className="flex shrink-0 flex-wrap gap-1.5 text-[11px]">
-        <span className="flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-medium text-[var(--success)]"><ShieldCheck size={12} />{copy("本地优先", "Local first")}</span>
-        <span className="flex items-center gap-1 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 font-medium text-[var(--info)]"><Lock size={12} />{copy("系统托管凭据", "Managed credentials")}</span>
-        <span className="flex items-center gap-1 rounded-lg border border-purple-500/30 bg-purple-500/10 px-2.5 py-1 font-medium text-[var(--accent)]"><FileCheck size={12} />{copy("许可证可审计", "Auditable license")}</span>
-      </div>
+  return <>
+    <div className="ops-legal-overview">
+      <div className="ops-legal-overview-heading"><FileText size={16} aria-hidden /><span>{copy("法律声明 / 用户协议", "Legal Notices / User Agreement")}</span></div>
+      <p>{copy("本软件（OpsPub）是独立第三方开发的 SSH 远程管理与 AI 受控接入桌面工具，与 Anthropic、OpenAI、Google 等 AI 厂商及 SSH 服务商无隶属关系。连接、凭据与操作由您本机发起，使用者应确保具有目标系统的合法授权并承担相应责任。", "OpsPub is an independently developed desktop tool for SSH management and controlled AI access. It is not affiliated with Anthropic, OpenAI, Google, or SSH providers. Connections, credentials, and operations are initiated from your device. You are responsible for authorization to access target systems and for your use of the software.")}</p>
+      <div className="ops-legal-overview-actions"><Button icon={<FileText size={14} />} onClick={() => setAgreementOpen(true)}>{copy("查看《用户协议与免责声明》", "View User Agreement & Disclaimer")}</Button><span>{copy("协议版本：v1.0.0", "Agreement version: v1.0.0")}</span></div>
     </div>
 
-    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-      {[
-        { icon: <Shield size={16} />, color: "text-[var(--nav-active-text)]", title: copy("数据主权 · 零遥测", "Data sovereignty · Zero telemetry"), body: copy("不内置广告追踪或行为画像。主机凭据只由本机安全存储托管。", "No advertising trackers or behavior profiling. Host credentials stay in local secure storage."), foot: copy("断网可用", "Works offline") },
-        { icon: <Bot size={16} />, color: "text-[var(--accent)]", title: copy("AI 通信 · 严格脱敏", "AI communication · Sanitized"), body: copy("发送到模型前进行敏感信息过滤，AI 生成的操作仍需本地策略与用户确认。", "Sensitive data is filtered before model requests. Generated actions still require local policy and user approval."), foot: copy("支持私有模型", "Private models supported") },
-        { icon: <AlertTriangle size={16} />, color: "text-[var(--warning)]", title: copy("责任界定 · 免责声明", "Responsibility · Disclaimer"), body: copy("软件提供辅助连接与运维能力，用户对命令、审批和最终结果负责。", "The software assists with connectivity and operations; users remain responsible for commands, approvals, and outcomes."), foot: copy("终审权归属用户", "Final approval remains with the user") },
-        { icon: <FileCheck size={16} />, color: "text-[var(--accent)]", title: copy("许可与知识产权", "Licensing & IP"), body: copy("第三方依赖遵循各自许可证；本项目的完整授权边界以仓库 LICENSE 文件为准。", "Third-party dependencies follow their respective licenses. The repository LICENSE defines this project's authorization terms."), foot: copy("源码可审计", "Source is auditable") },
-      ].map((pillar) => <div key={pillar.title} className="space-y-1.5 rounded-xl border border-[var(--border)] bg-surface-850 p-3.5 transition hover:border-[var(--nav-active-border)]"><div className={`flex items-center gap-2 text-xs font-bold ${pillar.color}`}>{pillar.icon}<span>{pillar.title}</span></div><p className="text-[11px] leading-relaxed text-[var(--text-primary)]">{pillar.body}</p><div className="border-t border-[var(--border)] pt-1 font-mono text-[10px] text-[var(--text-secondary)]">{pillar.foot}</div></div>)}
-    </div>
-
-    <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-surface-950">
-      <div className="flex gap-1 overflow-x-auto border-b border-[var(--border)] bg-surface-850 p-2">
-        {tabs.map((tab) => <button key={tab.key} type="button" onClick={() => setActiveTab(tab.key)} className={`flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${tabClass(tab.key)}`}>{tab.icon}<span>{copy(tab.label, tab.en)}</span></button>)}
+    <Modal open={agreementOpen} title={copy("用户协议与免责声明", "User Agreement & Disclaimer")} width={740} onCancel={() => setAgreementOpen(false)} destroyOnClose
+      footer={<div className="ops-legal-modal-footer"><Button icon={<Download size={14} />} onClick={downloadLegalSummary}>{copy("下载合规说明", "Download compliance summary")}</Button><Button icon={<ShieldCheck size={14} />} onClick={exportComplianceReport}>{copy("生成本地合规报告", "Generate local compliance report")}</Button><Button type="primary" onClick={() => setAgreementOpen(false)}>{copy("关闭", "Close")}</Button></div>}>
+      <div className="ops-legal-modal-content">
+        <div className="ops-legal-version">{copy("协议版本：v1.0.0", "Agreement version: v1.0.0")}</div>
+        <div className="ops-legal-summary">{copy("本软件（OpsPub）是一款独立第三方开发的 SSH 远程服务器管理与 AI 受控接入桌面工具。SSH 连接、命令执行、SFTP 传输和 AI 操作均由您的本机发起。软件本身不提供云端服务，也不托管您的服务器或凭据。", "OpsPub is an independently developed desktop tool for SSH server management and controlled AI access. SSH connections, command execution, SFTP transfers, and AI operations are initiated from your device. The software does not provide cloud services or host your servers or credentials.")}</div>
+        <div className="ops-legal-terms">
+          <section><h3>{copy("一、软件性质", "1. Software")}</h3><p>{copy("OpsPub 是独立第三方开发的桌面客户端，与 Anthropic、OpenAI、Google 及 SSH 服务商、云厂商无隶属或代理关系。软件不包含 AI 模型，不提供模型推理、远程组网或云端服务器托管。AI 能力来自用户自行配置的模型服务，远程服务器由用户提供并负责。", "OpsPub is an independently developed desktop client and is not affiliated with or an agent of Anthropic, OpenAI, Google, SSH providers, or cloud vendors. It does not include AI models or provide model inference, remote networking, or cloud server hosting. AI capabilities use services configured by the user, and users provide and manage their remote servers.")}</p></section>
+          <section><h3>{copy("二、服务器与凭据责任", "2. Servers and Credentials")}</h3><p>{copy("您必须拥有连接和操作目标服务器的合法授权，并遵守适用法律法规及所在组织的要求。您应妥善保管应用主密码及其他认证信息，并根据服务器敏感级别配置 AI 权限、审批和危险命令拦截策略。", "You must have legal authorization to connect to and operate target servers, and comply with applicable laws and organizational requirements. Protect your app master password and other authentication information. Configure AI permissions, approvals, and dangerous-command restrictions according to each server's sensitivity.")}</p></section>
+          <section><h3>{copy("三、AI 操作责任", "3. AI Operations")}</h3><p>{copy("通过模型服务或 MCP 发起的 SSH 命令、SFTP 传输及其他操作均由您发起并由您承担最终责任。策略引擎、命令黑名单、审批队列和脱敏机制不替代您对操作目标、命令及影响范围的核验。请遵守所用模型服务商的服务条款，并在生产环境遵循最小权限原则。", "SSH commands, SFTP transfers, and other actions initiated through configured model services or MCP are your actions, and you remain responsible for them. Policy checks, command blocklists, approval queues, and redaction do not replace your review of targets, commands, and impact. Follow the model provider's terms and apply least privilege in production.")}</p></section>
+          <section><h3>{copy("四、数据与隐私", "4. Data and Privacy")}</h3><p>{copy("服务器配置、审计记录和应用数据默认保存在本机。密码、私钥等敏感凭据由系统凭据管理器托管。软件不会主动收集并上传提示词、模型输出、API 密钥、SSH 凭据或业务数据。主动检查更新、调用模型 API、连接远程服务器或推送通知时，会按功能需要发起网络请求。", "Server configuration, audit records, and app data are stored locally by default. Passwords and private keys are managed by the system credential store. The software does not actively collect or upload prompts, model outputs, API keys, SSH credentials, or business data. Network requests occur when you check for updates, call model APIs, connect to remote servers, or send notifications.")}</p></section>
+          <section><h3>{copy("五、商标与开源许可", "5. Trademarks and Open-source Licenses")}</h3><p>{copy("Anthropic、Claude、OpenAI、ChatGPT、Codex 等名称及标识归其各自权利人所有。第三方依赖遵循各自许可证，本项目的授权范围以仓库中的 LICENSE 文件为准。", "Anthropic, Claude, OpenAI, ChatGPT, Codex, and related marks belong to their respective owners. Third-party dependencies are governed by their respective licenses. The repository's LICENSE file defines this project's license terms.")}</p></section>
+          <section><h3>{copy("六、免责声明", "6. Disclaimer")}</h3><p>{copy("本软件按现状提供，不作明示或暗示担保。因使用本软件、远程服务器、自动化操作或第三方模型服务造成的损失，由使用者依据适用法律和相关协议承担。开发者可修订本协议，并通过软件更新说明重大变更。", "The software is provided as-is without express or implied warranties. Users are responsible, subject to applicable law and agreements, for losses arising from use of the software, remote servers, automated operations, or third-party model services. The developer may revise this agreement and describe material changes in software updates.")}</p></section>
+          <section><h3>{copy("七、生效与终止", "7. Effective Date and Termination")}</h3><p>{copy("本协议适用于 OpsPub 的安装和使用。您可随时停止使用并卸载软件。若您不同意本协议，请停止使用本软件。", "This agreement applies to installation and use of OpsPub. You may stop using and uninstall the software at any time. Stop using the software if you do not agree with this agreement.")}</p></section>
+        </div>
       </div>
-      <div className="max-h-72 overflow-y-auto p-4 text-xs leading-relaxed text-[var(--text-primary)]">
-        {activeTab === "eula" && <LegalPanel title={copy("OpsPub 桌面客户端最终用户许可协议", "OpsPub Desktop End User License Agreement")} meta={copy("以仓库 LICENSE 文件为准", "See the repository LICENSE file")}>{copy("本软件按现状提供，用于经授权的服务器连接、文件传输和运维管理。您应确保对目标系统拥有合法授权，不得利用本软件实施未授权访问、攻击或违反适用法律法规的行为。", "The software is provided as-is for authorized server connectivity, file transfer, and operations. You must have permission to access target systems and may not use the software for unauthorized access, attacks, or unlawful activity.")}</LegalPanel>}
-        {activeTab === "privacy" && <LegalPanel title={copy("数据安全存储与隐私主权声明", "Data Security & Privacy Statement")} meta={copy("本地优先 · 用户可控", "Local first · User controlled")}>{copy("服务器连接、审计记录和应用配置默认保存在本机。密码、私钥等敏感凭据交由系统凭据管理器托管；模型请求只发送用户主动配置并授权的内容。用户可在备份与还原或系统重置中清理本地数据。", "Server connections, audit records, and application settings are stored locally by default. Passwords and private keys are managed by the system credential store. Model requests contain only content configured and authorized by the user. Local data can be removed from Backup & Restore or system reset.")}</LegalPanel>}
-        {activeTab === "aiops" && <LegalPanel title={copy("AI 自动化运维安全边界", "AI Operations Safety Boundary")} meta={copy("策略引擎 + 用户审批", "Policy engine + user approval")}>{copy("AI 只生成辅助性的结构化计划。高风险、改动型或无法确认目标的操作会进入策略检查和审批流程；极高风险命令可能被直接拦截。执行前请核对服务器、命令、参数和影响范围。", "AI only generates assistive structured plans. High-risk, mutating, or ambiguous actions go through policy checks and approval; extremely dangerous commands may be blocked. Verify the server, command, arguments, and blast radius before execution.")}</LegalPanel>}
-        {activeTab === "sbom" && <LegalPanel title={copy("第三方开源软件与版权声明", "Third-party Open Source & Copyright") } meta={copy("透明审计 · 许可证合规", "Transparent audit · License compliance")}><div className="grid grid-cols-1 gap-2 sm:grid-cols-2">{["Tauri 2.x · MIT / Apache-2.0", "React · MIT", "Rust / rusqlite · MIT", "Lucide React · ISC", "Tailwind CSS · MIT", "Model Context Protocol · MIT"].map((item) => <div key={item} className="rounded-lg border border-[var(--border)] bg-surface-900 p-2 font-mono text-[11px] text-[var(--text-primary)]">{item}</div>)}</div></LegalPanel>}
-      </div>
-    </div>
-
-    <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--border)] pt-2 text-[11px]">
-      <div className="flex items-center gap-2 text-[var(--text-secondary)]"><Info size={14} className="text-[var(--text-secondary)]" /><span>{copy("安全与合规问题咨询：", "Security & compliance questions: ")}<a className="text-[var(--nav-active-text)] hover:underline" href="mailto:security@opspub.dev">security@opspub.dev</a></span></div>
-      <div className="flex items-center gap-2"><button type="button" onClick={downloadLegalSummary} className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-surface-850 px-3 py-1.5 text-[var(--text-primary)] transition hover:bg-surface-750"><Download size={14} className="text-[var(--nav-active-text)]" />{copy("下载合规说明", "Download compliance summary")}</button><button type="button" onClick={exportComplianceReport} className="flex items-center gap-1.5 rounded-lg border border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] px-3 py-1.5 font-medium text-[var(--nav-active-text)] transition hover:bg-[var(--bg-hover)]"><ShieldCheck size={14} className="text-[var(--nav-active-text)]" />{copy("生成本地合规报告", "Generate local compliance report")}</button></div>
-    </div>
-  </div>;
-}
-
-function LegalPanel({ title, meta, children }: { title: string; meta: string; children: ReactNode }) {
-  return <div className="space-y-3"><div className="flex flex-col justify-between gap-1 border-b border-[var(--border)] pb-1.5 font-bold text-[var(--text-primary)] sm:flex-row"><span>{title}</span><span className="font-mono text-[10px] font-normal text-[var(--text-secondary)]">{meta}</span></div><div className="border-l-2 border-[var(--nav-active-border)] pl-2 text-[var(--text-primary)]">{children}</div></div>;
+    </Modal>
+  </>;
 }
 
 function AppTile({ name, desc }: { name: string; desc: string }) {

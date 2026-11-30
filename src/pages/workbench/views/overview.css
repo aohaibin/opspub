@@ -31,7 +31,7 @@
 }
 
 .workbench-overview-title {
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-font-scale, 1));
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -45,7 +45,7 @@
 
 .workbench-overview-stat {
   padding: 4px 8px;
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   color: var(--text-secondary);
 }
 
@@ -81,7 +81,7 @@
 .workbench-overview-stat strong {
   display: block;
   margin-top: 3px;
-  font-size: 24px;
+  font-size: calc(24px * var(--ui-font-scale, 1));
   font-variant-numeric: tabular-nums;
   color: var(--workbench-meter);
 }
@@ -97,19 +97,19 @@
   gap: 6px;
   text-align: center;
   overflow-wrap: anywhere;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   color: var(--text-secondary);
 }
 
 .workbench-overview-meter-label {
   display: grid;
   gap: 5px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   color: var(--text-secondary);
 }
 
 .workbench-overview-meter-label strong {
-  font-size: 20px;
+  font-size: calc(20px * var(--ui-font-scale, 1));
   font-weight: 650;
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
@@ -120,7 +120,7 @@
   gap: 8px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   color: var(--text-secondary);
 }
 
@@ -185,7 +185,7 @@
   align-items: center;
   gap: 6px 18px;
   padding-block: 10px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   overflow-wrap: anywhere;
   color: var(--text-secondary);
 }
@@ -204,7 +204,7 @@
 
 .workbench-overview-monitor {
   min-width: 0;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   color: var(--text-secondary);
 }
 
@@ -216,7 +216,7 @@
 }
 
 .workbench-overview-monitor-legend h3 {
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   color: var(--text-primary);
 }
 

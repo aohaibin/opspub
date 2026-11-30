@@ -112,7 +112,7 @@
   padding: 4px 9px;
   border: 1px solid transparent;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   line-height: 1.35;
   text-align: start;
   cursor: pointer;
@@ -149,7 +149,7 @@
   max-inline-size: 1140px;
   margin-inline: auto;
   padding: var(--settings-inset);
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   color: var(--text-primary);
 }
 
@@ -175,7 +175,7 @@
 }
 
 .ops-settings-card-heading h2 {
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-font-scale, 1));
   font-weight: 650;
   line-height: 1.5;
 }
@@ -183,7 +183,7 @@
 .ops-settings-card-heading p {
   margin-block-start: 3px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   line-height: 1.55;
 }
 
@@ -196,7 +196,7 @@
 .ops-settings-options .ops-settings-choice {
   min-block-size: 28px;
   padding-inline: 12px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 .ops-settings-options .ops-settings-choice[aria-pressed="true"] {
@@ -223,7 +223,7 @@
 .ops-settings-skin-groups h3 {
   margin-block-end: 6px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   font-weight: 600;
 }
 
@@ -296,7 +296,7 @@
   gap: 4px;
   margin-block-start: 6px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
@@ -343,7 +343,7 @@
   min-height: 34px;
   padding: 6px 10px;
   border-radius: 8px;
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
 }
 
 .ops-settings-scroll {
@@ -354,7 +354,7 @@
   gap: 16px;
   max-inline-size: none;
   padding: var(--settings-inset);
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-font-scale, 1));
 }
 
 .ops-settings-card {
@@ -370,20 +370,20 @@
 }
 
 .ops-settings-card-heading h2 {
-  font-size: 16px;
+  font-size: calc(16px * var(--ui-font-scale, 1));
   line-height: 1.45;
 }
 
 .ops-settings-card-heading p {
   margin-block-start: 5px;
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   line-height: 1.6;
 }
 
 .ops-settings-options .ops-settings-choice {
   min-block-size: 32px;
   padding-inline: 14px;
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
 }
 
 .ops-window-config-intro,
@@ -398,7 +398,7 @@
 
 .ops-window-config-intro {
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
 }
 
 .ops-window-config-groups {
@@ -417,21 +417,21 @@
 
 .ops-window-config-group-head h3 {
   color: var(--text-primary);
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-font-scale, 1));
   font-weight: 600;
 }
 
 .ops-window-config-group-head p {
   margin-block-start: 3px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   line-height: 1.5;
 }
 
 .ops-window-config-group-actions {
   flex: none;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 .ops-window-config-preview {
@@ -451,7 +451,7 @@
 
 .ops-window-config-preview-help {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: max(12px, calc(11px * var(--ui-font-scale, 1)));
   line-height: 1.5;
 }
 
@@ -469,7 +469,7 @@
   border-radius: 5px;
   color: var(--text-primary);
   background: var(--surface-900);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   cursor: grab;
   user-select: none;
 }
@@ -509,7 +509,7 @@
 .ops-window-config-chip-location {
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: max(12px, calc(10px * var(--ui-font-scale, 1)));
 }
 
 .ops-window-config-chip-location {
@@ -520,7 +520,7 @@
 
 .ops-window-config-empty {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 .ops-window-config-list {
@@ -557,7 +557,7 @@
 
 .ops-window-config-index {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: max(12px, calc(11px * var(--ui-font-scale, 1)));
   text-align: center;
 }
 
@@ -565,7 +565,7 @@
   min-width: 0;
   overflow: hidden;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -692,7 +692,7 @@
 .ops-about-nav-badge {
   margin-inline-start: auto;
   padding: 1px 5px;
-  font: 600 10px var(--font-mono);
+  font: 600 max(12px, calc(10px * var(--ui-font-scale, 1))) var(--font-mono);
 }
 
 .ops-about-fact,
@@ -753,4 +753,98 @@
 .ops-about-modes > button {
   padding: 10px 12px;
   text-align: start;
+}
+
+.ops-legal-overview {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-secondary);
+}
+
+.ops-legal-overview-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+  font-size: calc(14px * var(--ui-font-scale, 1));
+  font-weight: 600;
+}
+
+.ops-legal-overview-heading svg {
+  flex: none;
+  color: var(--warning);
+}
+
+.ops-legal-overview > p {
+  color: var(--text-secondary);
+  font-size: calc(13px * var(--ui-font-scale, 1));
+  line-height: 1.7;
+}
+
+.ops-legal-overview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.ops-legal-overview-actions > span,
+.ops-legal-version {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: max(12px, calc(11px * var(--ui-font-scale, 1)));
+}
+
+.ops-legal-modal-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ops-legal-modal-content {
+  display: grid;
+  gap: 12px;
+}
+
+.ops-legal-summary {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: calc(13px * var(--ui-font-scale, 1));
+  line-height: 1.75;
+}
+
+.ops-legal-terms {
+  display: grid;
+  gap: 16px;
+  max-height: min(52vh, 460px);
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: calc(12px * var(--ui-font-scale, 1));
+  line-height: 1.75;
+}
+
+.ops-legal-terms h3 {
+  margin-bottom: 5px;
+  color: var(--text-primary);
+  font-size: calc(13px * var(--ui-font-scale, 1));
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .ops-legal-modal-footer > .ant-btn {
+    flex: 1 1 100%;
+  }
 }

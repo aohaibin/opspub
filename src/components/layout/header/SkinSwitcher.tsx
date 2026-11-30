@@ -52,7 +52,7 @@ export function SkinSwitcher({ showLabel }: { showLabel: boolean }) {
           style={{
             paddingTop: 8,
             borderTop: "1px solid var(--border)",
-            fontSize: 10,
+            fontSize: `max(12px, calc(10px * var(--ui-font-scale, 1)))`,
           }}
         >
           <span style={{ color: "var(--text-muted)" }}>终端配色自动跟随主题</span>
@@ -63,7 +63,7 @@ export function SkinSwitcher({ showLabel }: { showLabel: boolean }) {
               border: "none",
               background: "transparent",
               color: "var(--brand-400)",
-              fontSize: 10,
+              fontSize: `max(12px, calc(10px * var(--ui-font-scale, 1)))`,
               cursor: "pointer",
             }}
           >
@@ -90,7 +90,7 @@ function SkinGroup({
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div
         style={{
-          fontSize: 10,
+          fontSize: `max(12px, calc(10px * var(--ui-font-scale, 1)))`,
           fontWeight: 600,
           letterSpacing: "0.06em",
           textTransform: "uppercase",
@@ -131,13 +131,13 @@ function SkinGroup({
                   background: skin.swatch,
                 }}
               />
-              <span style={{ fontSize: 10, fontWeight: 700, color: onSkin }}>
+              <span style={{ fontSize: `max(12px, calc(10px * var(--ui-font-scale, 1)))`, fontWeight: 700, color: onSkin }}>
                 {skin.name}
               </span>
               {active && (
                 <span
                   className="flex items-center"
-                  style={{ gap: 2, fontSize: 9, color: "#34d399", fontFamily: "var(--font-mono)" }}
+                  style={{ gap: 2, fontSize: `max(12px, calc(9px * var(--ui-font-scale, 1)))`, color: "#34d399", fontFamily: "var(--font-mono)" }}
                 >
                   <Check size={9} />
                   当前

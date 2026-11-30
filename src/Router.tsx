@@ -82,10 +82,10 @@ function NotFound() {
   const { pathname } = useLocation();
   return (
     <div className="ops-page flex flex-col items-center justify-center" style={{ gap: 10, minHeight: 320 }}>
-      <p style={{ fontSize: 13, color: "var(--text-primary)" }}>
+      <p style={{ fontSize: `calc(13px * var(--ui-font-scale, 1))`, color: "var(--text-primary)" }}>
         没有找到路径 <span style={{ fontFamily: "var(--font-mono)" }}>{pathname}</span>
       </p>
-      <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+      <p style={{ fontSize: `calc(12px * var(--ui-font-scale, 1))`, color: "var(--text-muted)" }}>
         请从左侧导航选择一个模块，或按 Ctrl K 搜索。
       </p>
     </div>

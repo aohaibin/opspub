@@ -6,7 +6,7 @@
   min-height: 430px;
   min-width: 0;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 .audit-header,
@@ -31,7 +31,7 @@
   align-items: center;
   gap: 8px;
   margin: 0;
-  font-size: 18px;
+  font-size: calc(18px * var(--ui-font-scale, 1));
   font-weight: 700;
 }
 
@@ -56,8 +56,8 @@
   background: var(--glass-card-bg);
 }
 
-.audit-stats dt, .audit-detail dt { color: var(--text-secondary); font-size: 11px; }
-.audit-stats dd { margin: 4px 0 0; font: 700 22px var(--font-mono); overflow-wrap: anywhere; }
+.audit-stats dt, .audit-detail dt { color: var(--text-secondary); font-size: max(12px, calc(11px * var(--ui-font-scale, 1))); }
+.audit-stats dd { margin: 4px 0 0; font: 700 calc(22px * var(--ui-font-scale, 1)) var(--font-mono); overflow-wrap: anywhere; }
 
 .audit-filters .ant-select { min-width: 98px; max-width: 160px; }
 .audit-filters .audit-search { min-width: 210px; max-width: 290px; flex: 1 1 210px; }
@@ -94,7 +94,7 @@
 .audit-pagination { justify-content: space-between; border-top: 1px solid var(--border); }
 .audit-table { min-height: 0; flex: 1; overflow: auto; }
 .audit-time { color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.audit-table .ant-table { font-size: 12px; }
+.audit-table .ant-table { font-size: calc(12px * var(--ui-font-scale, 1)); }
 .audit-table .audit-command {
   display: block;
   max-width: 100%;
@@ -102,7 +102,7 @@
   padding-inline: 0;
   text-align: start;
   text-overflow: ellipsis;
-  font: 11px var(--font-mono);
+  font: max(12px, calc(11px * var(--ui-font-scale, 1))) var(--font-mono);
 }
 
 .audit-row-actions { display: flex; justify-content: flex-end; gap: 2px; }
@@ -112,7 +112,7 @@
 .audit-detail { display: grid; gap: 14px; margin-top: 4px; overflow-wrap: anywhere; }
 .audit-detail dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; }
 .audit-detail dd { margin: 3px 0 0; }
-.audit-detail h3 { margin: 0; font-size: 13px; font-weight: 650; }
+.audit-detail h3 { margin: 0; font-size: calc(13px * var(--ui-font-scale, 1)); font-weight: 650; }
 .audit-detail pre {
   max-height: 15em;
   overflow: auto;
@@ -121,7 +121,7 @@
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface-950);
-  font: 12px/1.6 var(--font-mono);
+  font: calc(12px * var(--ui-font-scale, 1))/1.6 var(--font-mono);
   white-space: pre-wrap;
 }
 

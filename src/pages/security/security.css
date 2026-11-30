@@ -6,7 +6,7 @@
   flex-direction: column;
   gap: 12px;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 .security-header,
@@ -28,7 +28,7 @@
 }
 
 .security-header { border-bottom: 1px solid var(--border); padding-bottom: 12px; }
-.security-heading h1 { margin: 0; font-size: 18px; font-weight: 700; line-height: 1.35; }
+.security-heading h1 { margin: 0; font-size: calc(18px * var(--ui-font-scale, 1)); font-weight: 700; line-height: 1.35; }
 .security-heading svg, .security-danger { color: var(--danger); }
 .security-lock-state { margin-top: 6px; color: var(--text-secondary); }
 .security-lock-state .ant-tag { display: inline-flex; align-items: center; gap: 4px; margin: 0; }
@@ -55,9 +55,9 @@
 .security-kpi.green { --kpi-tone: var(--success); }
 .security-kpi.rose { --kpi-tone: var(--danger); }
 .security-kpi.indigo { --kpi-tone: var(--accent); }
-.security-kpi span { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 11px; }
+.security-kpi span { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: max(12px, calc(11px * var(--ui-font-scale, 1))); }
 .security-kpi svg { flex: none; color: var(--kpi-tone); }
-.security-kpi strong { display: block; margin-top: 4px; font: 700 23px var(--font-mono); }
+.security-kpi strong { display: block; margin-top: 4px; font: 700 calc(23px * var(--ui-font-scale, 1)) var(--font-mono); }
 
 .security-tabs {
   display: flex;
@@ -108,8 +108,8 @@
   overflow-wrap: anywhere;
 }
 
-.security-ticket > header strong { font-size: 13px; }
-.security-expiry { flex-shrink: 0; color: var(--text-secondary); font: 11px var(--font-mono); }
+.security-ticket > header strong { font-size: calc(13px * var(--ui-font-scale, 1)); }
+.security-expiry { flex-shrink: 0; color: var(--text-secondary); font: max(12px, calc(11px * var(--ui-font-scale, 1))) var(--font-mono); }
 .security-ticket-meta {
   display: flex;
   flex-wrap: wrap;
@@ -117,7 +117,7 @@
   gap: 5px 14px;
   padding: 9px 0;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: max(12px, calc(11px * var(--ui-font-scale, 1)));
   overflow-wrap: anywhere;
 }
 
@@ -139,7 +139,7 @@
   border-bottom: 1px solid var(--border);
   padding: 3px 10px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: max(12px, calc(11px * var(--ui-font-scale, 1)));
 }
 
 .security-script pre, .security-steps pre {
@@ -147,7 +147,7 @@
   overflow: auto;
   padding: 9px 10px;
   color: var(--text-primary);
-  font: 11px/1.6 var(--font-mono);
+  font: max(12px, calc(11px * var(--ui-font-scale, 1)))/1.6 var(--font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -164,7 +164,7 @@
   margin-top: 10px;
   padding-top: 9px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: max(12px, calc(11px * var(--ui-font-scale, 1)));
 }
 
 .security-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -187,7 +187,7 @@
   white-space: nowrap;
 }
 
-.security-command { font-size: 11px; }
+.security-command { font-size: max(12px, calc(11px * var(--ui-font-scale, 1))); }
 .security-section-title {
   display: flex;
   flex-wrap: wrap;
@@ -199,8 +199,8 @@
 }
 
 .security-section-title > div { display: flex; gap: 9px; }
-.security-section-title h2, .security-plan h3 { margin: 0; font-size: 14px; font-weight: 600; }
-.security-section-title p, .security-policy-row p { margin-top: 4px; color: var(--text-secondary); font-size: 11px; }
+.security-section-title h2, .security-plan h3 { margin: 0; font-size: calc(14px * var(--ui-font-scale, 1)); font-weight: 600; }
+.security-section-title p, .security-policy-row p { margin-top: 4px; color: var(--text-secondary); font-size: max(12px, calc(11px * var(--ui-font-scale, 1))); }
 .security-policy-list { display: flex; flex-direction: column; gap: 9px; padding-top: 13px; }
 .security-policy-row {
   display: flex;
@@ -222,7 +222,7 @@
   margin: 0;
 }
 
-.security-detail-meta dt { color: var(--text-secondary); font-size: 11px; }
+.security-detail-meta dt { color: var(--text-secondary); font-size: max(12px, calc(11px * var(--ui-font-scale, 1))); }
 .security-detail-meta dd { margin: 3px 0 0; }
 .security-plan { border-top: 1px solid var(--border); padding-top: 10px; }
 .security-steps { list-style: decimal; margin: 0; padding-left: 21px; }
@@ -250,12 +250,12 @@
   color: var(--danger);
   text-overflow: ellipsis;
   white-space: nowrap;
-  font: 10px var(--font-mono);
+  font: max(12px, calc(10px * var(--ui-font-scale, 1))) var(--font-mono);
 }
 
-.security-blacklist-item span { display: block; margin-top: 4px; color: var(--text-secondary); font-size: 10px; }
+.security-blacklist-item span { display: block; margin-top: 4px; color: var(--text-secondary); font-size: max(12px, calc(10px * var(--ui-font-scale, 1))); }
 .security-form { display: flex; flex-direction: column; gap: 15px; }
-.security-form label { display: flex; flex-direction: column; gap: 6px; color: var(--text-secondary); font-size: 12px; }
+.security-form label { display: flex; flex-direction: column; gap: 6px; color: var(--text-secondary); font-size: calc(12px * var(--ui-font-scale, 1)); }
 
 @media (max-width: 760px) {
   .security-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }

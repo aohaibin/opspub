@@ -76,7 +76,7 @@ export function SessionSelector() {
           outline: "none",
           background: "transparent",
           color: empty ? "var(--text-muted)" : "var(--text-primary)",
-          fontSize: 12,
+          fontSize: `calc(12px * var(--ui-font-scale, 1))`,
           fontWeight: 500,
           cursor: empty ? "not-allowed" : "pointer",
         }}

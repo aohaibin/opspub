@@ -93,13 +93,13 @@ export function DropdownHeading({
     >
       <span
         className="flex items-center"
-        style={{ gap: 6, fontSize: 12, fontWeight: 500, color: "var(--text-primary)" }}
+        style={{ gap: 6, fontSize: `calc(12px * var(--ui-font-scale, 1))`, fontWeight: 500, color: "var(--text-primary)" }}
       >
         {icon}
         {title}
       </span>
       {hint && (
-        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{hint}</span>
+        <span style={{ fontSize: `max(12px, calc(11px * var(--ui-font-scale, 1)))`, color: "var(--text-muted)" }}>{hint}</span>
       )}
     </div>
   );

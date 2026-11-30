@@ -34,7 +34,7 @@
 }
 
 .workspace-brand {
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-font-scale, 1));
   font-weight: 700;
   letter-spacing: .02em;
 }
@@ -94,7 +94,7 @@
   border-radius: 8px;
   background: var(--surface-900);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   white-space: nowrap;
   cursor: pointer;
 }
@@ -243,7 +243,7 @@
   gap: 5px;
   min-width: 0;
   max-width: 250px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   color: var(--text-secondary);
 }
 
@@ -296,7 +296,7 @@
   padding: 1px 5px;
   border: 1px solid var(--border);
   border-radius: 4px;
-  font: 600 10px var(--font-mono);
+  font: 600 max(12px, calc(10px * var(--ui-font-scale, 1))) var(--font-mono);
   color: var(--text-muted);
   background: var(--surface-950);
 }
@@ -512,7 +512,7 @@
   gap: 7px;
   padding-inline: 12px 8px;
   border-bottom: 1px solid var(--border);
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   font-weight: 700;
 }
 
@@ -603,7 +603,7 @@
   border: 1px solid transparent;
   border-radius: 8px;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   font-weight: 500;
   text-decoration: none;
 }
@@ -643,7 +643,7 @@
   border-radius: 99px;
   background: var(--danger);
   color: white;
-  font-size: 10px;
+  font-size: max(12px, calc(10px * var(--ui-font-scale, 1)));
   font-weight: 700;
 }
 
@@ -660,11 +660,11 @@
   border-radius: 12px;
   background: var(--surface-900);
   box-shadow: var(--shadow-md);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 .workspace-notification-panel h2 {
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   font-weight: 700;
 }
 

@@ -108,7 +108,7 @@ export function AiLockControl({ showLabel }: { showLabel: boolean }) {
         >
           <span
             className="flex items-center"
-            style={{ gap: 6, fontSize: 12, fontWeight: 500, color: "var(--text-primary)" }}
+            style={{ gap: 6, fontSize: `calc(12px * var(--ui-font-scale, 1))`, fontWeight: 500, color: "var(--text-primary)" }}
           >
             <Power size={14} style={{ color: "var(--text-muted)" }} />
             {aiLocked ? "AI 操作已锁定" : "AI 操作已放行"}
@@ -148,14 +148,14 @@ export function AiLockControl({ showLabel }: { showLabel: boolean }) {
 
         {/* 限时放行档位 */}
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <div className="flex items-center justify-between" style={{ fontSize: 11 }}>
+          <div className="flex items-center justify-between" style={{ fontSize: `max(12px, calc(11px * var(--ui-font-scale, 1)))` }}>
             <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>限时放行</span>
             {!aiLocked && (
               <span
                 style={{
                   color: forever ? "var(--text-secondary)" : "var(--success)",
                   fontFamily: "var(--font-mono)",
-                  fontSize: 10,
+                  fontSize: `max(12px, calc(10px * var(--ui-font-scale, 1)))`,
                 }}
               >
                 {forever ? "放行模式: 永久不过期" : `倒计时: ${formatRemaining(remainingMs)}`}
@@ -173,7 +173,7 @@ export function AiLockControl({ showLabel }: { showLabel: boolean }) {
               border: "1px solid var(--border)",
               textAlign: "center",
               fontFamily: "var(--font-mono)",
-              fontSize: 12,
+              fontSize: `calc(12px * var(--ui-font-scale, 1))`,
             }}
           >
             {UNLOCK_DURATIONS.map((d) => {
@@ -207,7 +207,7 @@ export function AiLockControl({ showLabel }: { showLabel: boolean }) {
           style={{
             paddingTop: 8,
             borderTop: "1px solid var(--border)",
-            fontSize: 11,
+            fontSize: `max(12px, calc(11px * var(--ui-font-scale, 1)))`,
             lineHeight: 1.7,
             color: "var(--text-secondary)",
           }}

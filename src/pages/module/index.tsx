@@ -41,7 +41,7 @@ export function ModulePlaceholder({ module: mod }: { module: ModuleDef }) {
             border: "1px solid rgba(245, 158, 11, 0.35)",
             background: "rgba(245, 158, 11, 0.12)",
             color: "#fbbf24",
-            fontSize: 11,
+            fontSize: `max(12px, calc(11px * var(--ui-font-scale, 1)))`,
             fontWeight: 500,
           }}
         >
@@ -65,7 +65,7 @@ export function ModulePlaceholder({ module: mod }: { module: ModuleDef }) {
                   color="var(--text-muted)"
                   style={{ marginTop: 6, flexShrink: 0 }}
                 />
-                <span style={{ fontSize: 12, lineHeight: 1.7, color: "var(--text-secondary)" }}>
+                <span style={{ fontSize: `calc(12px * var(--ui-font-scale, 1))`, lineHeight: 1.7, color: "var(--text-secondary)" }}>
                   {cap}
                 </span>
               </li>
@@ -80,7 +80,7 @@ export function ModulePlaceholder({ module: mod }: { module: ModuleDef }) {
           </h2>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <p style={{ fontSize: 12, lineHeight: 1.9, color: "var(--text-secondary)" }}>
+            <p style={{ fontSize: `calc(12px * var(--ui-font-scale, 1))`, lineHeight: 1.9, color: "var(--text-secondary)" }}>
               这一页是按照原型 <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-primary)" }}>
                 docs/remote-ops-ai-prototype.html
               </span>{" "}
@@ -96,14 +96,14 @@ export function ModulePlaceholder({ module: mod }: { module: ModuleDef }) {
                 borderLeft: "2px solid var(--warning)",
               }}
             >
-              <p style={{ fontSize: 11, lineHeight: 1.8, color: "var(--text-secondary)" }}>
+              <p style={{ fontSize: `max(12px, calc(11px * var(--ui-font-scale, 1)))`, lineHeight: 1.8, color: "var(--text-secondary)" }}>
                 该模块依赖的后端能力（SSH 会话通道、命令执行与超时控制、审计存证链路等）
                 尚未实现。在后端就绪前，硬做界面只会产出一屏点不动的按钮。
               </p>
             </div>
 
             <div>
-              <h3 style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 8 }}>
+              <h3 style={{ fontSize: `max(12px, calc(11px * var(--ui-font-scale, 1)))`, color: "var(--text-muted)", marginBottom: 8 }}>
                 相关模块
               </h3>
               <div className="flex flex-wrap" style={{ gap: 6 }}>
@@ -118,7 +118,7 @@ export function ModulePlaceholder({ module: mod }: { module: ModuleDef }) {
                       borderRadius: 9999,
                       border: "1px solid var(--border)",
                       background: "var(--bg-secondary)",
-                      fontSize: 11,
+                      fontSize: `max(12px, calc(11px * var(--ui-font-scale, 1)))`,
                       color: "var(--text-secondary)",
                     }}
                   >

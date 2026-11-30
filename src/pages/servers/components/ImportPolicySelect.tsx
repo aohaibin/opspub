@@ -16,7 +16,7 @@ const OPTIONS: PolicyOption[] = [
 ];
 
 function PolicyLabel({ option }: { option: PolicyOption }) {
-  return <span className="flex items-center gap-2" style={{ fontSize: 13, textAlign: "left" }}>
+  return <span className="flex items-center gap-2" style={{ fontSize: `calc(13px * var(--ui-font-scale, 1))`, textAlign: "left" }}>
     <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: option.color }} />
     <span>{option.label}</span>
   </span>;

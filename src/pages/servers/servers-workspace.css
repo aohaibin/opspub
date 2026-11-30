@@ -7,7 +7,7 @@
 }
 
 .ops-asset-sidebar button[aria-pressed] {
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 .ops-asset-system-group {
@@ -20,7 +20,7 @@
   border: 1px solid transparent;
   border-radius: 8px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   cursor: pointer;
 }
 
@@ -43,7 +43,7 @@
   padding: 2px 7px;
   border: 1px solid;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   cursor: pointer;
 }
 
@@ -104,7 +104,7 @@
   border-radius: 8px;
   background: var(--surface-900);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   cursor: pointer;
 }
 
@@ -192,7 +192,7 @@
   border-radius: 4px;
   background: var(--bg-secondary);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: max(12px, calc(11px * var(--ui-font-scale, 1)));
   white-space: nowrap;
 }
 

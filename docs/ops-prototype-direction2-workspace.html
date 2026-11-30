@@ -14310,9 +14310,9 @@ For more help on how to use Docker, head to https://docs.docker.com/go/guides/</
             <div>
               <div class="font-medium text-sm text-white flex items-center space-x-2">
                 <i data-lucide="layout-template" class="w-4 h-4 text-teal-400"></i>
-                <span>窗口配置</span>
+                <span>主窗口栏与侧边栏</span>
               </div>
-              <p class="text-slate-400 text-xs mt-1">控制桌面窗口、终端、SFTP 与侧边栏中展示的功能图标与停靠位置</p>
+              <p class="text-slate-400 text-xs mt-1">控制主窗口顶部工具栏与左侧导航栏中展示的功能图标、排序与名称显示</p>
             </div>
 
             <!-- 四大工具栏配置列表 (1:1 严格对齐用户截图 1) -->
@@ -14372,35 +14372,7 @@ For more help on how to use Docker, head to https://docs.docker.com/go/guides/</
                 </div>
               </div>
 
-              <!-- 2. 终端工具栏 -->
-              <div class="p-3.5 flex items-center justify-between hover:bg-surface-900/50 transition">
-                <div class="space-y-0.5">
-                  <div class="font-medium text-slate-200 text-xs flex items-center space-x-1.5">
-                    <span>终端工具栏</span>
-                  </div>
-                  <div id="summary-toolbar-terminal" class="text-[11px] text-slate-500 font-mono">已开启 16 / 17 项</div>
-                </div>
-                <button type="button" onclick="openToolbarConfigModal('terminal')" class="px-3.5 py-1.5 rounded-lg bg-surface-900 hover:bg-surface-800 active:bg-surface-700 border border-slate-700/80 text-slate-200 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1 shadow-sm">
-                  <i data-lucide="sliders" class="w-3.5 h-3.5 text-slate-400"></i>
-                  <span>自定义</span>
-                </button>
-              </div>
-
-              <!-- 3. SFTP 工具栏 -->
-              <div class="p-3.5 flex items-center justify-between hover:bg-surface-900/50 transition">
-                <div class="space-y-0.5">
-                  <div class="font-medium text-slate-200 text-xs flex items-center space-x-1.5">
-                    <span>SFTP 工具栏</span>
-                  </div>
-                  <div id="summary-toolbar-sftp" class="text-[11px] text-slate-500 font-mono">已开启 9 / 9 项</div>
-                </div>
-                <button type="button" onclick="openToolbarConfigModal('sftp')" class="px-3.5 py-1.5 rounded-lg bg-surface-900 hover:bg-surface-800 active:bg-surface-700 border border-slate-700/80 text-slate-200 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1 shadow-sm">
-                  <i data-lucide="sliders" class="w-3.5 h-3.5 text-slate-400"></i>
-                  <span>自定义</span>
-                </button>
-              </div>
-
-              <!-- 4. 侧边栏 -->
+              <!-- 2. 侧边栏 -->
               <div class="p-3.5 flex items-center justify-between hover:bg-surface-900/50 transition">
                 <div class="space-y-0.5">
                   <div class="font-medium text-slate-200 text-xs flex items-center space-x-1.5">
@@ -14414,6 +14386,24 @@ For more help on how to use Docker, head to https://docs.docker.com/go/guides/</
                 </button>
               </div>
 
+            </div>
+            <!-- 轻量直达提示：兼顾原入口习惯 -->
+            <div class="pt-0.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span class="flex items-center space-x-1.5">
+                <i data-lucide="corner-down-right" class="w-3.5 h-3.5 text-slate-500"></i>
+                <span>终端与 SFTP 工具栏已迁移至各自设置菜单</span>
+              </span>
+              <div class="flex items-center space-x-3 shrink-0">
+                <button type="button" onclick="scrollSettingsTo('terminal-toolbar')" class="text-teal-400 hover:text-teal-300 hover:underline cursor-pointer flex items-center space-x-1">
+                  <span>前往终端工具栏</span>
+                  <i data-lucide="arrow-right" class="w-3 h-3"></i>
+                </button>
+                <span class="text-slate-700">|</span>
+                <button type="button" onclick="scrollSettingsTo('sftp-toolbar')" class="text-teal-400 hover:text-teal-300 hover:underline cursor-pointer flex items-center space-x-1">
+                  <span>前往 SFTP 工具栏</span>
+                  <i data-lucide="arrow-right" class="w-3 h-3"></i>
+                </button>
+              </div>
             </div>
           </div>
           </div>
@@ -14571,6 +14561,30 @@ For more help on how to use Docker, head to https://docs.docker.com/go/guides/</
               </div>
             </div>
 
+            <!-- 卡片 SFTP-4: SFTP 工具栏自定义 (从通用 -> 窗口配置拆分归位) -->
+            <div id="setting-card-sftp-toolbar" class="p-5 rounded-2xl bg-[#0f141c] border border-slate-800/80 shadow-lg text-xs space-y-4 scroll-mt-6">
+              <div>
+                <div class="font-medium text-sm text-white flex items-center space-x-2">
+                  <i data-lucide="panel-top" class="w-4 h-4 text-teal-400"></i>
+                  <span>SFTP 工具栏</span>
+                </div>
+                <p class="text-slate-400 text-xs mt-1">自定义远程文件管理器顶部工具栏的操作按钮显隐与排序</p>
+              </div>
+              <div class="p-3.5 rounded-xl border border-slate-800/80 bg-[#0c1016] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="space-y-1">
+                  <div class="flex items-center space-x-2">
+                    <span class="text-slate-200 font-medium text-xs">顶部快捷按钮组合</span>
+                    <span id="summary-toolbar-sftp" class="px-1.5 py-0.5 rounded bg-surface-900 border border-slate-700/80 text-[11px] text-slate-400 font-mono">已开启 9 / 9 项</span>
+                  </div>
+                  <div class="text-[11px] text-slate-400">管理上传、下载、刷新目录、新建、权限修改 (Chmod)、隐藏文件及一键打开终端等动作</div>
+                </div>
+                <button type="button" onclick="openToolbarConfigModal('sftp')" class="px-3.5 py-1.5 rounded-lg bg-surface-900 hover:bg-surface-800 active:bg-surface-700 border border-slate-700/80 text-slate-200 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1 shadow-sm shrink-0">
+                  <i data-lucide="sliders" class="w-3.5 h-3.5 text-slate-400"></i>
+                  <span>自定义</span>
+                </button>
+              </div>
+            </div>
+
           </div>
 
           <!-- 面板 Terminal: 终端专属设置 (从通用移出，独立显示终端主题配色、字体、字号与交互配置) -->
@@ -14706,6 +14720,30 @@ For more help on how to use Docker, head to https://docs.docker.com/go/guides/</
                     </select>
                   </div>
                 </div>
+              </div>
+            </div>
+
+            <!-- 卡片 Term-3: 终端工具栏自定义 (从通用 -> 窗口配置拆分归位) -->
+            <div id="setting-card-terminal-toolbar" class="p-5 rounded-2xl bg-[#0f141c] border border-slate-800/80 shadow-lg text-xs space-y-4 scroll-mt-6">
+              <div>
+                <div class="font-medium text-sm text-white flex items-center space-x-2">
+                  <i data-lucide="panel-top" class="w-4 h-4 text-teal-400"></i>
+                  <span>终端工具栏</span>
+                </div>
+                <p class="text-slate-400 text-xs mt-1">自定义终端会话顶部与底部的快捷操作按钮、分屏、录制与排障动作</p>
+              </div>
+              <div class="p-3.5 rounded-xl border border-slate-800/80 bg-[#0c1016] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="space-y-1">
+                  <div class="flex items-center space-x-2">
+                    <span class="text-slate-200 font-medium text-xs">顶栏与底栏快捷功能条</span>
+                    <span id="summary-toolbar-terminal" class="px-1.5 py-0.5 rounded bg-surface-900 border border-slate-700/80 text-[11px] text-slate-400 font-mono">已开启 16 / 17 项</span>
+                  </div>
+                  <div class="text-[11px] text-slate-400">管理水平/垂直分屏、清屏、输出检索、多端广播、SFTP 跳转、AI 错误诊断及录制按钮</div>
+                </div>
+                <button type="button" onclick="openToolbarConfigModal('terminal')" class="px-3.5 py-1.5 rounded-lg bg-surface-900 hover:bg-surface-800 active:bg-surface-700 border border-slate-700/80 text-slate-200 hover:text-white text-xs font-medium transition cursor-pointer flex items-center space-x-1 shadow-sm shrink-0">
+                  <i data-lucide="sliders" class="w-3.5 h-3.5 text-slate-400"></i>
+                  <span>自定义</span>
+                </button>
               </div>
             </div>
 
@@ -32139,8 +32177,8 @@ ${resultText}
     function scrollSettingsTo(target) {
       // 智能面板映射：根据目标卡片自动切换到对应独立面板，再平滑定位
       const generalTargets = ['general', 'language', 'fontsize', 'font', 'fontfamily', 'startup', 'window', 'appearance', 'window-config'];
-      const sftpTargets = ['sftp', 'sftp-transfer', 'sftp-drag', 'sftp-security'];
-      const terminalTargets = ['terminal', 'terminal-theme', 'terminal-behavior'];
+      const sftpTargets = ['sftp', 'sftp-transfer', 'sftp-drag', 'sftp-security', 'sftp-toolbar'];
+      const terminalTargets = ['terminal', 'terminal-theme', 'terminal-behavior', 'terminal-toolbar'];
       const aiTargets = ['ai', 'models', 'proxy', 'whitelist'];
       const securityTargets = ['security', 'ssh-keys', 'lock', 'blacklist', 'audit', 'audit-retention'];
       const dataTargets = ['data', 'backup', 'reset', 'mobile-pairing', 'device-channel'];
@@ -32161,6 +32199,8 @@ ${resultText}
         const el = document.getElementById(cardId);
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          el.classList.add('ring-1', 'ring-teal-500/60');
+          setTimeout(() => el.classList.remove('ring-1', 'ring-teal-500/60'), 1400);
         }
       }, 50);
     }
@@ -34334,9 +34374,21 @@ ${resultText}
           title: { zh: '列表显示与安全防护', en: 'Listing Display & Safety Guard' },
           desc: { zh: '管理文件列表隐藏项显示与高危敏感系统目录的写入拦截', en: 'Control dotfile visibility and write-protection prompts for critical system directories' }
         },
+        'setting-card-sftp-toolbar': {
+          title: { zh: 'SFTP 工具栏', en: 'SFTP Toolbar' },
+          desc: { zh: '自定义远程文件管理器顶部工具栏的操作按钮显隐与排序', en: 'Customize action button visibility and order in the remote SFTP top toolbar' }
+        },
+        'setting-card-window-config': {
+          title: { zh: '主窗口栏与侧边栏', en: 'Window Bar & Sidebar' },
+          desc: { zh: '控制主窗口顶部工具栏与左侧导航栏中展示的功能图标、排序与名称显示', en: 'Configure action icons, order, and labels for the main window top bar and sidebar' }
+        },
         'setting-card-terminal-behavior': {
           title: { zh: '终端交互与会话保活', en: 'Terminal Behavior & Keep-Alive' },
           desc: { zh: '自定义鼠标选中复制、右键操作、滚动缓冲区行数与 SSH 会话心跳保活策略', en: 'Customize auto-copy on selection, right-click paste, scrollback buffer, and SSH keep-alive' }
+        },
+        'setting-card-terminal-toolbar': {
+          title: { zh: '终端工具栏', en: 'Terminal Toolbar' },
+          desc: { zh: '自定义终端会话顶部与底部的快捷操作按钮、分屏、录制与排障动作', en: 'Customize top and bottom toolbar quick actions, splits, recording, and troubleshooting tools' }
         },
         'setting-card-terminal-theme': {
           title: { zh: '终端主题', en: 'Terminal Theme' },
@@ -34462,6 +34514,11 @@ ${resultText}
         '支持点击下方单个菜单单独开启/关闭名称显示（其余保持纯图标），或用右侧总开关一键全切': 'Click any item below to toggle its label individually, or use the master switch to toggle all',
         '终端工具栏': 'Terminal Toolbar',
         'SFTP 工具栏': 'SFTP Toolbar',
+        '顶部快捷按钮组合': 'Top Action Buttons',
+        '顶栏与底栏快捷功能条': 'Top & Bottom Quick Bar',
+        '终端与 SFTP 工具栏已迁移至各自设置菜单': 'Terminal & SFTP toolbars have moved to their own sections',
+        '前往终端工具栏': 'Go to Terminal Toolbar',
+        '前往 SFTP 工具栏': 'Go to SFTP Toolbar',
         '侧边栏': 'Sidebar Navigation',
         '自定义': 'Customize',
         '默认本地下载目录': 'Default Download Directory',

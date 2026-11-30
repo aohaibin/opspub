@@ -1,5 +1,5 @@
 .server-form-modal .ant-modal-title {
-  font-size: 16px;
+  font-size: calc(16px * var(--ui-font-scale, 1));
   font-weight: 700;
 }
 .server-form-modal .ant-modal {
@@ -10,7 +10,7 @@
 }
 .server-form-modal .ant-btn {
   border-radius: 8px;
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
 }
 .server-form .ant-form-item {
   margin-bottom: 16px;
@@ -25,7 +25,7 @@
 .server-form .ant-form-item-label > label {
   height: 36px;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   white-space: nowrap;
 }
 .server-form .ant-form-item-control {
@@ -37,7 +37,7 @@
 .server-form .ant-select,
 .server-form .ant-segmented,
 .server-form .ant-checkbox-wrapper {
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
 }
 .server-form .ant-input:not(textarea),
 .server-form .ant-input-affix-wrapper,
@@ -52,7 +52,7 @@
 .server-form .ant-form-item-extra,
 .server-form-hint {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   line-height: 1.65;
   padding-top: 5px;
 }
@@ -78,7 +78,7 @@
 .server-form-inline-label {
   color: var(--text-secondary);
   white-space: nowrap;
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
 }
 .server-form-pair .server-form-port {
   flex: 0 0 80px;
@@ -93,7 +93,7 @@
 }
 .server-form-banner .ant-alert-description,
 .server-form-feedback .ant-alert-description {
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
@@ -101,7 +101,7 @@
   border-top: 1px solid var(--border);
   padding: 14px 0 12px;
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
 }
 .server-form-feedback {
   margin-top: 16px;

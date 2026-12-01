@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { Alert, Button, Empty, Modal, Popconfirm, Space, Spin, Tag, message } from "antd";
 import {
-  Box, FileCode2, Folder, History, Layers3, Pencil, Plus, RefreshCw, Rocket,
+  Box, Folder, History, Layers3, Pencil, Plus, RefreshCw, Rocket,
   RotateCcw, Server as ServerIcon, TerminalSquare, Trash2, WandSparkles,
 } from "lucide-react";
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
@@ -13,7 +13,7 @@ import type { DeployTarget, DeployTargetInput, DeploymentArtifact, DeploymentGro
 import { DeployWizard, GroupEditor, TargetEditor } from "./DeploymentEditors";
 import { HistoryDialog, RunPanel } from "./DeploymentResults";
 import { startDeploymentRun, useDeploymentRun } from "./deploymentRun";
-import { RECIPES } from "./recipes";
+import { RecipeLibrary } from "./RecipeLibrary";
 import "./deployment.css";
 
 export default function DeploymentPage() {
@@ -238,19 +238,7 @@ export default function DeploymentPage() {
         </div>
       </section>
 
-      <section className="deployment-section" aria-label="部署配方">
-        <div className="deployment-section-title"><FileCode2 size={17} aria-hidden /><h2>部署配方</h2><Tag>{RECIPES.length}</Tag></div>
-        <div className="deployment-recipe-grid">
-          {RECIPES.map((recipe) => (
-            <button key={recipe.value} className="deployment-recipe-card" type="button" disabled={unavailable || running}
-              onClick={() => setTargetEditor({ recipe: recipe.value })}>
-              <strong><FileCode2 size={15} aria-hidden />{recipe.value}</strong>
-              <span>{recipe.description}</span>
-              <span className="deployment-recipe-tags">{recipe.tags.map((tag) => <Tag key={tag}>{tag}</Tag>)}</span>
-            </button>
-          ))}
-        </div>
-      </section>
+      <RecipeLibrary applyDisabled={unavailable || running} onApply={setTargetEditor} />
 
       <section className="deployment-section" aria-label="本地部署制品">
         <div className="deployment-section-title">

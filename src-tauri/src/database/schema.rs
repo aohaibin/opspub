@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 24;
+pub const SCHEMA_VERSION: i32 = 25;
 
 /// 获取数据库版本
 pub fn get_version(conn: &Connection) -> Result<i32, AppError> {
@@ -54,6 +54,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             21 => migrate_v21_to_v22(conn)?,
             22 => migrate_v22_to_v23(conn)?,
             23 => migrate_v23_to_v24(conn)?,
+            24 => migrate_v24_to_v25(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -248,6 +249,64 @@ fn migrate_v23_to_v24(conn: &Connection) -> Result<(), AppError> {
         ALTER TABLE sensitive_entries ADD COLUMN source_projected INTEGER NOT NULL DEFAULT 0
             CHECK (source_projected IN (0, 1));
         PRAGMA user_version=24;
+        COMMIT;",
+    )?;
+    Ok(())
+}
+
+/// v24 -> v25：增加资源元数据并保留旧连接字段。
+fn migrate_v24_to_v25(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "BEGIN;
+        ALTER TABLE database_connections ADD COLUMN category TEXT NOT NULL DEFAULT 'sql';
+        ALTER TABLE database_connections ADD COLUMN connection_mode TEXT NOT NULL DEFAULT 'native';
+        ALTER TABLE database_connections ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '{}';
+        ALTER TABLE database_connections ADD COLUMN driver TEXT NOT NULL DEFAULT '';
+        ALTER TABLE database_connections ADD COLUMN namespace TEXT NOT NULL DEFAULT '';
+        ALTER TABLE database_connections ADD COLUMN credentials_ref TEXT NOT NULL DEFAULT '';
+        ALTER TABLE database_connections ADD COLUMN tls_config TEXT NOT NULL DEFAULT '{}';
+        UPDATE database_connections
+        SET category = CASE lower(engine)
+                WHEN 'redis' THEN 'key-value'
+                WHEN 'mongo' THEN 'document'
+                WHEN 'mongodb' THEN 'document'
+                WHEN 'couchdb' THEN 'document'
+                WHEN 'elasticsearch' THEN 'search'
+                WHEN 'opensearch' THEN 'search'
+                WHEN 'kafka' THEN 'message-queue'
+                WHEN 'rabbitmq' THEN 'message-queue'
+                WHEN 'mqtt' THEN 'message-queue'
+                WHEN 'nats' THEN 'message-queue'
+                WHEN 'minio' THEN 'object-storage'
+                ELSE 'sql'
+            END,
+            connection_mode = CASE lower(engine)
+                WHEN 'postgres' THEN 'remote-cli'
+                WHEN 'postgresql' THEN 'remote-cli'
+                WHEN 'clickhouse' THEN 'remote-cli'
+                WHEN 'redis' THEN 'remote-cli'
+                WHEN 'mongo' THEN 'remote-cli'
+                WHEN 'mongodb' THEN 'remote-cli'
+                ELSE 'native'
+            END,
+            driver = CASE lower(engine)
+                WHEN 'postgres' THEN 'psql'
+                WHEN 'postgresql' THEN 'psql'
+                WHEN 'redis' THEN 'redis-cli'
+                WHEN 'mongo' THEN 'mongosh'
+                WHEN 'mongodb' THEN 'mongosh'
+                WHEN 'clickhouse' THEN 'clickhouse-client'
+                WHEN 'sqlite' THEN 'sqlite-native'
+                WHEN 'mysql' THEN 'mysql-native'
+                WHEN 'mariadb' THEN 'mariadb-native'
+                WHEN 'oracle' THEN 'oracle-native'
+                WHEN 'sqlserver' THEN 'sqlserver-native'
+                ELSE 'unavailable'
+            END,
+            namespace = database_name,
+            credentials_ref = 'database-' || id,
+            tls_config = '{}';
+        PRAGMA user_version=25;
         COMMIT;",
     )?;
     Ok(())
@@ -702,8 +761,97 @@ fn migrate_v14_to_v15(conn: &Connection) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_version, migrate, migrate_v10_to_v11, SCHEMA_VERSION};
+    use super::{get_version, migrate, migrate_v10_to_v11, migrate_v24_to_v25, SCHEMA_VERSION};
     use rusqlite::Connection;
+
+    #[test]
+    fn migration_v24_preserves_existing_database_connections_and_adds_resource_metadata() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "CREATE TABLE database_connections (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                server_id INTEGER NOT NULL,
+                engine TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                database_name TEXT NOT NULL,
+                db_index INTEGER NOT NULL,
+                is_prod_protect INTEGER NOT NULL,
+                prod_databases TEXT NOT NULL,
+                prod_db_list TEXT NOT NULL,
+                ssh_tunnel INTEGER NOT NULL,
+                ai_tier TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO database_connections VALUES
+                (17, 'legacy-redis', 4, 'redis', '127.0.0.1', 6379, 'default', '', 2, 1, '', '', 1, 'readonly', 'created', 'updated');
+            PRAGMA user_version=24;",
+        )
+        .expect("prepare legacy database schema");
+
+        migrate_v24_to_v25(&conn).expect("migrate legacy database connection metadata");
+
+        let legacy: (String, i64, String, String, String, String) = conn
+            .query_row(
+                "SELECT name, server_id, engine, database_name, category, connection_mode
+                 FROM database_connections WHERE id=17",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .expect("read migrated connection");
+        assert_eq!(
+            legacy,
+            (
+                "legacy-redis".into(),
+                4,
+                "redis".into(),
+                "".into(),
+                "key-value".into(),
+                "remote-cli".into()
+            )
+        );
+        assert_eq!(
+            get_version(&conn).expect("read schema version"),
+            SCHEMA_VERSION
+        );
+        let capability_snapshot: String = conn
+            .query_row(
+                "SELECT capabilities_json FROM database_connections WHERE id=17",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read default capability snapshot");
+        assert_eq!(capability_snapshot, "{}");
+        let credentials_ref: String = conn
+            .query_row(
+                "SELECT credentials_ref FROM database_connections WHERE id=17",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read empty legacy credential reference");
+        assert_eq!(credentials_ref, "database-17");
+        let execution_metadata: (String, String, String) = conn
+            .query_row(
+                "SELECT driver, namespace, tls_config
+                 FROM database_connections WHERE id=17",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read migrated execution metadata");
+        assert_eq!(execution_metadata, ("redis-cli".into(), "".into(), "{}".into()));
+    }
 
     #[test]
     fn migration_v14_creates_plan_and_policy_tables() {

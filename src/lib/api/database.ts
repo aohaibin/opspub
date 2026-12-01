@@ -2,11 +2,32 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type DatabaseEngine = "sqlite" | "mysql" | "mariadb" | "postgresql" | "oracle" | "sqlserver" | "redis" | "mongodb" | "clickhouse";
 
+export type ResourceCategory = "sql" | "key-value" | "document" | "search" | "message-queue" | "object-storage";
+export type ConnectionMode = "native" | "remote-cli" | "agent";
+
+export interface ResourceCapabilities {
+  testConnection: boolean;
+  listNamespaces: boolean;
+  listObjects: boolean;
+  inspectObject: boolean;
+  executeRead: boolean;
+  executeWrite: boolean;
+  export: boolean;
+  schemaMutation: boolean;
+}
+
 export interface DatabaseConnection {
   id: number;
   name: string;
   serverId: number;
   engine: DatabaseEngine | string;
+  category: ResourceCategory;
+  connectionMode: ConnectionMode;
+  capabilities: ResourceCapabilities;
+  driver: string;
+  namespace: string;
+  credentialsRef: string;
+  tlsConfig: string;
   host: string;
   port: number;
   username: string;

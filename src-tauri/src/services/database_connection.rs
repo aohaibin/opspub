@@ -17,9 +17,9 @@ use tokio_util::compat::TokioAsyncWriteCompatExt;
 use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{
-    DatabaseColumnInput, DatabaseColumnItem, DatabaseConnection, DatabaseConnectionInput,
-    DatabaseProbeResult, DatabaseQueryRequest, DatabaseQueryResult, DatabaseTableItem,
-    MongoCollectionItem, RedisKeyItem,
+    ConnectionMode, DatabaseColumnInput, DatabaseColumnItem, DatabaseConnection,
+    DatabaseConnectionInput, DatabaseProbeResult, DatabaseQueryRequest, DatabaseQueryResult,
+    DatabaseTableItem, MongoCollectionItem, RedisKeyItem, ResourceCapabilities, ResourceCategory,
 };
 use crate::models::{TerminalOpenRequest, WorkbenchCommandResult};
 use crate::services::server::ServerService;
@@ -49,10 +49,16 @@ impl DatabaseConnectionService {
         input: DatabaseConnectionInput,
     ) -> Result<DatabaseConnection, AppError> {
         validate_input(&input)?;
+        let engine = normalize_engine(&input.engine);
+        let category = ResourceCategory::for_engine(&engine);
+        let connection_mode = ConnectionMode::for_engine(&engine);
+        let capabilities_json = serde_json::to_string(&ResourceCapabilities::for_engine(&engine))?;
+        let driver = resource_driver_name(&engine);
+        let namespace = input.database_name.trim();
         let id = db.add_database_connection(
             input.name.trim(),
             input.server_id,
-            &normalize_engine(&input.engine),
+            &engine,
             input.host.trim(),
             input.port,
             input.username.trim(),
@@ -63,6 +69,13 @@ impl DatabaseConnectionService {
             input.prod_db_list.trim(),
             input.ssh_tunnel,
             input.ai_tier.trim(),
+            resource_category_name(category),
+            connection_mode_name(connection_mode),
+            &capabilities_json,
+            driver,
+            namespace,
+            "",
+            "{}",
         )?;
 
         if let Some(password) = input.password.as_deref().filter(|value| !value.is_empty()) {
@@ -82,11 +95,17 @@ impl DatabaseConnectionService {
         input: DatabaseConnectionInput,
     ) -> Result<DatabaseConnection, AppError> {
         validate_input(&input)?;
+        let engine = normalize_engine(&input.engine);
+        let category = ResourceCategory::for_engine(&engine);
+        let connection_mode = ConnectionMode::for_engine(&engine);
+        let capabilities_json = serde_json::to_string(&ResourceCapabilities::for_engine(&engine))?;
+        let driver = resource_driver_name(&engine);
+        let namespace = input.database_name.trim();
         let updated = db.update_database_connection(
             id,
             input.name.trim(),
             input.server_id,
-            &normalize_engine(&input.engine),
+            &engine,
             input.host.trim(),
             input.port,
             input.username.trim(),
@@ -97,6 +116,13 @@ impl DatabaseConnectionService {
             input.prod_db_list.trim(),
             input.ssh_tunnel,
             input.ai_tier.trim(),
+            resource_category_name(category),
+            connection_mode_name(connection_mode),
+            &capabilities_json,
+            driver,
+            namespace,
+            &format!("database-{id}"),
+            "{}",
         )?;
         if !updated {
             return Err(AppError::NotFound(format!(
@@ -929,11 +955,17 @@ fn is_mutating_sql(sql: &str) -> bool {
 }
 
 fn input_to_record(input: DatabaseConnectionInput) -> DatabaseConnection {
+    let engine = normalize_engine(&input.engine);
+    let driver = resource_driver_name(&engine).to_string();
+    let namespace = input.database_name.clone();
     DatabaseConnection {
         id: 0,
         name: input.name,
         server_id: input.server_id,
-        engine: normalize_engine(&input.engine),
+        category: ResourceCategory::for_engine(&engine),
+        connection_mode: ConnectionMode::for_engine(&engine),
+        capabilities: ResourceCapabilities::for_engine(&engine),
+        engine,
         host: input.host,
         port: input.port,
         username: input.username,
@@ -946,6 +978,43 @@ fn input_to_record(input: DatabaseConnectionInput) -> DatabaseConnection {
         ai_tier: input.ai_tier,
         created_at: String::new(),
         updated_at: String::new(),
+        driver,
+        namespace,
+        credentials_ref: "database-0".into(),
+        tls_config: "{}".into(),
+    }
+}
+
+fn resource_driver_name(engine: &str) -> &'static str {
+    match engine {
+        "postgresql" => "psql",
+        "redis" => "redis-cli",
+        "mongodb" => "mongosh",
+        "clickhouse" => "clickhouse-client",
+        "sqlite" => "sqlite-native",
+        "mysql" | "mariadb" => "mysql-native",
+        "oracle" => "oracle-native",
+        "sqlserver" => "sqlserver-native",
+        _ => "unavailable",
+    }
+}
+
+fn resource_category_name(category: ResourceCategory) -> &'static str {
+    match category {
+        ResourceCategory::Sql => "sql",
+        ResourceCategory::KeyValue => "key-value",
+        ResourceCategory::Document => "document",
+        ResourceCategory::Search => "search",
+        ResourceCategory::MessageQueue => "message-queue",
+        ResourceCategory::ObjectStorage => "object-storage",
+    }
+}
+
+fn connection_mode_name(mode: ConnectionMode) -> &'static str {
+    match mode {
+        ConnectionMode::Native => "native",
+        ConnectionMode::RemoteCli => "remote-cli",
+        ConnectionMode::Agent => "agent",
     }
 }
 
@@ -1820,7 +1889,10 @@ fn execute_remote(
 
 #[cfg(test)]
 mod tests {
-    use super::{execute_sqlite_query, normalize_engine, DatabaseConnection};
+    use super::{
+        execute_sqlite_query, normalize_engine, ConnectionMode, DatabaseConnection,
+        ResourceCapabilities, ResourceCategory,
+    };
     use rusqlite::Connection;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1838,6 +1910,9 @@ mod tests {
             name: "local-test".into(),
             server_id: 0,
             engine: "sqlite".into(),
+            category: ResourceCategory::Sql,
+            connection_mode: ConnectionMode::Native,
+            capabilities: ResourceCapabilities::for_engine("sqlite"),
             host: path.to_string_lossy().into_owned(),
             port: 0,
             username: String::new(),
@@ -1850,6 +1925,10 @@ mod tests {
             ai_tier: "default".into(),
             created_at: String::new(),
             updated_at: String::new(),
+            driver: "sqlite-native".into(),
+            namespace: "main".into(),
+            credentials_ref: "database-0".into(),
+            tls_config: "{}".into(),
         }
     }
 

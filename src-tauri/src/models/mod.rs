@@ -739,6 +739,9 @@ pub struct DatabaseConnection {
     pub name: String,
     pub server_id: i64,
     pub engine: String,
+    pub category: ResourceCategory,
+    pub connection_mode: ConnectionMode,
+    pub capabilities: ResourceCapabilities,
     pub host: String,
     pub port: i32,
     pub username: String,
@@ -751,6 +754,111 @@ pub struct DatabaseConnection {
     pub ai_tier: String,
     pub created_at: String,
     pub updated_at: String,
+    pub driver: String,
+    pub namespace: String,
+    pub credentials_ref: String,
+    pub tls_config: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResourceCategory {
+    Sql,
+    KeyValue,
+    Document,
+    Search,
+    MessageQueue,
+    ObjectStorage,
+}
+
+impl ResourceCategory {
+    pub fn for_engine(engine: &str) -> Self {
+        match engine.trim().to_ascii_lowercase().as_str() {
+            "redis" | "valkey" => Self::KeyValue,
+            "mongo" | "mongodb" | "couchdb" => Self::Document,
+            "elasticsearch" | "opensearch" => Self::Search,
+            "kafka" | "rabbitmq" | "mqtt" | "nats" => Self::MessageQueue,
+            "minio" => Self::ObjectStorage,
+            _ => Self::Sql,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectionMode {
+    Native,
+    RemoteCli,
+    Agent,
+}
+
+impl ConnectionMode {
+    pub fn for_engine(engine: &str) -> Self {
+        match engine.trim().to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" | "clickhouse" | "redis" | "mongodb" | "mongo" => {
+                Self::RemoteCli
+            }
+            _ => Self::Native,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResourceCapabilities {
+    pub test_connection: bool,
+    pub list_namespaces: bool,
+    pub list_objects: bool,
+    pub inspect_object: bool,
+    pub execute_read: bool,
+    pub execute_write: bool,
+    pub export: bool,
+    pub schema_mutation: bool,
+}
+
+impl ResourceCapabilities {
+    pub fn for_engine(engine: &str) -> Self {
+        let engine = engine.trim().to_ascii_lowercase();
+        match engine.as_str() {
+            "sqlite"
+            | "mysql"
+            | "mariadb"
+            | "postgres"
+            | "postgresql"
+            | "oracle"
+            | "sqlserver"
+            | "microsoft sql server"
+            | "mssql"
+            | "clickhouse" => Self {
+                test_connection: true,
+                list_namespaces: true,
+                list_objects: true,
+                inspect_object: true,
+                execute_read: true,
+                execute_write: true,
+                export: true,
+                schema_mutation: matches!(
+                    engine.as_str(),
+                    "sqlite" | "mysql" | "mariadb" | "sqlserver" | "mssql" | "microsoft sql server"
+                ),
+            },
+            "redis" => Self {
+                test_connection: true,
+                list_objects: true,
+                inspect_object: true,
+                execute_read: true,
+                ..Self::default()
+            },
+            "mongo" | "mongodb" => Self {
+                test_connection: true,
+                list_namespaces: true,
+                list_objects: true,
+                execute_read: true,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
 }
 
 /// 新建数据库连接请求。password 仅在 IPC 调用期间使用，成功后立即写入系统凭据管理器。

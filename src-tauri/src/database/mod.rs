@@ -13,7 +13,7 @@ use rusqlite::{backup::Backup, Connection, OptionalExtension};
 
 use crate::error::AppError;
 use crate::models::{
-    AppConfig, AuditLog, DatabaseConnection, McpToken, SensitiveEntry, Server,
+    AppConfig, AuditLog, DatabaseConnection, McpToken, ResourceCapabilities, SensitiveEntry, Server,
 };
 
 /// 数据库封装，线程安全
@@ -35,7 +35,8 @@ const SERVER_COLUMNS: &str =
 
 const DATABASE_CONNECTION_COLUMNS: &str =
     "id, name, server_id, engine, host, port, username, database_name, db_index, \
-     is_prod_protect, prod_databases, prod_db_list, ssh_tunnel, ai_tier, created_at, updated_at";
+     is_prod_protect, prod_databases, prod_db_list, ssh_tunnel, ai_tier, created_at, updated_at, \
+     category, connection_mode, capabilities_json, driver, namespace, credentials_ref, tls_config";
 
 const MCP_TOKEN_COLUMNS: &str =
     "id, name, client, server_scope, tool_scope, expires_at, status, token_hint, created_at, revoked_at";
@@ -80,11 +81,37 @@ fn map_server_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Server> {
 }
 
 fn map_database_connection_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DatabaseConnection> {
+    let engine: String = row.get(3)?;
+    let category: String = row.get(16)?;
+    let connection_mode: String = row.get(17)?;
+    let capabilities_json: String = row.get(18)?;
+    let capabilities = serde_json::from_str(&capabilities_json)
+        .ok()
+        .filter(|capabilities: &ResourceCapabilities| {
+            *capabilities != ResourceCapabilities::default()
+        })
+        .unwrap_or_else(|| ResourceCapabilities::for_engine(&engine));
     Ok(DatabaseConnection {
         id: row.get(0)?,
         name: row.get(1)?,
         server_id: row.get(2)?,
-        engine: row.get(3)?,
+        engine,
+        category: serde_json::from_value(serde_json::Value::String(category)).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                16,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        connection_mode: serde_json::from_value(serde_json::Value::String(connection_mode))
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    17,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
+        capabilities,
         host: row.get(4)?,
         port: row.get(5)?,
         username: row.get(6)?,
@@ -97,6 +124,17 @@ fn map_database_connection_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Data
         ai_tier: row.get(13)?,
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
+        driver: row.get(19)?,
+        namespace: row.get(20)?,
+        credentials_ref: {
+            let value: String = row.get(21)?;
+            if value.trim().is_empty() {
+                format!("database-{}", row.get::<_, i64>(0)?)
+            } else {
+                value
+            }
+        },
+        tls_config: row.get(22)?,
     })
 }
 
@@ -716,6 +754,13 @@ impl Database {
         prod_db_list: &str,
         ssh_tunnel: bool,
         ai_tier: &str,
+        category: &str,
+        connection_mode: &str,
+        capabilities_json: &str,
+        driver: &str,
+        namespace: &str,
+        credentials_ref: &str,
+        tls_config: &str,
     ) -> Result<i64, AppError> {
         let conn = self
             .conn
@@ -725,15 +770,22 @@ impl Database {
         conn.execute(
             "INSERT INTO database_connections
              (name, server_id, engine, host, port, username, database_name, db_index,
-              is_prod_protect, prod_databases, prod_db_list, ssh_tunnel, ai_tier, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+              is_prod_protect, prod_databases, prod_db_list, ssh_tunnel, ai_tier, created_at, updated_at,
+              category, connection_mode, capabilities_json, driver, namespace, credentials_ref, tls_config)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             rusqlite::params![
                 name, server_id, engine, host, port, username, database_name, db_index,
                 is_prod_protect as i32, prod_databases, prod_db_list, ssh_tunnel as i32,
-                ai_tier, now
+                ai_tier, now, category, connection_mode, capabilities_json, driver, namespace,
+                credentials_ref, tls_config
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE database_connections SET credentials_ref=?1 WHERE id=?2",
+            rusqlite::params![format!("database-{id}"), id],
+        )?;
+        Ok(id)
     }
 
     pub fn delete_database_connection(&self, id: i64) -> Result<bool, AppError> {
@@ -761,6 +813,13 @@ impl Database {
         prod_db_list: &str,
         ssh_tunnel: bool,
         ai_tier: &str,
+        category: &str,
+        connection_mode: &str,
+        capabilities_json: &str,
+        driver: &str,
+        namespace: &str,
+        credentials_ref: &str,
+        tls_config: &str,
     ) -> Result<bool, AppError> {
         let conn = self
             .conn
@@ -771,7 +830,9 @@ impl Database {
             "UPDATE database_connections SET name=?1, server_id=?2, engine=?3, host=?4,
              port=?5, username=?6, database_name=?7, db_index=?8, is_prod_protect=?9,
              prod_databases=?10, prod_db_list=?11, ssh_tunnel=?12, ai_tier=?13,
-             updated_at=?14 WHERE id=?15",
+             category=?14, connection_mode=?15, capabilities_json=?16,
+             driver=?17, namespace=?18, credentials_ref=?19, tls_config=?20,
+             updated_at=?21 WHERE id=?22",
             rusqlite::params![
                 name,
                 server_id,
@@ -786,6 +847,13 @@ impl Database {
                 prod_db_list,
                 ssh_tunnel as i32,
                 ai_tier,
+                category,
+                connection_mode,
+                capabilities_json,
+                driver,
+                namespace,
+                credentials_ref,
+                tls_config,
                 now,
                 id
             ],

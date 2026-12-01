@@ -85,12 +85,20 @@ fn map_database_connection_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Data
     let category: String = row.get(16)?;
     let connection_mode: String = row.get(17)?;
     let capabilities_json: String = row.get(18)?;
-    let capabilities = serde_json::from_str(&capabilities_json)
-        .ok()
-        .filter(|capabilities: &ResourceCapabilities| {
-            *capabilities != ResourceCapabilities::default()
-        })
-        .unwrap_or_else(|| ResourceCapabilities::for_engine(&engine));
+    let capabilities = match serde_json::from_str::<serde_json::Value>(&capabilities_json) {
+        Ok(serde_json::Value::Object(fields)) if fields.is_empty() => {
+            let legacy_engine = engine.trim().to_ascii_lowercase();
+            ResourceCapabilities::for_engine(match legacy_engine.as_str() {
+                "sql_server" | "sql-server" => "sqlserver",
+                _ => &legacy_engine,
+            })
+        }
+        Ok(value @ serde_json::Value::Object(_)) => {
+            serde_json::from_value(value).unwrap_or_default()
+        }
+        _ if capabilities_json.trim().is_empty() => ResourceCapabilities::for_engine(&engine),
+        _ => ResourceCapabilities::default(),
+    };
     Ok(DatabaseConnection {
         id: row.get(0)?,
         name: row.get(1)?,

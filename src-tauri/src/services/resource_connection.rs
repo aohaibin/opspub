@@ -1,6 +1,13 @@
 use std::net::IpAddr;
+use std::ops::ControlFlow;
 
 use serde::Deserialize;
+use sqlparser::ast::{Expr, Query, SetExpr, Statement, TableFactor, Visit, Visitor};
+use sqlparser::dialect::{
+    ClickHouseDialect, Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
+    SQLiteDialect,
+};
+use sqlparser::parser::Parser;
 
 use crate::error::AppError;
 use crate::models::{ConnectionMode, DatabaseConnection, ResourceCapabilities, ResourceCategory};
@@ -64,6 +71,124 @@ impl ResourceAdapter {
             return Err(unsupported("当前数据库驱动或连接模式尚未接入"));
         }
         Ok(adapter)
+    }
+}
+
+pub(super) fn effective_capabilities(
+    connection: &DatabaseConnection,
+) -> Result<ResourceCapabilities, AppError> {
+    let registered = ResourceAdapter::for_connection(connection)?.capabilities;
+    let saved = &connection.capabilities;
+    Ok(ResourceCapabilities {
+        test_connection: registered.test_connection && saved.test_connection,
+        list_namespaces: registered.list_namespaces && saved.list_namespaces,
+        list_objects: registered.list_objects && saved.list_objects,
+        inspect_object: registered.inspect_object && saved.inspect_object,
+        execute_read: registered.execute_read && saved.execute_read,
+        execute_write: registered.execute_write && saved.execute_write,
+        export: registered.export && saved.export,
+        schema_mutation: registered.schema_mutation && saved.schema_mutation,
+    })
+}
+
+pub(super) fn require_capability(supported: bool, operation: &str) -> Result<(), AppError> {
+    if supported {
+        Ok(())
+    } else {
+        Err(AppError::ResourceUnsupported(format!(
+            "当前连接未启用{operation}能力"
+        )))
+    }
+}
+
+pub(super) fn is_read_only_sql(engine: &str, sql: &str, restrict_functions: bool) -> bool {
+    // MySQL 可执行注释与 psql 元命令不属于可验证的只读 SQL。
+    if sql.contains("/*!") || sql.contains("/*M!") || sql.contains("/*m!") || sql.contains('\\') {
+        return false;
+    }
+    let dialect: &dyn Dialect = match normalize_engine(engine).as_str() {
+        "mysql" | "mariadb" => &MySqlDialect {},
+        "postgresql" => &PostgreSqlDialect {},
+        "sqlite" => &SQLiteDialect {},
+        "sqlserver" => &MsSqlDialect {},
+        "clickhouse" => &ClickHouseDialect {},
+        _ => &GenericDialect {},
+    };
+    // 未识别的语法按写入处理，避免方言扩展或组合语句绕过能力门禁。
+    let Ok(statements) = Parser::parse_sql(dialect, sql) else {
+        return false;
+    };
+    !statements.is_empty()
+        && statements
+            .visit(&mut ReadOnlySql { restrict_functions })
+            .is_continue()
+}
+
+struct ReadOnlySql {
+    restrict_functions: bool,
+}
+
+impl Visitor for ReadOnlySql {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+        match statement {
+            Statement::Query(_)
+            | Statement::Explain { analyze: false, .. }
+            | Statement::ExplainTable { .. }
+            | Statement::ShowColumns { .. }
+            | Statement::ShowCreate { .. }
+            | Statement::ShowDatabases { .. }
+            | Statement::ShowSchemas { .. }
+            | Statement::ShowTables { .. }
+            | Statement::ShowVariable { .. }
+            | Statement::ShowVariables { .. }
+            | Statement::ShowViews { .. } => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        }
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if query.locks.is_empty()
+            && query.pipe_operators.is_empty()
+            && query.settings.is_none()
+            && read_only_body(&query.body)
+        {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.restrict_functions && matches!(expr, Expr::Function(_)) {
+            // 无法在本地确认存储函数是否改变数据库状态。
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if self.restrict_functions
+            && matches!(
+                factor,
+                TableFactor::Table { args: Some(_), .. }
+                    | TableFactor::TableFunction { .. }
+                    | TableFactor::Function { .. }
+            )
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn read_only_body(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => select.into.is_none(),
+        SetExpr::SetOperation { left, right, .. } => read_only_body(left) && read_only_body(right),
+        SetExpr::Query(_) | SetExpr::Values(_) | SetExpr::Table(_) => true,
+        _ => false,
     }
 }
 

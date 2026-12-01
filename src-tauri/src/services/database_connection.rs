@@ -24,7 +24,8 @@ use crate::models::{
 };
 use crate::models::{TerminalOpenRequest, WorkbenchCommandResult};
 use crate::services::resource_connection::{
-    normalize_engine, ResourceAdapter, ResourceParams, ResourceRoute, SshTarget, TlsMode,
+    effective_capabilities, is_read_only_sql, normalize_engine, require_capability,
+    ResourceAdapter, ResourceParams, ResourceRoute, SshTarget, TlsMode,
 };
 use crate::services::server::ServerService;
 
@@ -44,13 +45,13 @@ struct DatabaseCredential {
 
 pub struct DatabaseConnectionService;
 
+static DATABASE_CONNECTION_WRITES: Mutex<()> = Mutex::new(());
+
 impl DatabaseConnectionService {
     pub fn list(db: &Database) -> Result<Vec<DatabaseConnection>, AppError> {
         let mut connections = db.get_all_database_connections()?;
         for connection in &mut connections {
-            connection.capabilities = ResourceAdapter::for_connection(connection)
-                .map(|adapter| adapter.capabilities)
-                .unwrap_or_default();
+            connection.capabilities = effective_capabilities(connection).unwrap_or_default();
         }
         Ok(connections)
     }
@@ -100,22 +101,45 @@ impl DatabaseConnectionService {
         id: i64,
         input: DatabaseConnectionInput,
     ) -> Result<DatabaseConnection, AppError> {
+        Self::update_with_credential_store(db, id, input, save_password, delete_password)
+    }
+
+    fn update_with_credential_store(
+        db: &Database,
+        id: i64,
+        input: DatabaseConnectionInput,
+        save: impl FnOnce(&str, &str) -> Result<(), AppError>,
+        remove: impl Fn(&str) -> Result<(), AppError>,
+    ) -> Result<DatabaseConnection, AppError> {
+        let _write = DATABASE_CONNECTION_WRITES
+            .lock()
+            .map_err(|_| AppError::Custom("数据库连接写入锁不可用".into()))?;
         let mut record = input_to_record(&input)?;
         let current = lookup_connection(db, id)?;
         record.tls_config.clone_from(&current.tls_config);
         ResourceParams::from_connection(&record).map_err(legacy_config_error)?;
+        if normalize_engine(&current.engine) == record.engine {
+            record.capabilities = effective_capabilities(&current)?;
+        }
         let capabilities_json = serde_json::to_string(&record.capabilities)?;
         let reference = DatabaseCredentialRef::from_connection(&current)?;
-        if input
-            .password
-            .as_ref()
-            .is_some_and(|value| !value.is_empty())
-            && !reference.owned
-        {
-            return Err(AppError::ResourceInvalidConfig(
-                "请在系统凭据管理器中修改此连接引用的凭据".into(),
-            ));
-        }
+        let new_account =
+            if let Some(password) = input.password.as_deref().filter(|value| !value.is_empty()) {
+                if !reference.owned {
+                    return Err(AppError::ResourceInvalidConfig(
+                        "请在系统凭据管理器中修改此连接引用的凭据".into(),
+                    ));
+                }
+                // 写入独立条目后才提交 SQLite 引用。中途失败时，旧引用始终指向旧凭据。
+                let account = format!("{}-{}", owned_credential_account(id), uuid::Uuid::new_v4());
+                if let Err(error) = save(&account, password) {
+                    cleanup_credential(&account, &remove);
+                    return Err(error);
+                }
+                Some(account)
+            } else {
+                None
+            };
         let updated = db.update_database_connection(
             id,
             record.name.trim(),
@@ -136,33 +160,46 @@ impl DatabaseConnectionService {
             &capabilities_json,
             &record.driver,
             &record.namespace,
-            &reference.account,
+            new_account.as_deref().unwrap_or(&reference.account),
             &current.tls_config,
-        )?;
-        if !updated {
-            return Err(AppError::NotFound(format!(
-                "database connection {id} does not exist"
-            )));
+        );
+        let result = updated.and_then(|updated| {
+            if updated {
+                Ok(())
+            } else {
+                Err(AppError::NotFound(format!(
+                    "database connection {id} does not exist"
+                )))
+            }
+        });
+        if let Some(account) = &new_account {
+            if result.is_ok() {
+                cleanup_credential(&reference.account, &remove);
+            } else {
+                cleanup_credential(account, &remove);
+            }
         }
-        if let Some(password) = input.password.as_deref().filter(|value| !value.is_empty()) {
-            save_password(&reference.account, password)?;
-        }
+        result?;
         db.get_database_connection(id)?.ok_or_else(|| {
             AppError::NotFound(format!("database connection {id} disappeared after update"))
         })
     }
 
     pub fn delete(db: &Database, id: i64) -> Result<bool, AppError> {
+        let _write = DATABASE_CONNECTION_WRITES
+            .lock()
+            .map_err(|_| AppError::Custom("数据库连接写入锁不可用".into()))?;
         let Some(connection) = db.get_database_connection(id)? else {
             return Ok(false);
         };
         let deleted = db.delete_database_connection(id)?;
         // 连接只管理自己的条目。其他引用可能由多个资源共享。
-        if deleted
-            && DatabaseCredentialRef::from_connection(&connection)
-                .is_ok_and(|reference| reference.owned)
-        {
-            delete_password(&owned_credential_account(id))?;
+        if deleted {
+            if let Ok(reference) = DatabaseCredentialRef::from_connection(&connection) {
+                if reference.owned {
+                    cleanup_credential(&reference.account, &delete_password);
+                }
+            }
         }
         Ok(deleted)
     }
@@ -186,7 +223,9 @@ impl DatabaseConnectionService {
                 Some(read_draft_password(&password)?)
             }
             _ => match saved {
-                Some(connection) if !is_sqlite_engine(&record.engine) => get_password(&connection)?,
+                Some(connection) if !is_sqlite_engine(&record.engine) => {
+                    get_password(db, &connection)?
+                }
                 _ => None,
             },
         };
@@ -202,8 +241,9 @@ impl DatabaseConnectionService {
 
     pub fn test_saved(db: &Database, id: i64) -> Result<DatabaseProbeResult, AppError> {
         let connection = get_connection(db, id)?;
+        require_capability(connection.capabilities.test_connection, "测试连接")?;
         let started = Instant::now();
-        let result = run_probe(db, &connection, get_password(&connection)?.as_deref());
+        let result = run_probe(db, &connection, get_password(db, &connection)?.as_deref());
         Ok(DatabaseProbeResult {
             ok: result.is_ok(),
             message: result
@@ -226,7 +266,16 @@ impl DatabaseConnectionService {
         }
         let connection = get_connection(db, request.connection_id)?;
         if !is_sql_engine(&connection.engine) {
-            return Err(AppError::InvalidInput("当前连接不是 SQL 数据库".into()));
+            return Err(AppError::ResourceUnsupported(
+                "当前连接不支持执行 SQL".into(),
+            ));
+        }
+        let capabilities = &connection.capabilities;
+        let read_only = is_read_only_sql(&connection.engine, sql, !capabilities.execute_write);
+        // 通用 SQL 入口允许组合语句和返回查询结果，始终要求读能力。
+        require_capability(capabilities.execute_read, "查询")?;
+        if !read_only {
+            require_capability(capabilities.execute_write, "写入")?;
         }
         let protected_database = if is_sqlite_engine(&connection.engine) {
             Some("main")
@@ -235,14 +284,14 @@ impl DatabaseConnectionService {
         };
         if connection.is_prod_protect
             && is_protected_database(&connection, protected_database)
-            && is_mutating_sql(sql)
+            && !read_only
         {
             return Err(AppError::InvalidInput(
                 "当前数据库启用了生产保护，仅允许执行查询类 SQL（SELECT/SHOW/DESCRIBE/EXPLAIN）"
                     .into(),
             ));
         }
-        let password = get_password(&connection)?;
+        let password = get_password(db, &connection)?;
         if is_sqlite_engine(&connection.engine) {
             let started = Instant::now();
             let (columns, rows, affected_rows) = execute_sqlite_query(&connection, sql)?;
@@ -285,14 +334,14 @@ impl DatabaseConnectionService {
                 time_ms: started.elapsed().as_millis() as u64,
             });
         }
-        let command = build_sql_command(
+        let started = Instant::now();
+        let output = execute_remote_sql(
+            db,
             &connection,
             password.as_deref(),
             sql,
             request.database_name.as_deref(),
         )?;
-        let started = Instant::now();
-        let output = execute_remote(db, connection.server_id, command)?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(if output.stderr.trim().is_empty() {
                 format!("数据库查询失败（退出码 {}）", output.exit_code)
@@ -312,6 +361,8 @@ impl DatabaseConnectionService {
     /// 列出 SQL 数据库中的库名。数据库名来自远端数据库服务，不再使用前端演示数据。
     pub fn list_sql_databases(db: &Database, id: i64) -> Result<Vec<String>, AppError> {
         let connection = get_connection(db, id)?;
+        require_capability(connection.capabilities.list_namespaces, "列出命名空间")?;
+        require_capability(connection.capabilities.execute_read, "查询")?;
         if !is_sql_engine(&connection.engine) {
             return Err(AppError::InvalidInput("当前连接不是 SQL 数据库".into()));
         }
@@ -335,7 +386,7 @@ impl DatabaseConnectionService {
             let (_, rows, _) = execute_mysql_query(
                 db,
                 &connection,
-                get_password(&connection)?.as_deref(),
+                get_password(db, &connection)?.as_deref(),
                 sql,
                 None,
             )?;
@@ -349,7 +400,7 @@ impl DatabaseConnectionService {
             let (_, rows, _) = execute_native_sql_query(
                 db,
                 &connection,
-                get_password(&connection)?.as_deref(),
+                get_password(db, &connection)?.as_deref(),
                 sql,
                 None,
             )?;
@@ -358,13 +409,13 @@ impl DatabaseConnectionService {
                 .filter_map(|row| row.first().cloned())
                 .collect());
         }
-        let command = build_sql_command(
+        let output = execute_remote_sql(
+            db,
             &connection,
-            get_password(&connection)?.as_deref(),
+            get_password(db, &connection)?.as_deref(),
             sql,
             None,
         )?;
-        let output = execute_remote(db, connection.server_id, command)?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(database_command_error(
                 &output.stderr,
@@ -381,6 +432,8 @@ impl DatabaseConnectionService {
         database_name: Option<&str>,
     ) -> Result<Vec<DatabaseTableItem>, AppError> {
         let connection = get_connection(db, id)?;
+        require_capability(connection.capabilities.execute_read, "查询")?;
+        require_capability(connection.capabilities.list_objects, "列出对象")?;
         if !is_sql_engine(&connection.engine) {
             return Err(AppError::InvalidInput("当前连接不是 SQL 数据库".into()));
         }
@@ -414,7 +467,7 @@ impl DatabaseConnectionService {
             let (_, rows, _) = execute_mysql_query(
                 db,
                 &connection,
-                get_password(&connection)?.as_deref(),
+                get_password(db, &connection)?.as_deref(),
                 sql,
                 database_name,
             )?;
@@ -436,7 +489,7 @@ impl DatabaseConnectionService {
             let (_, rows, _) = execute_native_sql_query(
                 db,
                 &connection,
-                get_password(&connection)?.as_deref(),
+                get_password(db, &connection)?.as_deref(),
                 sql,
                 database_name,
             )?;
@@ -454,13 +507,13 @@ impl DatabaseConnectionService {
                 })
                 .collect());
         }
-        let command = build_sql_command(
+        let output = execute_remote_sql(
+            db,
             &connection,
-            get_password(&connection)?.as_deref(),
+            get_password(db, &connection)?.as_deref(),
             sql,
             database_name,
         )?;
-        let output = execute_remote(db, connection.server_id, command)?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(database_command_error(
                 &output.stderr,
@@ -505,6 +558,8 @@ impl DatabaseConnectionService {
         table_name: &str,
     ) -> Result<Vec<DatabaseColumnItem>, AppError> {
         let connection = get_connection(db, id)?;
+        require_capability(connection.capabilities.execute_read, "查询")?;
+        require_capability(connection.capabilities.inspect_object, "查看对象")?;
         validate_identifier(table_name)?;
         let engine = normalize_engine(&connection.engine);
         let database = database_name.filter(|value| !value.trim().is_empty());
@@ -538,7 +593,7 @@ impl DatabaseConnectionService {
             execute_mysql_query(
                 db,
                 &connection,
-                get_password(&connection)?.as_deref(),
+                get_password(db, &connection)?.as_deref(),
                 &query,
                 database,
             )?
@@ -546,18 +601,18 @@ impl DatabaseConnectionService {
             execute_native_sql_query(
                 db,
                 &connection,
-                get_password(&connection)?.as_deref(),
+                get_password(db, &connection)?.as_deref(),
                 &query,
                 database,
             )?
         } else {
-            let command = build_sql_command(
+            let output = execute_remote_sql(
+                db,
                 &connection,
-                get_password(&connection)?.as_deref(),
+                get_password(db, &connection)?.as_deref(),
                 &query,
                 database,
             )?;
-            let output = execute_remote(db, connection.server_id, command)?;
             if output.exit_code != 0 {
                 return Err(AppError::Custom(database_command_error(
                     &output.stderr,
@@ -741,6 +796,7 @@ impl DatabaseConnectionService {
         sql: String,
         database_name: Option<&str>,
     ) -> Result<bool, AppError> {
+        require_capability(connection.capabilities.schema_mutation, "修改结构")?;
         let result = Self::execute_query(
             db,
             DatabaseQueryRequest {
@@ -759,23 +815,17 @@ impl DatabaseConnectionService {
         limit: u32,
     ) -> Result<Vec<RedisKeyItem>, AppError> {
         let connection = get_connection(db, id)?;
+        require_capability(connection.capabilities.execute_read, "查询")?;
+        require_capability(connection.capabilities.list_objects, "列出对象")?;
         if normalize_engine(&connection.engine) != "redis" {
             return Err(AppError::InvalidInput("当前连接不是 Redis".into()));
         }
         let limit = limit.clamp(1, 500);
         let pattern = pattern.unwrap_or("*").trim();
-        let password = get_password(&connection)?;
-        let auth = redis_auth(password.as_deref());
-        let command = format!(
-            "redis-cli {auth} -h {host} -p {port} -n {db} --scan --pattern {pattern} | head -n {limit}",
-            auth = auth,
-            host = shell_quote(&connection.host),
-            port = connection.port,
-            db = connection.db_index,
-            pattern = shell_quote(pattern),
-            limit = limit,
-        );
-        let output = execute_remote(db, connection.server_id, command)?;
+        let password = get_password(db, &connection)?;
+        let args = format!("--scan --pattern {}", shell_quote(pattern));
+        let command = redis_command(&connection, password.is_some(), &args, Some(limit));
+        let output = execute_remote(db, connection.server_id, &command, password.as_deref())?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(output.stderr.trim().to_string()));
         }
@@ -795,19 +845,15 @@ impl DatabaseConnectionService {
             return Err(AppError::InvalidInput("Redis 键不能为空".into()));
         }
         let connection = get_connection(db, id)?;
+        require_capability(connection.capabilities.execute_read, "查询")?;
+        require_capability(connection.capabilities.inspect_object, "查看对象")?;
         if normalize_engine(&connection.engine) != "redis" {
             return Err(AppError::InvalidInput("当前连接不是 Redis".into()));
         }
-        let auth = redis_auth(get_password(&connection)?.as_deref());
-        let command = format!(
-            "redis-cli {auth} -h {host} -p {port} -n {db} --raw GET {key}",
-            auth = auth,
-            host = shell_quote(&connection.host),
-            port = connection.port,
-            db = connection.db_index,
-            key = shell_quote(key),
-        );
-        let output = execute_remote(db, connection.server_id, command)?;
+        let password = get_password(db, &connection)?;
+        let args = format!("--raw GET {}", shell_quote(key));
+        let command = redis_command(&connection, password.is_some(), &args, None);
+        let output = execute_remote(db, connection.server_id, &command, password.as_deref())?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(output.stderr.trim().to_string()));
         }
@@ -819,15 +865,18 @@ impl DatabaseConnectionService {
         id: i64,
     ) -> Result<Vec<MongoCollectionItem>, AppError> {
         let connection = get_connection(db, id)?;
+        require_capability(connection.capabilities.execute_read, "查询")?;
+        require_capability(connection.capabilities.list_objects, "列出对象")?;
         if normalize_engine(&connection.engine) != "mongodb" {
             return Err(AppError::InvalidInput("当前连接不是 MongoDB".into()));
         }
+        let password = get_password(db, &connection)?;
         let command = mongo_command(
             &connection,
-            get_password(&connection)?.as_deref(),
             "db.getCollectionNames().join('\\n')",
+            password.is_some(),
         )?;
-        let output = execute_remote(db, connection.server_id, command)?;
+        let output = execute_remote(db, connection.server_id, &command, password.as_deref())?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(output.stderr.trim().to_string()));
         }
@@ -857,6 +906,7 @@ impl DatabaseConnectionService {
             ));
         }
         let connection = get_connection(db, id)?;
+        require_capability(connection.capabilities.execute_read, "查询")?;
         if normalize_engine(&connection.engine) != "mongodb" {
             return Err(AppError::InvalidInput("当前连接不是 MongoDB".into()));
         }
@@ -866,12 +916,9 @@ impl DatabaseConnectionService {
             js_quote(collection),
             limit
         );
-        let command = mongo_command(
-            &connection,
-            get_password(&connection)?.as_deref(),
-            &expression,
-        )?;
-        let output = execute_remote(db, connection.server_id, command)?;
+        let password = get_password(db, &connection)?;
+        let command = mongo_command(&connection, &expression, password.is_some())?;
+        let output = execute_remote(db, connection.server_id, &command, password.as_deref())?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(output.stderr.trim().to_string()));
         }
@@ -917,26 +964,6 @@ fn is_protected_database(connection: &DatabaseConnection, database_name: Option<
                     .iter()
                     .any(|item| item.eq_ignore_ascii_case(database))
             })
-}
-
-fn is_mutating_sql(sql: &str) -> bool {
-    let statement = sql.trim_start().to_ascii_lowercase();
-    [
-        "insert ",
-        "update ",
-        "delete ",
-        "replace ",
-        "alter ",
-        "drop ",
-        "truncate ",
-        "create ",
-        "grant ",
-        "revoke ",
-        "call ",
-        "do ",
-    ]
-    .iter()
-    .any(|prefix| statement.starts_with(prefix))
 }
 
 fn input_to_record(input: &DatabaseConnectionInput) -> Result<DatabaseConnection, AppError> {
@@ -1006,6 +1033,7 @@ fn lookup_connection(db: &Database, id: i64) -> Result<DatabaseConnection, AppEr
 
 fn get_connection(db: &Database, id: i64) -> Result<DatabaseConnection, AppError> {
     let mut connection = lookup_connection(db, id)?;
+    connection.capabilities = effective_capabilities(&connection)?;
     apply_connection_params(&mut connection)?;
     Ok(connection)
 }
@@ -1031,6 +1059,7 @@ fn owned_credential_account(id: i64) -> String {
 struct DatabaseCredentialRef {
     account: String,
     owned: bool,
+    required: bool,
 }
 
 impl DatabaseCredentialRef {
@@ -1041,7 +1070,17 @@ impl DatabaseCredentialRef {
             return Ok(Self {
                 account: owned,
                 owned: true,
+                required: false,
             });
+        }
+        if let Some(version) = account.strip_prefix(&format!("{owned}-")) {
+            if uuid::Uuid::parse_str(version).is_ok() {
+                return Ok(Self {
+                    account: account.into(),
+                    owned: true,
+                    required: true,
+                });
+            }
         }
         // 旧条目按连接 ID 隔离。显式引用使用独立前缀，避免读取其他连接的旧条目。
         if !account.starts_with("resource-")
@@ -1058,11 +1097,12 @@ impl DatabaseCredentialRef {
         Ok(Self {
             account: account.into(),
             owned: false,
+            required: true,
         })
     }
 
     fn read(&self) -> Result<Option<String>, AppError> {
-        read_password(&entry_for(&self.account)?, !self.owned)
+        read_password(&entry_for(&self.account)?, self.required)
     }
 }
 
@@ -1092,9 +1132,21 @@ fn save_password(account: &str, password: &str) -> Result<(), AppError> {
     write_password(&entry_for(account)?, password)
 }
 
-fn get_password(connection: &DatabaseConnection) -> Result<Option<String>, AppError> {
+fn get_password(
+    db: &Database,
+    connection: &DatabaseConnection,
+) -> Result<Option<String>, AppError> {
     if is_sqlite_engine(&connection.engine) {
         return Ok(None);
+    }
+    let _write = DATABASE_CONNECTION_WRITES
+        .lock()
+        .map_err(|_| AppError::Custom("数据库连接写入锁不可用".into()))?;
+    // 查询可能在轮换前读到旧配置，避免将新密码用于旧目标或因旧条目被清理而无密码重试。
+    if lookup_connection(db, connection.id)?.credentials_ref != connection.credentials_ref {
+        return Err(AppError::ResourceAuthRequired(
+            "数据库凭据已更新，请重试当前操作".into(),
+        ));
     }
     DatabaseCredentialRef::from_connection(connection)?.read()
 }
@@ -1132,6 +1184,12 @@ fn delete_password(account: &str) -> Result<(), AppError> {
     remove_password(&entry_for(account)?)
 }
 
+fn cleanup_credential(account: &str, remove: &impl Fn(&str) -> Result<(), AppError>) {
+    if remove(account).is_err() {
+        log::warn!("清理已解除引用的数据库凭据失败");
+    }
+}
+
 fn remove_password(entry: &Entry) -> Result<(), AppError> {
     match entry.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
@@ -1144,6 +1202,7 @@ fn run_probe(
     connection: &DatabaseConnection,
     password: Option<&str>,
 ) -> Result<String, AppError> {
+    require_capability(connection.capabilities.test_connection, "测试连接")?;
     // 测试连接也可能从独立后台线程进入，不能只依赖 Tauri 启动钩子。
     ensure_rustls_provider();
     if is_sqlite_engine(&connection.engine) {
@@ -1161,79 +1220,100 @@ fn run_probe(
             display_database_engine(&connection.engine)
         ));
     }
-    let command = match normalize_engine(&connection.engine).as_str() {
-        "redis" => format!(
-            "redis-cli {} -h {} -p {} -n {} PING",
-            redis_auth(password),
-            shell_quote(&connection.host),
-            connection.port,
-            connection.db_index
-        ),
-        "mongodb" => mongo_command(connection, password, "db.runCommand({ ping: 1 }).ok")?,
-        _ => build_sql_command(connection, password, "SELECT 1", None)?,
+    let output = match normalize_engine(&connection.engine).as_str() {
+        "redis" => {
+            let command = redis_command(connection, password.is_some(), "PING", None);
+            execute_remote(db, connection.server_id, &command, password)?
+        }
+        "mongodb" => {
+            let command = mongo_command(
+                connection,
+                "db.runCommand({ ping: 1 }).ok",
+                password.is_some(),
+            )?;
+            execute_remote(db, connection.server_id, &command, password)?
+        }
+        _ => execute_remote_sql(db, connection, password, "SELECT 1", None)?,
     };
-    let output = execute_remote(db, connection.server_id, command)?;
     if output.exit_code != 0 {
-        return Err(AppError::Custom(output.stderr.trim().to_string()));
+        return Err(AppError::Custom(database_command_error(
+            &output.stderr,
+            output.exit_code,
+        )));
     }
     Ok(output.stdout)
 }
 
-fn build_sql_command(
+fn execute_remote_sql(
+    db: &Database,
     connection: &DatabaseConnection,
     password: Option<&str>,
     sql: &str,
     database_name: Option<&str>,
+) -> Result<WorkbenchCommandResult, AppError> {
+    let command = build_sql_command(connection, password.is_some(), sql, database_name)?;
+    execute_remote(db, connection.server_id, &command, password)
+}
+
+fn build_sql_command(
+    connection: &DatabaseConnection,
+    prompt: bool,
+    sql: &str,
+    database_name: Option<&str>,
 ) -> Result<String, AppError> {
-    let engine = normalize_engine(&connection.engine);
     let database = database_name
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(&connection.database_name);
     let host = shell_quote(&connection.host);
     let user = shell_quote(&connection.username);
     let sql = shell_quote(sql);
-    let password = password.unwrap_or_default();
-    match engine.as_str() {
-        "sqlite" => Err(AppError::Custom(
-            "SQLite 必须使用应用内置驱动连接".into(),
+    let port = connection.port;
+    match normalize_engine(&connection.engine).as_str() {
+        "postgresql" => {
+            let prompt = if prompt { "-W" } else { "-w" };
+            let database = shell_quote(if database.is_empty() {
+                "postgres"
+            } else {
+                database
+            });
+            Ok(format!(
+                "psql -X {prompt} -A -F '\t' -P footer=off -h {host} -p {port} -U {user} -d {database} -c {sql}"
+            ))
+        }
+        "clickhouse" => {
+            let prompt = if prompt { "--ask-password" } else { "" };
+            Ok(format!(
+                "clickhouse-client --host {host} --port {port} --user {user} {prompt} --format TSVWithNames --query {sql}"
+            ))
+        }
+        _ => Err(AppError::InvalidInput(
+            "SQL CLI unavailable for this engine".into(),
         )),
-        "mysql" | "mariadb" => Err(AppError::Custom(
-            "MySQL/MariaDB 必须使用应用内置驱动连接".into(),
-        )),
-        "oracle" | "sqlserver" => Err(AppError::Custom(
-            "Oracle/SQL Server 必须使用应用内置驱动连接".into(),
-        )),
-        "postgresql" => Ok(format!(
-            "PGPASSWORD={} psql -A -F '\t' -P footer=off -h {} -p {} -U {} {} -c {}",
-            shell_quote(password), host, connection.port, user,
-            if database.is_empty() { shell_quote("postgres") } else { shell_quote(database) }, sql
-        )),
-        "clickhouse" => Ok(format!(
-            "clickhouse-client --host {} --port {} --user {} --password {} --format TSVWithNames --query {}",
-            host, connection.port, user, shell_quote(password), sql
-        )),
-        _ => Err(AppError::InvalidInput("当前连接不支持 SQL 查询".into())),
     }
 }
 
 fn mongo_command(
     connection: &DatabaseConnection,
-    password: Option<&str>,
     expression: &str,
+    prompt: bool,
 ) -> Result<String, AppError> {
+    if prompt && connection.username.trim().is_empty() {
+        return Err(AppError::ResourceInvalidConfig(
+            "MongoDB 密码认证需要用户名".into(),
+        ));
+    }
     let mut command = format!(
-        "mongosh --quiet --host {}:{}",
+        "mongosh --quiet --norc --eval {} --host {} --port {}",
+        shell_quote(expression),
         shell_quote(&connection.host),
-        connection.port
+        connection.port,
     );
+    // 仅传用户名时，mongosh 会从 stdin 读取密码。
     if !connection.username.trim().is_empty() {
         command.push_str(&format!(
             " --username {}",
             shell_quote(&connection.username)
         ));
-    }
-    if let Some(password) = password.filter(|value| !value.is_empty()) {
-        command.push_str(&format!(" --password {}", shell_quote(password)));
     }
     if !connection.database_name.trim().is_empty() {
         command.push_str(&format!(
@@ -1241,15 +1321,30 @@ fn mongo_command(
             shell_quote(&connection.database_name)
         ));
     }
-    command.push_str(&format!(" --eval {}", shell_quote(expression)));
     Ok(command)
 }
 
-fn redis_auth(password: Option<&str>) -> String {
-    password
-        .filter(|value| !value.is_empty())
-        .map(|value| format!("--pass {}", shell_quote(value)))
-        .unwrap_or_default()
+fn redis_command(
+    connection: &DatabaseConnection,
+    prompt: bool,
+    args: &str,
+    limit: Option<u32>,
+) -> String {
+    let host = shell_quote(&connection.host);
+    let prompt = if prompt { "--askpass" } else { "" };
+    let mut command = format!(
+        "redis-cli {prompt} -e -h {host} -p {} -n {} {args}",
+        connection.port, connection.db_index
+    );
+    if let Some(limit) = limit {
+        // 达到上限后停止扫描，保留 CLI 的实际错误状态。
+        let pipeline = format!(
+            "{command} | head -n {limit}; status=(\"${{PIPESTATUS[@]}}\"); \
+             test \"${{status[1]}}\" = 0 && {{ test \"${{status[0]}}\" = 0 || test \"${{status[0]}}\" = 141; }}"
+        );
+        command = format!("bash -c {}", shell_quote(&pipeline));
+    }
+    command
 }
 
 fn shell_quote(value: &str) -> String {
@@ -1961,8 +2056,10 @@ fn database_command_error(stderr: &str, exit_code: i32) -> String {
 fn execute_remote(
     db: &Database,
     server_id: i64,
-    command: String,
+    command: &str,
+    password: Option<&str>,
 ) -> Result<WorkbenchCommandResult, AppError> {
+    validate_cli_password(password)?;
     let (_, session): (_, Session) = ServerService::connect_terminal(
         db,
         &TerminalOpenRequest {
@@ -1974,27 +2071,88 @@ fn execute_remote(
     )?;
     let mut channel = session
         .channel_session()
-        .map_err(|error| AppError::Custom(format!("创建数据库命令通道失败: {error}")))?;
+        .map_err(|error| AppError::Custom(format!("创建数据库 SSH 通道失败: {error}")))?;
+    // 无 PTY，丢弃提示和诊断，避免客户端错误回显凭据。
+    if password.is_some() {
+        channel
+            .handle_extended_data(ssh2::ExtendedData::Ignore)
+            .map_err(|_| AppError::Custom("隔离数据库客户端诊断输出失败".into()))?;
+    }
     channel
-        .exec(&command)
-        .map_err(|error| AppError::Custom(format!("执行数据库命令失败: {error}")))?;
+        .exec(command)
+        .map_err(|_| AppError::Custom("启动数据库客户端失败".into()))?;
+    if let Some(password) = password {
+        write_cli_password(&mut channel, password)?;
+    }
+    channel
+        .send_eof()
+        .map_err(|_| AppError::Custom("关闭数据库客户端输入失败".into()))?;
     let mut stdout = String::new();
     let mut stderr = String::new();
     channel
         .read_to_string(&mut stdout)
-        .map_err(|error| AppError::Custom(format!("读取数据库输出失败: {error}")))?;
-    channel
-        .stderr()
-        .read_to_string(&mut stderr)
-        .map_err(|error| AppError::Custom(format!("读取数据库错误输出失败: {error}")))?;
+        .map_err(|_| AppError::Custom("读取数据库客户端输出失败".into()))?;
+    if password.is_none() {
+        channel
+            .stderr()
+            .read_to_string(&mut stderr)
+            .map_err(|_| AppError::Custom("读取数据库客户端诊断失败".into()))?;
+    }
     channel
         .wait_close()
-        .map_err(|error| AppError::Custom(format!("等待数据库命令结束失败: {error}")))?;
-    Ok(WorkbenchCommandResult {
+        .map_err(|_| AppError::Custom("等待数据库客户端退出失败".into()))?;
+    Ok(cli_output(
         stdout,
         stderr,
-        exit_code: channel.exit_status().unwrap_or(1),
-    })
+        channel.exit_status().unwrap_or(1),
+        password,
+    ))
+}
+
+fn validate_cli_password(password: Option<&str>) -> Result<(), AppError> {
+    if password.is_some_and(|value| value.bytes().any(|byte| matches!(byte, 0..=31 | 127))) {
+        return Err(AppError::ResourceInvalidConfig(
+            "数据库客户端密码须为不含控制字符的单行文本".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_cli_password(input: &mut impl Write, password: &str) -> Result<(), AppError> {
+    input
+        .write_all(password.as_bytes())
+        .and_then(|()| input.write_all(b"\n"))
+        .and_then(|()| input.flush())
+        .map_err(|_| AppError::Custom("写入数据库客户端认证输入失败".into()))
+}
+
+fn cli_output(
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+    password: Option<&str>,
+) -> WorkbenchCommandResult {
+    if let Some(password) = password.filter(|password| !password.is_empty()) {
+        // 丢弃认证调用的诊断和失败输出，成功结果中的原样回显也需遮蔽。
+        return WorkbenchCommandResult {
+            stdout: if exit_code == 0 {
+                stdout.replace(password, "[REDACTED]")
+            } else {
+                String::new()
+            },
+            stderr: if exit_code == 0 {
+                String::new()
+            } else {
+                format!("数据库客户端执行失败（退出码 {exit_code}），请检查凭据和服务连接")
+            },
+            exit_code,
+        };
+    }
+    WorkbenchCommandResult {
+        stdout,
+        stderr,
+        exit_code,
+    }
 }
 
 #[cfg(test)]
@@ -2325,5 +2483,264 @@ mod tests {
             .expect("read explicit reference")
             .is_some_and(|password| password == sample));
         assert!(read_draft_password(sample).is_ok_and(|password| password == sample));
+    }
+
+    #[test]
+    fn cli_credentials_travel_only_through_stdin_and_outputs_are_redacted() {
+        use super::{
+            build_sql_command, cli_output, mongo_command, redis_command, validate_cli_password,
+            write_cli_password,
+        };
+        let password = "Synthetic ' \" $ \\ 中文";
+        let mut connection = mysql_record();
+        connection.engine = "postgresql".into();
+        let postgres = build_sql_command(&connection, true, "SELECT 1", None).expect("psql");
+        connection.engine = "clickhouse".into();
+        let clickhouse =
+            build_sql_command(&connection, true, "SELECT 1", None).expect("clickhouse");
+        connection.username = "sample-user".into();
+        let mongo = mongo_command(&connection, "1", true).expect("mongosh");
+        let redis = redis_command(&connection, true, "PING", None);
+        for (command, prompt) in [
+            (&postgres, "-W"),
+            (&clickhouse, "--ask-password"),
+            (&mongo, "--username"),
+            (&redis, "--askpass"),
+        ] {
+            assert!(command.contains(prompt));
+            assert!(!command.contains(password));
+            for variable in ["PGPASSWORD", "REDISCLI_AUTH", " --password ", " --pass "] {
+                assert!(!command.contains(variable));
+            }
+        }
+        validate_cli_password(Some(password)).expect("valid password");
+        let mut stdin = Vec::new();
+        write_cli_password(&mut stdin, password).expect("write dedicated input");
+        assert_eq!(stdin, format!("{password}\n").as_bytes());
+        assert!(validate_cli_password(Some("invalid\nline")).is_err());
+        let failed = cli_output(
+            password.into(),
+            format!("echoed {password}"),
+            1,
+            Some(password),
+        );
+        assert!(failed.stdout.is_empty());
+        assert!(!failed.stderr.contains(password));
+        let ok = cli_output(
+            format!("column\n{password}"),
+            password.into(),
+            0,
+            Some(password),
+        );
+        assert_eq!(ok.stdout, "column\n[REDACTED]");
+        assert!(ok.stderr.is_empty());
+    }
+
+    fn store_connection(db: &Database, engine: &str, path: &str, capabilities: &str) -> i64 {
+        let local = engine == "sqlite";
+        db.add_database_connection(
+            "Before",
+            if local { 0 } else { 1 },
+            engine,
+            path,
+            if local { 0 } else { 3306 },
+            "",
+            "",
+            0,
+            false,
+            "",
+            "",
+            false,
+            "default",
+            "sql",
+            "native",
+            capabilities,
+            "",
+            "",
+            "",
+            "{}",
+        )
+        .expect("save connection")
+    }
+
+    #[test]
+    fn credential_write_failure_preserves_connection_and_old_credential() {
+        use std::{cell::RefCell, collections::HashMap};
+
+        let app_db = tempfile::NamedTempFile::new().expect("app database");
+        let path = app_db.path().to_str().expect("app database path");
+        let db = Database::init(path).expect("init");
+        let id = store_connection(&db, "mysql", "old.example.test", "{}");
+        let before = super::lookup_connection(&db, id).expect("old record");
+        let old_account = before.credentials_ref.clone();
+        let entries = RefCell::new(HashMap::from([(
+            old_account.clone(),
+            "old value".to_string(),
+        )]));
+        let input = serde_json::from_value::<DatabaseConnectionInput>(json!({
+            "name": "After", "engine": "mysql", "serverId": 1,
+            "host": "new.example.test", "port": 3307, "password": "new value"
+        }))
+        .expect("input");
+        let remove = |account: &str| {
+            entries.borrow_mut().remove(account);
+            Ok(())
+        };
+        let error = DatabaseConnectionService::update_with_credential_store(
+            &db,
+            id,
+            input.clone(),
+            |account, password| {
+                assert_ne!(account, old_account);
+                entries
+                    .borrow_mut()
+                    .insert(account.to_owned(), password.to_owned());
+                Err(AppError::Custom(
+                    "simulated credential write failure".into(),
+                ))
+            },
+            remove,
+        )
+        .expect_err("failed password write");
+        assert!(error.to_string().contains("simulated"));
+        let current = super::lookup_connection(&db, id).expect("preserved record");
+        assert_eq!(
+            serde_json::to_value(current).expect("record"),
+            serde_json::to_value(&before).expect("record")
+        );
+        assert_eq!(
+            *entries.borrow(),
+            HashMap::from([(old_account.clone(), "old value".into())])
+        );
+
+        let sqlite = Connection::open(path).expect("open app database");
+        sqlite
+            .execute_batch(
+                "CREATE TRIGGER reject_update BEFORE UPDATE ON database_connections
+             BEGIN SELECT RAISE(ABORT, 'simulated database failure'); END;",
+            )
+            .expect("install failing trigger");
+        let save = |account: &str, password: &str| {
+            assert_eq!(
+                super::lookup_connection(&db, id)?.credentials_ref,
+                old_account
+            );
+            entries
+                .borrow_mut()
+                .insert(account.to_owned(), password.to_owned());
+            Ok(())
+        };
+        assert!(matches!(
+            DatabaseConnectionService::update_with_credential_store(
+                &db,
+                id,
+                input.clone(),
+                save,
+                remove
+            ),
+            Err(AppError::Database(_))
+        ));
+        assert_eq!(
+            serde_json::to_value(super::lookup_connection(&db, id).expect("preserved record"))
+                .expect("record"),
+            serde_json::to_value(&before).expect("record")
+        );
+        assert_eq!(
+            *entries.borrow(),
+            HashMap::from([(old_account.clone(), "old value".into())])
+        );
+        sqlite
+            .execute_batch("DROP TRIGGER reject_update")
+            .expect("remove failing trigger");
+
+        let updated =
+            DatabaseConnectionService::update_with_credential_store(&db, id, input, save, remove)
+                .expect("rotate password");
+        assert_eq!(updated.name, "After");
+        assert_eq!(updated.port, 3307);
+        assert!(matches!(
+            super::get_password(&db, &before),
+            Err(AppError::ResourceAuthRequired(_))
+        ));
+        assert!(
+            DatabaseCredentialRef::from_connection(&updated)
+                .expect("rotated reference")
+                .owned
+        );
+        assert_eq!(
+            *entries.borrow(),
+            HashMap::from([(updated.credentials_ref, "new value".into())])
+        );
+    }
+
+    #[test]
+    fn service_gates_reads_writes_and_schema_changes_with_persisted_capabilities() {
+        use crate::models::DatabaseQueryRequest;
+        let file = tempfile::NamedTempFile::new().expect("SQLite file");
+        let sqlite = Connection::open(file.path()).expect("open SQLite");
+        sqlite
+            .execute_batch("CREATE TABLE items (id INTEGER)")
+            .expect("seed");
+        let db = Database::init(":memory:").expect("init");
+        let path = file.path().to_str().expect("file path");
+        let read_only = store_connection(
+            &db,
+            "sqlite",
+            path,
+            r#"{"executeRead":true,"executeWrite":false}"#,
+        );
+        let disabled = store_connection(
+            &db,
+            "sqlite",
+            path,
+            r#"{"executeRead":false,"executeWrite":false}"#,
+        );
+        let schema_disabled = store_connection(
+            &db,
+            "sqlite",
+            path,
+            r#"{"executeRead":true,"executeWrite":true}"#,
+        );
+        let run = |connection_id, sql: &str| {
+            DatabaseConnectionService::execute_query(
+                &db,
+                DatabaseQueryRequest {
+                    connection_id,
+                    sql: sql.to_owned(),
+                    database_name: None,
+                },
+            )
+        };
+        assert!(run(read_only, "WITH x AS (SELECT 1 AS id) SELECT id FROM x").is_ok());
+        for sql in [
+            "/* comment */ INSERT INTO items VALUES (1)",
+            "WITH x AS (SELECT 1) INSERT INTO items SELECT * FROM x",
+            "SELECT 1; DELETE FROM items",
+        ] {
+            assert!(matches!(
+                run(read_only, sql),
+                Err(AppError::ResourceUnsupported(_))
+            ));
+        }
+        assert!(matches!(
+            run(disabled, "SELECT 1"),
+            Err(AppError::ResourceUnsupported(_))
+        ));
+        assert!(matches!(
+            DatabaseConnectionService::drop_database_column(
+                &db,
+                schema_disabled,
+                None,
+                "items",
+                "id"
+            ),
+            Err(AppError::ResourceUnsupported(_))
+        ));
+        assert_eq!(
+            sqlite
+                .query_row("SELECT count(*) FROM items", [], |row| row.get::<_, i64>(0))
+                .expect("count"),
+            0
+        );
     }
 }

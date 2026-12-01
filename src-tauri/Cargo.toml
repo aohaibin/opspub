@@ -58,6 +58,7 @@ hmac = "0.12"
 sha2 = "0.10"
 # 正则匹配（危险命令黑名单）
 regex = "1"
+sqlparser = { version = "0.62", default-features = false, features = ["std", "visitor"] }
 # 并发 HashMap（SSH session pool）
 dashmap = "5"
 # UUID（工单/会话 ID）

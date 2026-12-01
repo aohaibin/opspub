@@ -19,6 +19,7 @@ pub mod mobile_companion;
 pub mod model_service;
 pub mod policy;
 pub mod remote_desktop;
+pub mod resource_connection;
 pub mod sensitive;
 pub mod server;
 pub mod server_form;

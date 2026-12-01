@@ -16,14 +16,19 @@ use tokio_util::compat::TokioAsyncWriteCompatExt;
 
 use crate::database::Database;
 use crate::error::AppError;
+use crate::models::{ConnectionMode, ResourceCategory};
 use crate::models::{
-    ConnectionMode, DatabaseColumnInput, DatabaseColumnItem, DatabaseConnection,
-    DatabaseConnectionInput, DatabaseProbeResult, DatabaseQueryRequest, DatabaseQueryResult,
-    DatabaseTableItem, MongoCollectionItem, RedisKeyItem, ResourceCapabilities, ResourceCategory,
+    DatabaseColumnInput, DatabaseColumnItem, DatabaseConnection, DatabaseConnectionInput,
+    DatabaseProbeResult, DatabaseQueryRequest, DatabaseQueryResult, DatabaseTableItem,
+    MongoCollectionItem, RedisKeyItem,
 };
 use crate::models::{TerminalOpenRequest, WorkbenchCommandResult};
+use crate::services::resource_connection::{
+    normalize_engine, ResourceAdapter, ResourceParams, ResourceRoute, SshTarget, TlsMode,
+};
 use crate::services::server::ServerService;
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 const DATABASE_CREDENTIAL_SERVICE: &str = "com.opsentr.yunwei.database";
 
 /// Rustls 依赖同时包含多个 provider 时，连接建立前必须显式选择一个。
@@ -32,7 +37,7 @@ fn ensure_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct DatabaseCredential {
     password: String,
 }
@@ -41,45 +46,46 @@ pub struct DatabaseConnectionService;
 
 impl DatabaseConnectionService {
     pub fn list(db: &Database) -> Result<Vec<DatabaseConnection>, AppError> {
-        db.get_all_database_connections()
+        let mut connections = db.get_all_database_connections()?;
+        for connection in &mut connections {
+            connection.capabilities = ResourceAdapter::for_connection(connection)
+                .map(|adapter| adapter.capabilities)
+                .unwrap_or_default();
+        }
+        Ok(connections)
     }
 
     pub fn create(
         db: &Database,
         input: DatabaseConnectionInput,
     ) -> Result<DatabaseConnection, AppError> {
-        validate_input(&input)?;
-        let engine = normalize_engine(&input.engine);
-        let category = ResourceCategory::for_engine(&engine);
-        let connection_mode = ConnectionMode::for_engine(&engine);
-        let capabilities_json = serde_json::to_string(&ResourceCapabilities::for_engine(&engine))?;
-        let driver = resource_driver_name(&engine);
-        let namespace = input.database_name.trim();
+        let record = input_to_record(&input)?;
+        let capabilities_json = serde_json::to_string(&record.capabilities)?;
         let id = db.add_database_connection(
-            input.name.trim(),
-            input.server_id,
-            &engine,
-            input.host.trim(),
-            input.port,
-            input.username.trim(),
-            input.database_name.trim(),
-            input.db_index,
-            input.is_prod_protect,
-            input.prod_databases.trim(),
-            input.prod_db_list.trim(),
-            input.ssh_tunnel,
-            input.ai_tier.trim(),
-            resource_category_name(category),
-            connection_mode_name(connection_mode),
+            record.name.trim(),
+            record.server_id,
+            &record.engine,
+            record.host.trim(),
+            record.port,
+            record.username.trim(),
+            record.database_name.trim(),
+            record.db_index,
+            record.is_prod_protect,
+            record.prod_databases.trim(),
+            record.prod_db_list.trim(),
+            record.ssh_tunnel,
+            record.ai_tier.trim(),
+            resource_category_name(record.category),
+            connection_mode_name(record.connection_mode),
             &capabilities_json,
-            driver,
-            namespace,
+            &record.driver,
+            &record.namespace,
             "",
             "{}",
         )?;
 
         if let Some(password) = input.password.as_deref().filter(|value| !value.is_empty()) {
-            if let Err(error) = save_password(id, password) {
+            if let Err(error) = save_password(&owned_credential_account(id), password) {
                 let _ = db.delete_database_connection(id);
                 return Err(error);
             }
@@ -94,35 +100,44 @@ impl DatabaseConnectionService {
         id: i64,
         input: DatabaseConnectionInput,
     ) -> Result<DatabaseConnection, AppError> {
-        validate_input(&input)?;
-        let engine = normalize_engine(&input.engine);
-        let category = ResourceCategory::for_engine(&engine);
-        let connection_mode = ConnectionMode::for_engine(&engine);
-        let capabilities_json = serde_json::to_string(&ResourceCapabilities::for_engine(&engine))?;
-        let driver = resource_driver_name(&engine);
-        let namespace = input.database_name.trim();
+        let mut record = input_to_record(&input)?;
+        let current = lookup_connection(db, id)?;
+        record.tls_config.clone_from(&current.tls_config);
+        ResourceParams::from_connection(&record).map_err(legacy_config_error)?;
+        let capabilities_json = serde_json::to_string(&record.capabilities)?;
+        let reference = DatabaseCredentialRef::from_connection(&current)?;
+        if input
+            .password
+            .as_ref()
+            .is_some_and(|value| !value.is_empty())
+            && !reference.owned
+        {
+            return Err(AppError::ResourceInvalidConfig(
+                "请在系统凭据管理器中修改此连接引用的凭据".into(),
+            ));
+        }
         let updated = db.update_database_connection(
             id,
-            input.name.trim(),
-            input.server_id,
-            &engine,
-            input.host.trim(),
-            input.port,
-            input.username.trim(),
-            input.database_name.trim(),
-            input.db_index,
-            input.is_prod_protect,
-            input.prod_databases.trim(),
-            input.prod_db_list.trim(),
-            input.ssh_tunnel,
-            input.ai_tier.trim(),
-            resource_category_name(category),
-            connection_mode_name(connection_mode),
+            record.name.trim(),
+            record.server_id,
+            &record.engine,
+            record.host.trim(),
+            record.port,
+            record.username.trim(),
+            record.database_name.trim(),
+            record.db_index,
+            record.is_prod_protect,
+            record.prod_databases.trim(),
+            record.prod_db_list.trim(),
+            record.ssh_tunnel,
+            record.ai_tier.trim(),
+            resource_category_name(record.category),
+            connection_mode_name(record.connection_mode),
             &capabilities_json,
-            driver,
-            namespace,
-            &format!("database-{id}"),
-            "{}",
+            &record.driver,
+            &record.namespace,
+            &reference.account,
+            &current.tls_config,
         )?;
         if !updated {
             return Err(AppError::NotFound(format!(
@@ -130,7 +145,7 @@ impl DatabaseConnectionService {
             )));
         }
         if let Some(password) = input.password.as_deref().filter(|value| !value.is_empty()) {
-            save_password(id, password)?;
+            save_password(&reference.account, password)?;
         }
         db.get_database_connection(id)?.ok_or_else(|| {
             AppError::NotFound(format!("database connection {id} disappeared after update"))
@@ -138,9 +153,16 @@ impl DatabaseConnectionService {
     }
 
     pub fn delete(db: &Database, id: i64) -> Result<bool, AppError> {
+        let Some(connection) = db.get_database_connection(id)? else {
+            return Ok(false);
+        };
         let deleted = db.delete_database_connection(id)?;
-        if deleted {
-            delete_password(id)?;
+        // 连接只管理自己的条目。其他引用可能由多个资源共享。
+        if deleted
+            && DatabaseCredentialRef::from_connection(&connection)
+                .is_ok_and(|reference| reference.owned)
+        {
+            delete_password(&owned_credential_account(id))?;
         }
         Ok(deleted)
     }
@@ -149,14 +171,23 @@ impl DatabaseConnectionService {
         db: &Database,
         input: DatabaseConnectionInput,
     ) -> Result<DatabaseProbeResult, AppError> {
-        validate_input(&input)?;
+        let mut record = input_to_record(&input)?;
         let started = Instant::now();
-        let record = input_to_record(input.clone());
+        let saved = input
+            .connection_id
+            .map(|id| lookup_connection(db, id))
+            .transpose()?;
+        if let Some(saved) = &saved {
+            record.tls_config.clone_from(&saved.tls_config);
+            ResourceParams::from_connection(&record).map_err(legacy_config_error)?;
+        }
         let password = match input.password.filter(|value| !value.is_empty()) {
-            Some(password) => Some(password),
-            None => match input.connection_id {
-                Some(id) => get_password(id)?,
-                None => None,
+            Some(password) if !is_sqlite_engine(&record.engine) => {
+                Some(read_draft_password(&password)?)
+            }
+            _ => match saved {
+                Some(connection) if !is_sqlite_engine(&record.engine) => get_password(&connection)?,
+                _ => None,
             },
         };
         let result = run_probe(db, &record, password.as_deref());
@@ -172,7 +203,7 @@ impl DatabaseConnectionService {
     pub fn test_saved(db: &Database, id: i64) -> Result<DatabaseProbeResult, AppError> {
         let connection = get_connection(db, id)?;
         let started = Instant::now();
-        let result = run_probe(db, &connection, get_password(id)?.as_deref());
+        let result = run_probe(db, &connection, get_password(&connection)?.as_deref());
         Ok(DatabaseProbeResult {
             ok: result.is_ok(),
             message: result
@@ -211,7 +242,7 @@ impl DatabaseConnectionService {
                     .into(),
             ));
         }
-        let password = get_password(connection.id)?;
+        let password = get_password(&connection)?;
         if is_sqlite_engine(&connection.engine) {
             let started = Instant::now();
             let (columns, rows, affected_rows) = execute_sqlite_query(&connection, sql)?;
@@ -301,8 +332,13 @@ impl DatabaseConnectionService {
             _ => "SHOW DATABASES",
         };
         if is_mysql_engine(&connection.engine) {
-            let (_, rows, _) =
-                execute_mysql_query(db, &connection, get_password(id)?.as_deref(), sql, None)?;
+            let (_, rows, _) = execute_mysql_query(
+                db,
+                &connection,
+                get_password(&connection)?.as_deref(),
+                sql,
+                None,
+            )?;
             return Ok(rows
                 .into_iter()
                 .filter_map(|row| row.into_iter().next())
@@ -310,14 +346,24 @@ impl DatabaseConnectionService {
                 .collect());
         }
         if is_sqlserver_engine(&connection.engine) {
-            let (_, rows, _) =
-                execute_native_sql_query(db, &connection, get_password(id)?.as_deref(), sql, None)?;
+            let (_, rows, _) = execute_native_sql_query(
+                db,
+                &connection,
+                get_password(&connection)?.as_deref(),
+                sql,
+                None,
+            )?;
             return Ok(rows
                 .into_iter()
                 .filter_map(|row| row.first().cloned())
                 .collect());
         }
-        let command = build_sql_command(&connection, get_password(id)?.as_deref(), sql, None)?;
+        let command = build_sql_command(
+            &connection,
+            get_password(&connection)?.as_deref(),
+            sql,
+            None,
+        )?;
         let output = execute_remote(db, connection.server_id, command)?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(database_command_error(
@@ -368,7 +414,7 @@ impl DatabaseConnectionService {
             let (_, rows, _) = execute_mysql_query(
                 db,
                 &connection,
-                get_password(id)?.as_deref(),
+                get_password(&connection)?.as_deref(),
                 sql,
                 database_name,
             )?;
@@ -390,7 +436,7 @@ impl DatabaseConnectionService {
             let (_, rows, _) = execute_native_sql_query(
                 db,
                 &connection,
-                get_password(id)?.as_deref(),
+                get_password(&connection)?.as_deref(),
                 sql,
                 database_name,
             )?;
@@ -410,7 +456,7 @@ impl DatabaseConnectionService {
         }
         let command = build_sql_command(
             &connection,
-            get_password(id)?.as_deref(),
+            get_password(&connection)?.as_deref(),
             sql,
             database_name,
         )?;
@@ -492,7 +538,7 @@ impl DatabaseConnectionService {
             execute_mysql_query(
                 db,
                 &connection,
-                get_password(id)?.as_deref(),
+                get_password(&connection)?.as_deref(),
                 &query,
                 database,
             )?
@@ -500,13 +546,17 @@ impl DatabaseConnectionService {
             execute_native_sql_query(
                 db,
                 &connection,
-                get_password(id)?.as_deref(),
+                get_password(&connection)?.as_deref(),
                 &query,
                 database,
             )?
         } else {
-            let command =
-                build_sql_command(&connection, get_password(id)?.as_deref(), &query, database)?;
+            let command = build_sql_command(
+                &connection,
+                get_password(&connection)?.as_deref(),
+                &query,
+                database,
+            )?;
             let output = execute_remote(db, connection.server_id, command)?;
             if output.exit_code != 0 {
                 return Err(AppError::Custom(database_command_error(
@@ -714,7 +764,7 @@ impl DatabaseConnectionService {
         }
         let limit = limit.clamp(1, 500);
         let pattern = pattern.unwrap_or("*").trim();
-        let password = get_password(id)?;
+        let password = get_password(&connection)?;
         let auth = redis_auth(password.as_deref());
         let command = format!(
             "redis-cli {auth} -h {host} -p {port} -n {db} --scan --pattern {pattern} | head -n {limit}",
@@ -748,7 +798,7 @@ impl DatabaseConnectionService {
         if normalize_engine(&connection.engine) != "redis" {
             return Err(AppError::InvalidInput("当前连接不是 Redis".into()));
         }
-        let auth = redis_auth(get_password(id)?.as_deref());
+        let auth = redis_auth(get_password(&connection)?.as_deref());
         let command = format!(
             "redis-cli {auth} -h {host} -p {port} -n {db} --raw GET {key}",
             auth = auth,
@@ -774,7 +824,7 @@ impl DatabaseConnectionService {
         }
         let command = mongo_command(
             &connection,
-            get_password(id)?.as_deref(),
+            get_password(&connection)?.as_deref(),
             "db.getCollectionNames().join('\\n')",
         )?;
         let output = execute_remote(db, connection.server_id, command)?;
@@ -816,81 +866,16 @@ impl DatabaseConnectionService {
             js_quote(collection),
             limit
         );
-        let command = mongo_command(&connection, get_password(id)?.as_deref(), &expression)?;
+        let command = mongo_command(
+            &connection,
+            get_password(&connection)?.as_deref(),
+            &expression,
+        )?;
         let output = execute_remote(db, connection.server_id, command)?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(output.stderr.trim().to_string()));
         }
         Ok(output.stdout.trim().to_string())
-    }
-}
-
-fn validate_input(input: &DatabaseConnectionInput) -> Result<(), AppError> {
-    if input.name.trim().is_empty() {
-        return Err(AppError::InvalidInput("连接名称不能为空".into()));
-    }
-    let engine = normalize_engine(&input.engine);
-    if is_sqlite_engine(&engine) {
-        if input.host.trim().is_empty() {
-            return Err(AppError::InvalidInput(
-                "SQLite 数据库文件路径不能为空".into(),
-            ));
-        }
-        if input.server_id != 0 {
-            return Err(AppError::InvalidInput(
-                "SQLite 连接仅支持本机数据库文件".into(),
-            ));
-        }
-        if input.port != 0 {
-            return Err(AppError::InvalidInput("SQLite 不需要填写数据库端口".into()));
-        }
-        return Ok(());
-    }
-    if is_oracle_engine(&engine) && input.database_name.trim().is_empty() {
-        return Err(AppError::InvalidInput("Oracle 服务名不能为空".into()));
-    }
-    if input.host.trim().is_empty() {
-        return Err(AppError::InvalidInput("数据库主机地址不能为空".into()));
-    }
-    if input.server_id <= 0 {
-        return Err(AppError::InvalidInput("请选择用于 SSH 访问的服务器".into()));
-    }
-    if !(1..=65535).contains(&input.port) {
-        return Err(AppError::InvalidInput(
-            "数据库端口必须在 1-65535 之间".into(),
-        ));
-    }
-    if ![
-        "sqlite",
-        "mysql",
-        "mariadb",
-        "postgresql",
-        "oracle",
-        "sqlserver",
-        "redis",
-        "mongodb",
-        "clickhouse",
-    ]
-    .contains(&engine.as_str())
-    {
-        return Err(AppError::InvalidInput(format!(
-            "暂不支持 {} 数据库引擎",
-            input.engine
-        )));
-    }
-    Ok(())
-}
-
-fn normalize_engine(engine: &str) -> String {
-    match engine.trim().to_ascii_lowercase().as_str() {
-        "mysql" => "mysql".into(),
-        "mariadb" => "mariadb".into(),
-        "postgres" | "postgresql" => "postgresql".into(),
-        "microsoft sql server" | "mssql" | "sql_server" | "sql-server" => "sqlserver".into(),
-        "mongo" | "mongodb" => "mongodb".into(),
-        "redis" => "redis".into(),
-        "clickhouse" => "clickhouse".into(),
-        other => other.to_string(),
     }
 }
 
@@ -954,48 +939,44 @@ fn is_mutating_sql(sql: &str) -> bool {
     .any(|prefix| statement.starts_with(prefix))
 }
 
-fn input_to_record(input: DatabaseConnectionInput) -> DatabaseConnection {
+fn input_to_record(input: &DatabaseConnectionInput) -> Result<DatabaseConnection, AppError> {
     let engine = normalize_engine(&input.engine);
-    let driver = resource_driver_name(&engine).to_string();
-    let namespace = input.database_name.clone();
-    DatabaseConnection {
+    let adapter = ResourceAdapter::for_engine(&engine).map_err(legacy_config_error)?;
+    let mut record = DatabaseConnection {
         id: 0,
-        name: input.name,
+        name: input.name.trim().into(),
         server_id: input.server_id,
-        category: ResourceCategory::for_engine(&engine),
-        connection_mode: ConnectionMode::for_engine(&engine),
-        capabilities: ResourceCapabilities::for_engine(&engine),
+        category: adapter.category,
+        connection_mode: adapter.mode,
+        capabilities: adapter.capabilities,
         engine,
-        host: input.host,
+        host: input.host.trim().into(),
         port: input.port,
-        username: input.username,
-        database_name: input.database_name,
+        username: input.username.trim().into(),
+        database_name: input.database_name.trim().into(),
         db_index: input.db_index,
         is_prod_protect: input.is_prod_protect,
-        prod_databases: input.prod_databases,
-        prod_db_list: input.prod_db_list,
+        prod_databases: input.prod_databases.trim().into(),
+        prod_db_list: input.prod_db_list.trim().into(),
         ssh_tunnel: input.ssh_tunnel,
-        ai_tier: input.ai_tier,
+        ai_tier: input.ai_tier.trim().into(),
         created_at: String::new(),
         updated_at: String::new(),
-        driver,
-        namespace,
-        credentials_ref: "database-0".into(),
+        driver: adapter.driver.into(),
+        namespace: input.database_name.trim().into(),
+        credentials_ref: String::new(),
         tls_config: "{}".into(),
-    }
+    };
+    apply_connection_params(&mut record).map_err(legacy_config_error)?;
+    Ok(record)
 }
 
-fn resource_driver_name(engine: &str) -> &'static str {
-    match engine {
-        "postgresql" => "psql",
-        "redis" => "redis-cli",
-        "mongodb" => "mongosh",
-        "clickhouse" => "clickhouse-client",
-        "sqlite" => "sqlite-native",
-        "mysql" | "mariadb" => "mysql-native",
-        "oracle" => "oracle-native",
-        "sqlserver" => "sqlserver-native",
-        _ => "unavailable",
+fn legacy_config_error(error: AppError) -> AppError {
+    match error {
+        AppError::ResourceInvalidConfig(message) | AppError::ResourceUnsupported(message) => {
+            AppError::InvalidInput(message)
+        }
+        error => error,
     }
 }
 
@@ -1018,39 +999,143 @@ fn connection_mode_name(mode: ConnectionMode) -> &'static str {
     }
 }
 
-fn get_connection(db: &Database, id: i64) -> Result<DatabaseConnection, AppError> {
+fn lookup_connection(db: &Database, id: i64) -> Result<DatabaseConnection, AppError> {
     db.get_database_connection(id)?
-        .ok_or_else(|| AppError::NotFound(format!("数据库连接 {} 不存在", id)))
+        .ok_or_else(|| AppError::NotFound(format!("数据库连接 {id} 不存在")))
 }
 
-fn entry_for(id: i64) -> Result<Entry, AppError> {
-    Entry::new(DATABASE_CREDENTIAL_SERVICE, &format!("database-{id}"))
-        .map_err(|error| AppError::Custom(format!("访问数据库系统凭据失败: {error}")))
+fn get_connection(db: &Database, id: i64) -> Result<DatabaseConnection, AppError> {
+    let mut connection = lookup_connection(db, id)?;
+    apply_connection_params(&mut connection)?;
+    Ok(connection)
 }
 
-fn save_password(id: i64, password: &str) -> Result<(), AppError> {
-    let payload = serde_json::to_string(&DatabaseCredential {
-        password: password.into(),
-    })?;
-    entry_for(id)?
-        .set_password(&payload)
-        .map_err(|error| AppError::Custom(format!("保存数据库凭据失败: {error}")))
+fn apply_connection_params(connection: &mut DatabaseConnection) -> Result<(), AppError> {
+    let params = ResourceParams::from_connection(connection)?;
+    let host = match params.route {
+        ResourceRoute::LocalFile => connection.host.trim(),
+        ResourceRoute::Direct { host, .. } => host,
+        ResourceRoute::SshTunnel(target) | ResourceRoute::RemoteCli(target) => target.host,
+    };
+    let host = host.to_string();
+    let namespace = params.namespace.to_string();
+    connection.host = host;
+    connection.database_name = namespace;
+    Ok(())
 }
 
-fn get_password(id: i64) -> Result<Option<String>, AppError> {
-    match entry_for(id)?.get_password() {
-        Ok(payload) => Ok(Some(
-            serde_json::from_str::<DatabaseCredential>(&payload)?.password,
-        )),
-        Err(KeyringError::NoEntry) => Ok(None),
-        Err(error) => Err(AppError::Custom(format!("读取数据库凭据失败: {error}"))),
+fn owned_credential_account(id: i64) -> String {
+    format!("database-{id}")
+}
+
+struct DatabaseCredentialRef {
+    account: String,
+    owned: bool,
+}
+
+impl DatabaseCredentialRef {
+    fn from_connection(connection: &DatabaseConnection) -> Result<Self, AppError> {
+        let owned = owned_credential_account(connection.id);
+        let account = connection.credentials_ref.trim();
+        if account.is_empty() || account == owned {
+            return Ok(Self {
+                account: owned,
+                owned: true,
+            });
+        }
+        // 旧条目按连接 ID 隔离。显式引用使用独立前缀，避免读取其他连接的旧条目。
+        if !account.starts_with("resource-")
+            || account.len() <= "resource-".len()
+            || account.len() > 128
+            || !account
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(AppError::ResourceInvalidConfig(
+                "数据库凭据引用格式无效".into(),
+            ));
+        }
+        Ok(Self {
+            account: account.into(),
+            owned: false,
+        })
+    }
+
+    fn read(&self) -> Result<Option<String>, AppError> {
+        read_password(&entry_for(&self.account)?, !self.owned)
     }
 }
 
-fn delete_password(id: i64) -> Result<(), AppError> {
-    match entry_for(id)?.delete_credential() {
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn entry_for(account: &str) -> Result<Entry, AppError> {
+    Entry::new(DATABASE_CREDENTIAL_SERVICE, account)
+        .map_err(|_| AppError::Custom("访问数据库系统凭据失败".into()))
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn entry_for(_account: &str) -> Result<Entry, AppError> {
+    Err(AppError::ResourceUnsupported(
+        "当前平台缺少数据库系统凭据后端".into(),
+    ))
+}
+
+fn write_password(entry: &Entry, password: &str) -> Result<(), AppError> {
+    let payload = serde_json::to_string(&DatabaseCredential {
+        password: password.into(),
+    })?;
+    entry
+        .set_password(&payload)
+        .map_err(|_| AppError::Custom("保存数据库系统凭据失败".into()))
+}
+
+fn save_password(account: &str, password: &str) -> Result<(), AppError> {
+    write_password(&entry_for(account)?, password)
+}
+
+fn get_password(connection: &DatabaseConnection) -> Result<Option<String>, AppError> {
+    if is_sqlite_engine(&connection.engine) {
+        return Ok(None);
+    }
+    DatabaseCredentialRef::from_connection(connection)?.read()
+}
+
+fn read_password(entry: &Entry, required: bool) -> Result<Option<String>, AppError> {
+    let missing = || AppError::ResourceAuthRequired("数据库凭据缺失或无效，请重新设置凭据".into());
+    match entry.get_password() {
+        Ok(payload) => {
+            let credential: DatabaseCredential =
+                serde_json::from_str(&payload).map_err(|_| missing())?;
+            if credential.password.is_empty() {
+                return if required { Err(missing()) } else { Ok(None) };
+            }
+            Ok(Some(credential.password))
+        }
+        // 旧连接允许无密码登录，例如 Redis 或使用本地信任认证的 PostgreSQL。
+        Err(KeyringError::NoEntry) if !required => Ok(None),
+        Err(KeyringError::NoEntry | KeyringError::BadEncoding(_)) => Err(missing()),
+        Err(_) => Err(AppError::Custom("读取数据库系统凭据失败".into())),
+    }
+}
+
+fn read_draft_password(password: &str) -> Result<String, AppError> {
+    // 旧命令支持先测试再保存。使用独立临时条目，避免覆盖已保存凭据。
+    let entry = entry_for(&format!("draft-{}", uuid::Uuid::new_v4()))?;
+    let result = write_password(&entry, password).and_then(|()| {
+        read_password(&entry, true)?
+            .ok_or_else(|| AppError::ResourceAuthRequired("数据库测试凭据缺失".into()))
+    });
+    remove_password(&entry)?;
+    result
+}
+
+fn delete_password(account: &str) -> Result<(), AppError> {
+    remove_password(&entry_for(account)?)
+}
+
+fn remove_password(entry: &Entry) -> Result<(), AppError> {
+    match entry.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-        Err(error) => Err(AppError::Custom(format!("删除数据库凭据失败: {error}"))),
+        Err(_) => Err(AppError::Custom("删除数据库系统凭据失败".into())),
     }
 }
 
@@ -1251,20 +1336,9 @@ fn execute_oracle_query(
 ) -> Result<(Vec<String>, Vec<Vec<String>>, usize), AppError> {
     ensure_rustls_provider();
     let password = password.unwrap_or_default().to_string();
-    let tunnel = if connection.ssh_tunnel {
-        Some(open_database_tunnel(db, connection)?)
-    } else {
-        None
-    };
-    let host = if tunnel.is_some() {
-        "127.0.0.1"
-    } else {
-        &connection.host
-    };
-    let port = tunnel
-        .as_ref()
-        .map(|value| value.port)
-        .unwrap_or(connection.port as u16);
+    let NativeEndpoint {
+        host, port, tunnel, ..
+    } = native_endpoint(db, connection)?;
     let service_name = connection.database_name.clone();
     let username = connection.username.clone();
     let sql = sql.to_string();
@@ -1327,20 +1401,12 @@ fn execute_sqlserver_query(
 ) -> Result<(Vec<String>, Vec<Vec<String>>, usize), AppError> {
     ensure_rustls_provider();
     let password = password.unwrap_or_default().to_string();
-    let tunnel = if connection.ssh_tunnel {
-        Some(open_database_tunnel(db, connection)?)
-    } else {
-        None
-    };
-    let host = if tunnel.is_some() {
-        "127.0.0.1"
-    } else {
-        &connection.host
-    };
-    let port = tunnel
-        .as_ref()
-        .map(|value| value.port)
-        .unwrap_or(connection.port as u16);
+    let NativeEndpoint {
+        host,
+        port,
+        tunnel,
+        tls,
+    } = native_endpoint(db, connection)?;
     let database = database_name
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(&connection.database_name)
@@ -1356,13 +1422,24 @@ fn execute_sqlserver_query(
         config.host(host);
         config.port(port);
         config.authentication(AuthMethod::sql_server(username, password));
-        config.encryption(EncryptionLevel::Required);
-        config.trust_webpki_roots();
+        match tls {
+            TlsMode::Disabled => config.encryption(EncryptionLevel::NotSupported),
+            TlsMode::Required { verify: false } => {
+                config.encryption(EncryptionLevel::Required);
+                config.trust_cert();
+            }
+            TlsMode::DriverDefault | TlsMode::Required { verify: true } => {
+                config.encryption(EncryptionLevel::Required);
+                config.trust_webpki_roots();
+                if tls == (TlsMode::Required { verify: true }) {
+                    config.hostname_in_certificate(&connection.host);
+                }
+            }
+        }
         if !database.is_empty() {
             config.database(database);
         }
-        let address = config.get_addr();
-        let tcp = TokioTcpStream::connect(address)
+        let tcp = TokioTcpStream::connect((host, port))
             .await
             .map_err(|error| format!("SQL Server 网络连接失败: {error}"))?;
         tcp.set_nodelay(true)
@@ -1462,23 +1539,21 @@ fn execute_mysql_query(
     database_name: Option<&str>,
 ) -> Result<(Vec<String>, Vec<Vec<String>>, usize), AppError> {
     ensure_rustls_provider();
-    let mut tunnel = if connection.ssh_tunnel {
-        Some(open_database_tunnel(db, connection)?)
+    let NativeEndpoint {
+        host,
+        port,
+        mut tunnel,
+        tls,
+    } = native_endpoint(db, connection)?;
+    let ssl_opts = mysql_tls_options(tls, tunnel.is_some());
+    let tls_status = if ssl_opts.is_some() {
+        "已启用 TLS"
     } else {
-        None
+        "已禁用 TLS"
     };
-    let mysql_host = if tunnel.is_some() {
-        "127.0.0.1".to_string()
-    } else {
-        connection.host.clone()
-    };
-    let mysql_port = tunnel
-        .as_ref()
-        .map(|value| value.port)
-        .unwrap_or(connection.port as u16);
     let mut builder = OptsBuilder::new()
-        .ip_or_hostname(Some(mysql_host.clone()))
-        .tcp_port(mysql_port)
+        .ip_or_hostname(Some(host))
+        .tcp_port(port)
         .user(Some(connection.username.clone()))
         .db_name(
             database_name
@@ -1490,13 +1565,7 @@ fn execute_mysql_query(
                 .map(str::to_owned),
         )
         .prefer_socket(false)
-        .ssl_opts(Some(
-            SslOpts::default()
-                .with_danger_skip_domain_validation(tunnel.is_some())
-                // SSH 隧道下服务端通常使用私有 CA 或自签证书；SSH 主机指纹已先行验证，
-                // 隧道保护了 TLS 握手链路，因此只对隧道模式跳过数据库证书链验证。
-                .with_danger_accept_invalid_certs(tunnel.is_some()),
-        ))
+        .ssl_opts(ssl_opts)
         .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)));
     if let Some(password) = password.filter(|value| !value.is_empty()) {
         builder = builder.pass(Some(password.to_string()));
@@ -1516,8 +1585,7 @@ fn execute_mysql_query(
                 .map(|failure| format!("；SSH 转发细节：{failure}"))
                 .unwrap_or_default();
             return Err(AppError::Custom(format!(
-                "MySQL/MariaDB 连接失败（{} {}:{}，{}，已启用 TLS）: {error}{tunnel_failure}",
-                mode, mysql_host, mysql_port, connection.username
+                "MySQL/MariaDB 连接失败（{mode} {host}:{port}，{tls_status}）: {error}{tunnel_failure}",
             )));
         }
     };
@@ -1546,6 +1614,19 @@ fn execute_mysql_query(
     drop(conn);
     drop(tunnel);
     Ok((columns, rows, affected_rows))
+}
+
+fn mysql_tls_options(tls: TlsMode, tunnel: bool) -> Option<SslOpts> {
+    let verify = match tls {
+        TlsMode::DriverDefault => !tunnel, // 保留旧配置的直连和 SSH 隧道默认值。
+        TlsMode::Disabled => return None,
+        TlsMode::Required { verify } => verify,
+    };
+    Some(
+        SslOpts::default()
+            .with_danger_skip_domain_validation(!verify)
+            .with_danger_accept_invalid_certs(!verify),
+    )
 }
 
 fn execute_sqlite_query(
@@ -1629,14 +1710,43 @@ impl Drop for MysqlTunnel {
     }
 }
 
-fn open_database_tunnel(
+struct NativeEndpoint<'a> {
+    host: &'a str,
+    port: u16,
+    tunnel: Option<MysqlTunnel>,
+    tls: TlsMode,
+}
+
+fn native_endpoint<'a>(
     db: &Database,
-    connection: &DatabaseConnection,
-) -> Result<MysqlTunnel, AppError> {
+    connection: &'a DatabaseConnection,
+) -> Result<NativeEndpoint<'a>, AppError> {
+    let params = ResourceParams::from_connection(connection)?;
+    let (host, port, tunnel) = match params.route {
+        ResourceRoute::Direct { host, port } => (host, port, None),
+        ResourceRoute::SshTunnel(target) => {
+            let tunnel = open_database_tunnel(db, target)?;
+            ("127.0.0.1", tunnel.port, Some(tunnel))
+        }
+        _ => {
+            return Err(AppError::ResourceUnsupported(
+                "当前连接不使用原生网络驱动".into(),
+            ))
+        }
+    };
+    Ok(NativeEndpoint {
+        host,
+        port,
+        tunnel,
+        tls: params.tls,
+    })
+}
+
+fn open_database_tunnel(db: &Database, target: SshTarget<'_>) -> Result<MysqlTunnel, AppError> {
     let (_, session) = ServerService::connect_terminal(
         db,
         &TerminalOpenRequest {
-            server_id: connection.server_id,
+            server_id: target.server_id,
             password: None,
             private_key_path: None,
             passphrase: None,
@@ -1651,8 +1761,8 @@ fn open_database_tunnel(
         .local_addr()
         .map_err(|error| AppError::Custom(format!("读取本地数据库隧道端口失败: {error}")))?
         .port();
-    let target_host = connection.host.clone();
-    let target_port = connection.port as u16;
+    let target_host = target.host.to_owned();
+    let target_port = target.port;
     let failure = Arc::new(Mutex::new(None));
     let worker_failure = Arc::clone(&failure);
     let worker = thread::Builder::new()
@@ -1890,10 +2000,16 @@ fn execute_remote(
 #[cfg(test)]
 mod tests {
     use super::{
-        execute_sqlite_query, normalize_engine, ConnectionMode, DatabaseConnection,
-        ResourceCapabilities, ResourceCategory,
+        entry_for, execute_sqlite_query, input_to_record, mysql_tls_options, normalize_engine,
+        read_draft_password, read_password, remove_password, write_password, AppError,
+        ConnectionMode, Database, DatabaseConnection, DatabaseConnectionInput,
+        DatabaseConnectionService, DatabaseCredentialRef, ResourceAdapter, ResourceCategory,
+        ResourceParams, ResourceRoute, SshTarget, TlsMode,
     };
+    use crate::error::CommandError;
+    use crate::models::ResourceCapabilities;
     use rusqlite::Connection;
+    use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_db_path(name: &str) -> std::path::PathBuf {
@@ -1969,5 +2085,245 @@ mod tests {
         assert_eq!(normalize_engine("Oracle"), "oracle");
         assert_eq!(normalize_engine("Microsoft SQL Server"), "sqlserver");
         assert_eq!(normalize_engine("MSSQL"), "sqlserver");
+    }
+
+    fn mysql_record() -> DatabaseConnection {
+        let input = serde_json::from_value::<DatabaseConnectionInput>(json!({
+            "name": "Old MySQL", "engine": "MySQL", "serverId": 3,
+            "host": "db.example.test", "port": 3306, "databaseName": "inventory"
+        }))
+        .expect("decode old input");
+        let mut connection = input_to_record(&input).expect("convert old input");
+        connection.id = 42;
+        connection.namespace.clear();
+        connection.driver.clear();
+        connection
+    }
+
+    #[test]
+    fn old_sqlite_input_can_be_saved_reopened_probed_and_deleted() {
+        let db = Database::init(":memory:").expect("init app database");
+        let file = tempfile::NamedTempFile::new().expect("create SQLite file");
+        let input = serde_json::from_value::<DatabaseConnectionInput>(json!({
+            "name": "Old SQLite", "engine": "sqlite", "serverId": 0,
+            "host": file.path(), "port": 0
+        }))
+        .expect("decode old input");
+        let connection = DatabaseConnectionService::create(&db, input.clone()).expect("create");
+        assert!(
+            DatabaseConnectionService::test_saved(&db, connection.id)
+                .expect("probe saved connection")
+                .ok
+        );
+        assert_eq!(
+            DatabaseConnectionService::list(&db).expect("list")[0].capabilities,
+            connection.capabilities
+        );
+        let updated = DatabaseConnectionService::update(&db, connection.id, input).expect("edit");
+        assert_eq!(updated.credentials_ref, connection.credentials_ref);
+        assert!(DatabaseConnectionService::delete(&db, connection.id).expect("delete"));
+    }
+
+    #[test]
+    fn unregistered_engine_has_no_capabilities_and_structured_error() {
+        let mut connection = mysql_record();
+        connection.engine = "new-engine".into();
+        assert!(matches!(
+            ResourceParams::from_connection(&connection),
+            Err(AppError::ResourceUnsupported(_))
+        ));
+        let db = Database::init(":memory:").expect("init app database");
+        db.add_database_connection(
+            "Future engine",
+            3,
+            "new-engine",
+            "db.example.test",
+            5000,
+            "",
+            "",
+            0,
+            false,
+            "",
+            "",
+            false,
+            "default",
+            "sql",
+            "native",
+            r#"{"executeWrite":true}"#,
+            "unavailable",
+            "",
+            "",
+            "{}",
+        )
+        .expect("store unknown engine with stale snapshot");
+        let records = DatabaseConnectionService::list(&db).expect("list future engine");
+        assert_eq!(records[0].engine, "new-engine");
+        assert_eq!(records[0].capabilities, ResourceCapabilities::default());
+        let error = DatabaseConnectionService::test_saved(&db, records[0].id)
+            .err()
+            .expect("reject unsupported engine");
+        assert_eq!(CommandError::from(error).code, "RESOURCE_UNSUPPORTED");
+    }
+
+    #[test]
+    fn capabilities_reflect_registered_operations_and_aliases() {
+        let mysql = ResourceAdapter::for_engine(" MariaDB ").expect("MariaDB registration");
+        let redis = ResourceAdapter::for_engine("Redis").expect("Redis registration");
+        let mongo = ResourceAdapter::for_engine("mongo").expect("MongoDB alias registration");
+        let postgres = ResourceAdapter::for_engine("postgres").expect("PostgreSQL registration");
+        assert_eq!(
+            serde_json::to_value(mysql.capabilities).expect("encode capability snapshot"),
+            json!({
+                "testConnection": true, "listNamespaces": true, "listObjects": true,
+                "inspectObject": true, "executeRead": true, "executeWrite": true,
+                "export": true, "schemaMutation": true,
+            })
+        );
+        assert_eq!(mysql.driver, "mysql-native");
+        assert_eq!(redis.mode, ConnectionMode::RemoteCli);
+        assert_eq!(redis.category, ResourceCategory::KeyValue);
+        assert!(redis.capabilities.inspect_object && !redis.capabilities.execute_write);
+        assert!(mongo.capabilities.list_objects && !mongo.capabilities.list_namespaces);
+        assert!(postgres.capabilities.execute_read && !postgres.capabilities.schema_mutation);
+    }
+
+    #[test]
+    fn old_namespace_and_driver_can_be_resolved_without_rewriting_records() {
+        let mut connection = mysql_record();
+        connection.engine = "mariadb".into();
+        connection.driver = "mariadb-native".into();
+        let params =
+            ResourceParams::from_connection(&connection).expect("convert migrated MariaDB");
+        assert_eq!(params.namespace, "inventory");
+        assert_eq!(params.tls, TlsMode::DriverDefault);
+        assert_eq!(
+            params.route,
+            ResourceRoute::Direct {
+                host: "db.example.test",
+                port: 3306
+            }
+        );
+        connection.connection_mode = ConnectionMode::Agent;
+        assert!(matches!(
+            ResourceParams::from_connection(&connection),
+            Err(AppError::ResourceUnsupported(_))
+        ));
+    }
+
+    #[test]
+    fn validates_and_converts_ssh_routes() {
+        let mut connection = mysql_record();
+        connection.ssh_tunnel = true;
+        connection.host = "[::1]".into();
+        assert_eq!(
+            ResourceParams::from_connection(&connection)
+                .expect("convert SSH")
+                .route,
+            ResourceRoute::SshTunnel(SshTarget {
+                server_id: 3,
+                host: "::1",
+                port: 3306
+            })
+        );
+        connection.server_id = 0;
+        assert!(matches!(
+            ResourceParams::from_connection(&connection),
+            Err(AppError::ResourceInvalidConfig(_))
+        ));
+        connection.server_id = 3;
+        connection.engine = "postgres".into();
+        assert!(matches!(
+            ResourceParams::from_connection(&connection)
+                .expect("convert remote CLI")
+                .route,
+            ResourceRoute::RemoteCli(SshTarget {
+                server_id: 3,
+                host: "::1",
+                port: 3306
+            })
+        ));
+        connection.port = 65_536;
+        assert!(matches!(
+            ResourceParams::from_connection(&connection),
+            Err(AppError::ResourceInvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn validates_and_converts_tls_without_silently_skipping_requested_checks() {
+        let mut connection = mysql_record();
+        connection.tls_config = r#"{"enabled":true}"#.into();
+        let tls = ResourceParams::from_connection(&connection)
+            .expect("convert verified TLS")
+            .tls;
+        assert_eq!(tls, TlsMode::Required { verify: true });
+        let options = mysql_tls_options(tls, false).expect("construct TLS options");
+        assert!(!options.accept_invalid_certs() && !options.skip_domain_validation());
+        connection.ssh_tunnel = true;
+        assert!(matches!(
+            ResourceParams::from_connection(&connection),
+            Err(AppError::ResourceUnsupported(_))
+        ));
+        connection.tls_config = "{}".into();
+        let old_tls = ResourceParams::from_connection(&connection)
+            .expect("convert legacy TLS")
+            .tls;
+        assert!(mysql_tls_options(old_tls, true)
+            .expect("legacy tunnel TLS")
+            .accept_invalid_certs());
+        connection.tls_config = r#"{"enabled":false,"verify":true}"#.into();
+        let disabled = ResourceParams::from_connection(&connection)
+            .expect("disable TLS")
+            .tls;
+        assert!(mysql_tls_options(disabled, true).is_none());
+        connection.tls_config = r#"{"enabled":"true"}"#.into();
+        assert!(matches!(
+            ResourceParams::from_connection(&connection),
+            Err(AppError::ResourceInvalidConfig(_))
+        ));
+        connection.tls_config = r#"{"enabled":true}"#.into();
+        connection.engine = "postgresql".into();
+        assert!(matches!(
+            ResourceParams::from_connection(&connection),
+            Err(AppError::ResourceUnsupported(_))
+        ));
+    }
+
+    #[test]
+    fn old_credential_reference_falls_back_and_foreign_legacy_entry_is_rejected() {
+        let mut connection = mysql_record();
+        let reference =
+            DatabaseCredentialRef::from_connection(&connection).expect("default to legacy");
+        assert_eq!(reference.account, "database-42");
+        assert!(reference.owned);
+        connection.credentials_ref = "database-43".into();
+        assert!(matches!(
+            DatabaseCredentialRef::from_connection(&connection),
+            Err(AppError::ResourceInvalidConfig(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_credential_reads_legacy_payload_and_reports_missing_required_reference() {
+        let account = format!("resource-test-{}", uuid::Uuid::new_v4());
+        let entry = entry_for(&account).expect("open isolated system credential entry");
+        assert!(read_password(&entry, false)
+            .expect("missing optional entry")
+            .is_none());
+        let mut connection = mysql_record();
+        connection.credentials_ref = account;
+        let reference =
+            DatabaseCredentialRef::from_connection(&connection).expect("explicit reference");
+        let missing = reference.read().expect_err("missing required credential");
+        assert_eq!(CommandError::from(missing).code, "RESOURCE_AUTH_REQUIRED");
+        let sample = "synthetic-test";
+        write_password(&entry, sample).expect("write sample credential");
+        let result = reference.read();
+        remove_password(&entry).expect("clean up sample credential");
+        assert!(result
+            .expect("read explicit reference")
+            .is_some_and(|password| password == sample));
+        assert!(read_draft_password(sample).is_ok_and(|password| password == sample));
     }
 }

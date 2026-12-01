@@ -51,9 +51,8 @@ ssh2 = "0.9"
 tempfile = "3"
 # AES-GCM 加密（凭据 vault）
 ring = "0.17"
-# 凭据持久化使用 Windows Credential Manager，不把明文写入 SQLite/localStorage。
-# keyring 3 默认使用内存 mock；必须显式启用 windows-native，否则退出进程后凭据会丢失。
-keyring = { version = "3", features = ["windows-native"] }
+# 桌面平台显式启用系统凭据后端，避免 keyring 回退到内存 mock。
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust", "vendored"] }
 # HMAC-SHA256（审计日志防篡改）
 hmac = "0.12"
 sha2 = "0.10"

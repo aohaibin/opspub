@@ -19,6 +19,15 @@ pub enum AppError {
     #[error("参数无效: {0}")]
     InvalidInput(String),
 
+    #[error("{0}")]
+    ResourceUnsupported(String),
+
+    #[error("{0}")]
+    ResourceInvalidConfig(String),
+
+    #[error("{0}")]
+    ResourceAuthRequired(String),
+
     #[error("远程上传目标已存在：{0}")]
     SftpUploadConflict(String),
 
@@ -52,6 +61,9 @@ impl From<AppError> for CommandError {
             AppError::Json(_) => "JSON_ERROR",
             AppError::NotFound(_) => "NOT_FOUND",
             AppError::InvalidInput(_) => "INVALID_INPUT",
+            AppError::ResourceUnsupported(_) => "RESOURCE_UNSUPPORTED",
+            AppError::ResourceInvalidConfig(_) => "RESOURCE_INVALID_CONFIG",
+            AppError::ResourceAuthRequired(_) => "RESOURCE_AUTH_REQUIRED",
             AppError::SftpUploadConflict(_) => "SFTP_UPLOAD_CONFLICT",
             AppError::Custom(_) => "INTERNAL",
         };

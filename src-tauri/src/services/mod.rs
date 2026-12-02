@@ -13,6 +13,8 @@ mod credential_payload;
 // 第 36–39 项接入前，生命周期服务只供宿主侧隔离验证使用。
 #[allow(dead_code)]
 pub(crate) mod database_agent;
+#[allow(dead_code)]
+pub(crate) mod database_connection_ref;
 pub mod database_connection;
 pub mod database_driver;
 pub mod deployment;

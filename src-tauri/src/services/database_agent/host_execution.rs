@@ -181,6 +181,11 @@ impl HostExecution {
         &self.handoff
     }
 
+    #[cfg(test)]
+    pub(super) fn credential_reads(&self) -> usize {
+        self.lock().expect("synthetic execution state").reads
+    }
+
     pub(crate) fn replace_config(
         &self,
         id: i64,
@@ -289,7 +294,7 @@ impl<'a> PendingRead<'a> {
         self.read_credential()?.execute(adapter)
     }
 
-    fn read_credential(self) -> Result<CredentialedRead<'a>, ExecutionError> {
+    pub(super) fn read_credential(self) -> Result<CredentialedRead<'a>, ExecutionError> {
         let mut state = self.host.lock()?;
         let version = self.admitted.frozen().binding().connection;
         let secret = self
@@ -313,20 +318,39 @@ pub(crate) trait SyntheticAdapter {
     ) -> Result<(), ()>;
 }
 
-struct CredentialedRead<'a> {
+pub(super) struct CredentialedRead<'a> {
     pending: PendingRead<'a>,
     secret: Arc<Secret>,
 }
 
 impl CredentialedRead<'_> {
     fn execute(self, adapter: impl SyntheticAdapter) -> Result<Request, ExecutionError> {
+        self.execute_with(
+            CancellationToken::new(),
+            |_, scope, config, secret, cancellation| {
+                adapter.execute(scope, config, secret, cancellation)
+            },
+        )
+    }
+
+    /// 组合入口把同一取消令牌交给准入登记和取消协调器，并可观测关联后的帧。
+    pub(super) fn execute_with(
+        self,
+        cancellation: CancellationToken,
+        adapter: impl FnOnce(
+            &Request,
+            &FrozenReadScope,
+            &SyntheticConfig,
+            &[u8],
+            &CancellationToken,
+        ) -> Result<(), ()>,
+    ) -> Result<Request, ExecutionError> {
         let Self {
             mut pending,
             secret,
         } = self;
         let correlation = pending.admitted.correlation();
         let request_id = String::from(correlation.request_id);
-        let cancellation = CancellationToken::new();
         let (request, config) = {
             let mut state = pending.host.lock()?;
             let version = pending.admitted.frozen().binding().connection;
@@ -345,9 +369,14 @@ impl CredentialedRead<'_> {
         };
         // 准入先发生时，取消句柄已经可见。秘密在本次回调退出时释放。
         let secret = secret;
-        adapter
-            .execute(pending.admitted.frozen(), &config, &secret.0, &cancellation)
-            .map_err(|()| ExecutionError::DriverFailure)?;
+        adapter(
+            &request,
+            pending.admitted.frozen(),
+            &config,
+            &secret.0,
+            &cancellation,
+        )
+        .map_err(|()| ExecutionError::DriverFailure)?;
         Ok(request)
     }
 }

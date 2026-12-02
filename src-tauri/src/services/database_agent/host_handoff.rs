@@ -51,6 +51,10 @@ impl ReservedRead {
     pub(crate) fn correlation(&self) -> RequestCorrelation {
         self.correlation
     }
+
+    pub(super) fn frozen(&self) -> Arc<FrozenReadScope> {
+        Arc::clone(&self.frozen)
+    }
 }
 
 pub(crate) struct IssuedRead {
@@ -425,6 +429,15 @@ impl HostHandoff {
         session.status = SessionStatus::Closed;
         session.refs.revoke_session(&identity.id.to_string())?;
         Ok(session.in_flight.len())
+    }
+
+    pub(super) fn discard(&self, issued: &IssuedRead) -> Result<(), HandoffError> {
+        let mut state = self.lock()?;
+        let session = state.session(issued.correlation.session, issued.transport)?;
+        match session.refs.cancel(issued.reference) {
+            Ok(()) | Err(ConnectionRefError::Cancelled) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// 监督器可在会话空闲时回收过期引用，签发新引用时也会执行一次清理。

@@ -330,6 +330,22 @@ impl CancellationCoordinator {
         &self,
         correlation: RequestCorrelation,
     ) -> Result<DriverHandle, CancellationError> {
+        self.start_driver_inner(correlation, None)
+    }
+
+    pub(super) fn start_driver_with_token(
+        &self,
+        correlation: RequestCorrelation,
+        cancellation: CancellationToken,
+    ) -> Result<DriverHandle, CancellationError> {
+        self.start_driver_inner(correlation, Some(cancellation))
+    }
+
+    fn start_driver_inner(
+        &self,
+        correlation: RequestCorrelation,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<DriverHandle, CancellationError> {
         let mut state = self.lock()?;
         let request = state
             .requests
@@ -346,6 +362,9 @@ impl CancellationCoordinator {
         }
         request.phase = Phase::Running;
         request.driver = DriverState::Running;
+        if let Some(cancellation) = cancellation {
+            request.cancellation = cancellation;
+        }
         Ok(DriverHandle {
             cancellation: request.cancellation.clone(),
         })
@@ -717,7 +736,7 @@ impl CancellationCoordinator {
         })
     }
 
-    fn trigger(
+    pub(super) fn trigger(
         &self,
         correlation: RequestCorrelation,
         category: FailureCategory,

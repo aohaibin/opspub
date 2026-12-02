@@ -131,6 +131,11 @@ pub(crate) struct HostAudit {
 }
 
 impl HostAudit {
+    #[cfg(test)]
+    pub(super) fn connection_for_test(&self) -> &rusqlite::Connection {
+        self.dao.connection()
+    }
+
     /// 打开隔离库，先调和上次运行的未结记录，再开启执行入口。
     pub(crate) fn open(path: &Path) -> Result<Self, AuditError> {
         Self::from_dao(SqliteAuditDao::open(path)?)
@@ -180,11 +185,19 @@ impl HostAudit {
     }
 
     pub(crate) fn record_denial(&mut self, attempt: AuditAttempt) -> Result<(), AuditError> {
+        self.record_rejection(attempt, FailureCategory::Denied)
+    }
+
+    pub(super) fn record_rejection(
+        &mut self,
+        attempt: AuditAttempt,
+        category: FailureCategory,
+    ) -> Result<(), AuditError> {
         let started_at = self.begin(&attempt)?;
         self.end(
             attempt.request_id,
             started_at,
-            Err(FailureCategory::Denied),
+            Err(category),
             CleanupStatus::NotRequired,
         )
     }

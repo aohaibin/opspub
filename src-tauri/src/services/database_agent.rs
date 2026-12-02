@@ -22,6 +22,7 @@ pub(crate) mod host_cancellation;
 pub(crate) mod host_execution;
 pub(crate) mod host_handoff;
 pub(crate) mod host_policy;
+mod host_service;
 mod transport;
 use transport::{new_request, Transport};
 

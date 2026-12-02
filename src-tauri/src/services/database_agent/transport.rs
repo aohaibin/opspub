@@ -23,8 +23,11 @@ pub(super) struct Transport {
 }
 
 pub(super) fn new_request(call: Call) -> Result<Request, RpcError> {
-    let id = RequestId::try_from(Uuid::new_v4().to_string()).map_err(|_| RpcError::Internal)?;
-    Request::new(id, call)
+    Request::new(allocate_request_id()?, call)
+}
+
+pub(super) fn allocate_request_id() -> Result<RequestId, RpcError> {
+    RequestId::try_from(Uuid::new_v4().to_string()).map_err(|_| RpcError::Internal)
 }
 
 impl Transport {

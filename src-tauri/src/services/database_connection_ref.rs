@@ -278,7 +278,7 @@ impl ConnectionRefError {
     }
 }
 
-trait Clock: Send + Sync {
+pub(super) trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
@@ -330,7 +330,7 @@ impl ConnectionRefManager {
         }))
     }
 
-    fn with_clock(clock: Arc<dyn Clock>) -> Self {
+    pub(super) fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             state: Mutex::new(ManagerState::default()),
             clock,
@@ -478,6 +478,18 @@ impl ConnectionRefManager {
             .lock()
             .map(|state| state.entries.len())
             .map_err(|_| ConnectionRefError::InvalidInput("连接引用存储不可用"))
+    }
+
+    /// 主动回收待用引用。已签发请求 ID 仍留在本代次的账本中。
+    pub(super) fn reap_expired(&self) -> Result<usize, ConnectionRefError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ConnectionRefError::InvalidInput("连接引用存储不可用"))?;
+        let now = self.clock.now_ms();
+        let before = state.entries.len();
+        state.entries.retain(|_, entry| now < entry.expires_at_ms);
+        Ok(before - state.entries.len())
     }
 }
 

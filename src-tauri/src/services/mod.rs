@@ -14,6 +14,7 @@ mod credential_payload;
 #[allow(dead_code)]
 pub(crate) mod database_agent;
 pub mod database_connection;
+pub mod database_driver;
 pub mod deployment;
 pub mod device_channel;
 pub mod inspection;

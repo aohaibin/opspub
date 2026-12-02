@@ -106,6 +106,7 @@ pub fn run() {
             app.manage(services::app_update::AppUpdateService::default());
             app.manage(services::server_import::ServerImportService::default());
             app.manage(services::server_form::ServerFormService::default());
+            app.manage(services::database_driver::DatabaseDriverService::default());
 
             match services::copilot::recover_mcp_tasks_on_startup(app.handle()) {
                 Ok(0) => {}
@@ -154,6 +155,7 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(commands::database_driver::on_window_event)
         // ─── Command 注册 ───────────────────────────
         .invoke_handler(tauri::generate_handler![
             commands::backup::export_workspace_backup,
@@ -290,6 +292,12 @@ pub fn run() {
             commands::deployment::deploy_group,
             // 数据库连接与查询
             commands::database::list_database_connections,
+            commands::database_driver::choose_database_driver_file,
+            commands::database_driver::clear_database_driver_file,
+            commands::database_driver::list_database_driver_versions,
+            commands::database_driver::import_database_driver,
+            commands::database_driver::activate_database_driver,
+            commands::database_driver::rollback_database_driver,
             commands::database::add_database_connection,
             commands::database::update_database_connection,
             commands::database::delete_database_connection,

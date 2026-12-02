@@ -77,9 +77,13 @@ des = "0.8"
 md-5 = "0.10"
 encoding_rs = "0.8"
 
+[target.'cfg(unix)'.dependencies]
+# 逐级打开目录并拒绝符号链接，避免路径检查和打开之间的竞态。
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
-windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # ─── 编译优化 ─────────────────────────────
 

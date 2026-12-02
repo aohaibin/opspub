@@ -37,6 +37,7 @@ import {
 import { getErrorMessage } from "@/lib/api/client";
 import { databaseApi, type DatabaseColumnItem, type DatabaseConnection, type DatabaseQueryResult, type DatabaseTableItem, type MongoCollectionItem, type RedisKeyItem } from "@/lib/api/database";
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
+import DatabaseDriverPackages from "@/pages/database/DatabaseDriverPackages";
 import { fileApi } from "@/lib/api/file";
 import { serverApi } from "@/lib/api/server";
 import { useWorkbenchRuntime } from "../context";
@@ -1654,6 +1655,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
         {/* 右侧服务器筛选 */}
         <div className="flex items-center space-x-2 text-xs">
+          {!hostScoped && <DatabaseDriverPackages />}
           <select
             aria-label="数据库服务器筛选"
             value={serverFilter}

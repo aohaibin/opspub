@@ -17,6 +17,7 @@ use crate::database_agent_protocol::{
     Call, Capability, Reply, Request, RpcError, PROTOCOL_VERSION,
 };
 
+pub(crate) mod host_policy;
 mod transport;
 use transport::{new_request, Transport};
 

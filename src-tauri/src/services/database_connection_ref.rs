@@ -55,7 +55,7 @@ impl ReadTarget {
         })
     }
 
-    fn validate_for(&self, operation: ReadOperation) -> Result<(), ConnectionRefError> {
+    pub(crate) fn validate_for(&self, operation: ReadOperation) -> Result<(), ConnectionRefError> {
         let valid = match (operation, self) {
             (ReadOperation::TestConnection, Self::Connection)
             | (ReadOperation::ListNamespaces, Self::Connection)
@@ -78,7 +78,7 @@ pub struct AuthorizationScope {
     objects: Vec<ObjectGrant>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ObjectGrant {
     namespace: String,
     name: String,
@@ -120,14 +120,62 @@ impl AuthorizationScope {
         }
         match target {
             ReadTarget::Connection => true,
-            ReadTarget::Namespace(namespace) => {
-                self.namespaces.iter().any(|value| value == namespace)
-            }
-            ReadTarget::Object { namespace, name } => self
-                .objects
-                .iter()
-                .any(|grant| grant.namespace == *namespace && grant.name == *name),
+            ReadTarget::Namespace(namespace) => self.contains_namespace(namespace),
+            ReadTarget::Object { namespace, name } => self.contains_object(namespace, name),
         }
+    }
+
+    pub(crate) fn contains_namespace(&self, namespace: &str) -> bool {
+        self.namespaces.iter().any(|value| value == namespace)
+    }
+
+    pub(crate) fn contains_object(&self, namespace: &str, name: &str) -> bool {
+        self.objects
+            .iter()
+            .any(|grant| grant.namespace == namespace && grant.name == name)
+    }
+
+    /// 冻结单个动作的授权和列表可见范围。按集合比较，避免续页依赖策略条目顺序。
+    pub(crate) fn restrict_to(
+        &self,
+        operation: ReadOperation,
+        target: &ReadTarget,
+    ) -> Result<Self, ConnectionRefError> {
+        target.validate_for(operation)?;
+        if !self.permits(operation, target) {
+            return Err(ConnectionRefError::ScopeDenied);
+        }
+
+        let (mut namespaces, mut objects) = match target {
+            ReadTarget::Connection if operation == ReadOperation::ListNamespaces => {
+                (self.namespaces.clone(), Vec::new())
+            }
+            ReadTarget::Connection => (Vec::new(), Vec::new()),
+            ReadTarget::Namespace(namespace) => (
+                vec![namespace.clone()],
+                self.objects
+                    .iter()
+                    .filter(|grant| grant.namespace == *namespace)
+                    .cloned()
+                    .collect(),
+            ),
+            ReadTarget::Object { namespace, name } => (
+                Vec::new(),
+                vec![ObjectGrant {
+                    namespace: namespace.clone(),
+                    name: name.clone(),
+                }],
+            ),
+        };
+        namespaces.sort_unstable();
+        namespaces.dedup();
+        objects.sort_unstable();
+        objects.dedup();
+        Ok(Self {
+            operations: vec![operation],
+            namespaces,
+            objects,
+        })
     }
 }
 

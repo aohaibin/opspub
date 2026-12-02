@@ -924,16 +924,16 @@ pub struct DatabaseProbeResult {
 }
 
 /// SQL 数据库中的表/视图摘要，用于数据库工作台的“结构”浏览器。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatabaseTableItem {
     pub name: String,
     pub table_type: String,
 }
 
 /// Column metadata for a table structure view and schema operations.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatabaseColumnItem {
     pub name: String,
     pub data_type: String,

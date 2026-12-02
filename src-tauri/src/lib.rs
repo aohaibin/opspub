@@ -1,5 +1,6 @@
 mod commands;
 mod database;
+pub mod database_agent_protocol;
 mod error;
 mod models;
 // 远程访问网关骨架：默认不接线，等衍生项目做移动端伴侣时再调用 remote::server::start。

@@ -10,6 +10,9 @@ pub mod copilot_policy;
 pub mod copilot_policy_engine;
 pub mod credential;
 mod credential_payload;
+// 第 36–39 项接入前，生命周期服务只供宿主侧隔离验证使用。
+#[allow(dead_code)]
+pub(crate) mod database_agent;
 pub mod database_connection;
 pub mod deployment;
 pub mod device_channel;

@@ -81,6 +81,23 @@ impl AdmittedRead<'_> {
         &mut self,
         transport: TransportIdentity,
     ) -> Result<Request, HandoffError> {
+        self.take_request_with(transport, || ())
+    }
+
+    pub(super) fn while_ready<T>(&self, read: impl FnOnce() -> T) -> Result<T, HandoffError> {
+        let mut state = self.owner.lock()?;
+        let session = state.session(self.correlation().session, self.issued.transport)?;
+        session.check_capability(self.frozen().binding().operation)?;
+        self.owner.remaining_ms(self.frozen())?;
+        Ok(read())
+    }
+
+    /// 执行登记与取帧在同一会话锁内生效。登记只更新宿主内存，不执行驱动。
+    pub(super) fn take_request_with(
+        &mut self,
+        transport: TransportIdentity,
+        register: impl FnOnce(),
+    ) -> Result<Request, HandoffError> {
         // 交接后可能还要等传输槽，取帧时重新校验接单状态和剩余预算。
         let mut state = self.owner.lock()?;
         let session = state.session(self.correlation().session, transport)?;
@@ -90,6 +107,7 @@ impl AdmittedRead<'_> {
         }
         let remaining = self.owner.remaining_ms(self.frozen())?;
         let request = request_for(self.issued, remaining)?;
+        register();
         self.request_taken = true;
         Ok(request)
     }
@@ -348,27 +366,47 @@ impl HostHandoff {
         transport: TransportIdentity,
         issued: &'a IssuedRead,
     ) -> Result<AdmittedRead<'a>, HandoffError> {
+        self.handoff_checked(identity, transport, issued, |_| Ok(()))
+    }
+
+    /// 可信宿主可在消费前复核冻结范围。拒绝时撤销这条待用引用。
+    pub(super) fn handoff_checked<'a, E: From<HandoffError>>(
+        &'a self,
+        identity: SessionIdentity,
+        transport: TransportIdentity,
+        issued: &'a IssuedRead,
+        check: impl FnOnce(&FrozenReadScope) -> Result<(), E>,
+    ) -> Result<AdmittedRead<'a>, E> {
         let mut state = self.lock()?;
         if identity != issued.correlation.session {
-            return Err(HandoffError::SessionMismatch);
+            return Err(HandoffError::SessionMismatch.into());
         }
         if transport != issued.transport {
-            return Err(HandoffError::TransportMismatch);
+            return Err(HandoffError::TransportMismatch.into());
         }
         let session = state.session(identity, transport)?;
         let binding = issued.frozen.binding();
         session.check_capability(binding.operation)?;
         self.remaining_ms(&issued.frozen)?;
+        if let Err(error) = check(&issued.frozen) {
+            match session.refs.cancel(issued.reference) {
+                Ok(()) | Err(ConnectionRefError::Cancelled) => return Err(error),
+                Err(cancel_error) => return Err(HandoffError::from(cancel_error).into()),
+            }
+        }
         let id = String::from(issued.correlation.request_id);
         // 消费和登记同时对关闭操作生效。锁内不调用传输或执行回调。
-        session.refs.consume(
-            issued.reference,
-            &identity.id.to_string(),
-            &id,
-            binding.connection.id,
-            binding.operation,
-            &binding.target,
-        )?;
+        session
+            .refs
+            .consume(
+                issued.reference,
+                &identity.id.to_string(),
+                &id,
+                binding.connection.id,
+                binding.operation,
+                &binding.target,
+            )
+            .map_err(HandoffError::from)?;
         session.in_flight.insert(id);
         Ok(AdmittedRead {
             owner: self,

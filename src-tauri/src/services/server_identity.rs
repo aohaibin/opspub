@@ -4,14 +4,14 @@ use sha2::{Digest, Sha256};
 use super::server_transport::{resolve_root_proxy, validate_host};
 use crate::{
     database::{
-        server_identity::{SshBindingStatus, SshIdentityHop, SshRouteSnapshot},
+        server_identity::{SshBindingStatus, SshIdentityHop},
         Database,
     },
     error::AppError,
     models::server_form::ServerConnectionOptions,
 };
 
-const IDENTITY_VERSION: u32 = 1;
+pub(super) const IDENTITY_VERSION: u32 = 1;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct SshBindingIdentity {
@@ -91,16 +91,19 @@ fn is_confirmed_fingerprint(value: &str) -> bool {
         })
 }
 
-fn finish_route(route: &SshRouteSnapshot) -> Result<String, SshBindingStatus> {
-    let mut hops = Vec::with_capacity(route.hops.len());
+pub(super) fn ssh_route_digest(
+    route: &[SshIdentityHop],
+    local_proxy: Option<&str>,
+) -> Result<String, SshBindingStatus> {
+    let mut hops = Vec::with_capacity(route.len());
     let mut root_proxy = None;
-    for (index, hop) in route.hops.iter().rev().enumerate() {
+    for (index, hop) in route.iter().rev().enumerate() {
         hops.push(CanonicalHop::from_snapshot(hop)?);
         let options: ServerConnectionOptions = serde_json::from_str(&hop.connection_options)
             .map_err(|_| SshBindingStatus::InvalidRoute)?;
         if index == 0 {
             root_proxy = resolve_root_proxy(hop.use_local_proxy, &options.connection_proxy, || {
-                Ok(route.local_proxy.clone())
+                Ok(local_proxy.map(str::to_owned))
             })
             .map_err(|_| SshBindingStatus::InvalidRoute)?;
         } else if hop.use_local_proxy || !options.connection_proxy.is_empty() {
@@ -108,7 +111,7 @@ fn finish_route(route: &SshRouteSnapshot) -> Result<String, SshBindingStatus> {
         }
     }
 
-    let root_transport = match (route.hops.last(), root_proxy.as_ref()) {
+    let root_transport = match (route.last(), root_proxy.as_ref()) {
         (Some(root), Some(proxy)) => RootTransport::Proxy {
             source: if root.use_local_proxy {
                 "local"
@@ -135,6 +138,18 @@ fn digest(value: &impl Serialize) -> Result<String, AppError> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
+pub(super) fn ssh_identity_digest(
+    asset_instance_id: &str,
+    route_digest: &str,
+) -> Result<String, AppError> {
+    digest(&(
+        "opspub.ssh.identity",
+        IDENTITY_VERSION,
+        asset_instance_id,
+        route_digest,
+    ))
+}
+
 /// 按数据库当前视图计算 SSH 绑定候选。Ready 表示身份数据完整，可供后续门禁比较。
 pub(crate) fn read_ssh_binding_identity(
     db: &Database,
@@ -148,15 +163,17 @@ pub(crate) fn read_ssh_binding_identity(
         route_digest: None,
         binding_status: SshBindingStatus::Ready,
     };
-    match snapshot.route.and_then(|route| finish_route(&route)) {
+    match snapshot
+        .route
+        .and_then(|route| ssh_route_digest(&route.hops, route.local_proxy.as_deref()))
+    {
         Ok(route_digest) => {
             // v1 身份数组包含域、版本、目标实例和完整路线摘要。
-            identity.identity_digest = Some(digest(&(
-                "opspub.ssh.identity",
-                IDENTITY_VERSION,
-                &identity.asset_instance_id,
-                &route_digest,
-            ))?);
+            let instance = identity
+                .asset_instance_id
+                .as_deref()
+                .ok_or_else(|| AppError::Custom("SSH 资产实例缺失".into()))?;
+            identity.identity_digest = Some(ssh_identity_digest(instance, &route_digest)?);
             identity.route_digest = Some(route_digest);
         }
         Err(status) => identity.binding_status = status,

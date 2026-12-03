@@ -47,6 +47,7 @@ pub(crate) fn validate_bastion_hop(chain: &[i64], next: i64) -> Result<(), SshBi
 }
 
 pub(crate) struct SshIdentityHop {
+    pub(crate) server_id: i64,
     pub(crate) asset_instance_id: String,
     pub(crate) protocol: String,
     pub(crate) hostname: String,
@@ -91,6 +92,7 @@ impl Database {
             let row = stmt
                 .query_row([current], |row| {
                     let hop = SshIdentityHop {
+                        server_id: current,
                         asset_instance_id: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
                         protocol: row.get(1)?,
                         hostname: row.get(2)?,

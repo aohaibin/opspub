@@ -4,6 +4,10 @@
 #[path = "credential_fixture/runner.rs"]
 mod credential_fixture;
 
+#[cfg(windows)]
+#[path = "network_fixture/runner.rs"]
+mod network_fixture;
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("This fixture requires Windows");
@@ -65,9 +69,13 @@ mod fixture {
 
     pub fn run() -> io::Result<()> {
         let args: Vec<_> = env::args().collect();
-        let (id, credential_isolation) = match args.as_slice() {
-            [_, id] => (id, false),
-            [_, id, mode] if mode == "credential-isolation" => (id, true),
+        let (id, mode) = match args.as_slice() {
+            [_, id] => (id, None),
+            [_, id, mode]
+                if matches!(mode.as_str(), "credential-isolation" | "network-isolation") =>
+            {
+                (id, Some(mode.as_str()))
+            }
             _ => {
                 return Err(io::Error::other(
                     "expected a fixture UUID and optional mode",
@@ -90,8 +98,10 @@ mod fixture {
             <[u8; 32]>::from(Sha256::digest(fs::read(&helper)?)) == HELPER_SHA256,
             "installed helper SHA-256 mismatch",
         )?;
-        if credential_isolation {
-            return super::credential_fixture::run(&root, &app);
+        match mode {
+            Some("credential-isolation") => return super::credential_fixture::run(&root, &app),
+            Some("network-isolation") => return super::network_fixture::run(&root, &app),
+            _ => {}
         }
 
         for mode in ["normal", "cancel", "close"] {

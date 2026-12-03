@@ -1,9 +1,12 @@
 # Runs the previously accepted Windows-2 NSIS fixture under the Windows-3A launcher.
 [CmdletBinding()]
-param([switch]$CredentialIsolation)
+param([switch]$CredentialIsolation, [switch]$NetworkIsolation)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($CredentialIsolation -and $NetworkIsolation) {
+    throw 'Select only one isolation test.'
+}
 
 $repo = Split-Path -Parent $PSScriptRoot
 $product = 'OpsPubDbAgentCandidate36B2Fixture'
@@ -90,6 +93,9 @@ try {
     if ($CredentialIsolation) {
         $fixtureArgs = @('credential-isolation')
         $probeBuildArgs = @('--example', 'credential_read_probe')
+    } elseif ($NetworkIsolation) {
+        $fixtureArgs = @('network-isolation')
+        $probeBuildArgs = @('--example', 'network_connect_probe')
     }
     & cargo build --quiet --locked --offline --manifest-path $manifest --target-dir $targetDir --example installed_fixture @probeBuildArgs
     $buildExit = $LASTEXITCODE
@@ -104,6 +110,7 @@ try {
     $packageCopy = Join-Path $root 'fixture-setup.exe'
     $helper = Join-Path $install 'opspub-db-agent.exe'
     $uninstaller = Join-Path $install 'uninstall.exe'
+    $networkFailures = [System.Collections.Generic.List[string]]::new()
     [void](New-Item -Path $root -ItemType Directory)
     Write-Output "fixture_install=$install"
 
@@ -129,14 +136,38 @@ try {
         Assert-Hash $helper $helperHash 'installed_helper_before'
         Write-Output "installed_uninstaller_sha256=$((Get-FileHash -LiteralPath $uninstaller -Algorithm SHA256).Hash)"
 
-        & $runner $id @fixtureArgs
-        $runnerExit = $LASTEXITCODE
-        Write-Output "fixture_runner_exit_code=$runnerExit"
-        if ($runnerExit -ne 0) { throw 'Installed helper verification failed.' }
-        Assert-Hash $helper $helperHash 'installed_helper_after'
-        Assert-UserAcl $root $true
-        Assert-UserAcl $install $false
-        Assert-UserAcl $helper $false
+        try {
+            & $runner $id @fixtureArgs
+            $runnerExit = $LASTEXITCODE
+            Write-Output "fixture_runner_exit_code=$runnerExit"
+            if ($runnerExit -ne 0) { throw "Installed helper verification failed (exit $runnerExit)." }
+        } catch {
+            if (-not $NetworkIsolation) { throw }
+            $networkFailures.Add($_.Exception.Message)
+        }
+
+        if ($NetworkIsolation) {
+            # A failed observation still has an installed payload to inspect before uninstall.
+            $failedChecks = 0
+            foreach ($check in @(
+                { Assert-Hash $helper $helperHash 'installed_helper_after' }
+                { Assert-UserAcl $root $true }
+                { Assert-UserAcl $install $false }
+                { Assert-UserAcl $helper $false }
+            )) {
+                try { & $check } catch {
+                    $failedChecks++
+                    $networkFailures.Add($_.Exception.Message)
+                    Write-Output "network_pre_uninstall_check_failed=$($_.Exception.Message)"
+                }
+            }
+            Write-Output "network_pre_uninstall_failed_checks=$failedChecks"
+        } else {
+            Assert-Hash $helper $helperHash 'installed_helper_after'
+            Assert-UserAcl $root $true
+            Assert-UserAcl $install $false
+            Assert-UserAcl $helper $false
+        }
     } finally {
         try {
             if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
@@ -183,6 +214,9 @@ try {
     Assert-Hash $package $packageHash 'accepted_nsis_after'
     Assert-Hash $stagedHelper $helperHash 'accepted_staged_helper_after'
     Write-Output 'fixture_registry_restored=true shortcuts_absent=true'
+    if ($networkFailures.Count -gt 0) {
+        throw ($networkFailures -join ' | ')
+    }
 } finally {
     $mutex.ReleaseMutex()
     $mutex.Dispose()

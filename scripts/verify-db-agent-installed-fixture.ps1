@@ -1,6 +1,6 @@
 # Runs the previously accepted Windows-2 NSIS fixture under the Windows-3A launcher.
 [CmdletBinding()]
-param()
+param([switch]$CredentialIsolation)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -85,7 +85,13 @@ try {
     Assert-Hash $stagedHelper $helperHash 'accepted_staged_helper'
     $manifest = Join-Path $repo 'src-tauri/db-agent-candidate/windows-launcher/Cargo.toml'
     $targetDir = Join-Path $repo 'src-tauri/target/db-agent-windows-launcher'
-    & cargo build --quiet --locked --offline --manifest-path $manifest --target-dir $targetDir --example installed_fixture
+    $fixtureArgs = @()
+    $probeBuildArgs = @()
+    if ($CredentialIsolation) {
+        $fixtureArgs = @('credential-isolation')
+        $probeBuildArgs = @('--example', 'credential_read_probe')
+    }
+    & cargo build --quiet --locked --offline --manifest-path $manifest --target-dir $targetDir --example installed_fixture @probeBuildArgs
     $buildExit = $LASTEXITCODE
     Write-Output "fixture_build_exit_code=$buildExit"
     if ($buildExit -ne 0) { throw 'Failed to build the standalone fixture.' }
@@ -123,7 +129,7 @@ try {
         Assert-Hash $helper $helperHash 'installed_helper_before'
         Write-Output "installed_uninstaller_sha256=$((Get-FileHash -LiteralPath $uninstaller -Algorithm SHA256).Hash)"
 
-        & $runner $id
+        & $runner $id @fixtureArgs
         $runnerExit = $LASTEXITCODE
         Write-Output "fixture_runner_exit_code=$runnerExit"
         if ($runnerExit -ne 0) { throw 'Installed helper verification failed.' }

@@ -1,5 +1,9 @@
 //! 独立、串行运行的 36B-Windows-3B 安装态验收夹具。
 
+#[cfg(windows)]
+#[path = "credential_fixture/runner.rs"]
+mod credential_fixture;
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("This fixture requires Windows");
@@ -61,8 +65,14 @@ mod fixture {
 
     pub fn run() -> io::Result<()> {
         let args: Vec<_> = env::args().collect();
-        let [_, id] = args.as_slice() else {
-            return Err(io::Error::other("expected one installation fixture UUID"));
+        let (id, credential_isolation) = match args.as_slice() {
+            [_, id] => (id, false),
+            [_, id, mode] if mode == "credential-isolation" => (id, true),
+            _ => {
+                return Err(io::Error::other(
+                    "expected a fixture UUID and optional mode",
+                ))
+            }
         };
         let id = Uuid::parse_str(id).map_err(io::Error::other)?;
         assert_not_elevated()?;
@@ -80,6 +90,9 @@ mod fixture {
             <[u8; 32]>::from(Sha256::digest(fs::read(&helper)?)) == HELPER_SHA256,
             "installed helper SHA-256 mismatch",
         )?;
+        if credential_isolation {
+            return super::credential_fixture::run(&root, &app);
+        }
 
         for mode in ["normal", "cancel", "close"] {
             let profile = Profile::create()?;
@@ -238,7 +251,7 @@ mod fixture {
         Err(io::Error::other(format!("missing bounded {method} reply")))
     }
 
-    fn expect_eof(pipe: &File) -> io::Result<()> {
+    pub(super) fn expect_eof(pipe: &File) -> io::Result<()> {
         let deadline = Instant::now() + PIPE_DEADLINE;
         while Instant::now() < deadline {
             match available(pipe)? {
@@ -331,7 +344,7 @@ mod fixture {
         Ok(())
     }
 
-    fn profile_folder(sid: &str) -> io::Result<PathBuf> {
+    pub(super) fn profile_folder(sid: &str) -> io::Result<PathBuf> {
         let sid: Vec<_> = sid.encode_utf16().chain([0]).collect();
         let mut path = null_mut();
         // SAFETY: 提供以 NUL 结尾的 SID，成功后的路径由调用方释放。
@@ -349,7 +362,7 @@ mod fixture {
         Ok(PathBuf::from(folder.map_err(io::Error::other)?))
     }
 
-    fn acl(path: &Path, args: &[&str]) -> io::Result<String> {
+    pub(super) fn acl(path: &Path, args: &[&str]) -> io::Result<String> {
         let windows =
             env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?;
         let output = Command::new(PathBuf::from(windows).join("System32/icacls.exe"))
@@ -365,7 +378,7 @@ mod fixture {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    fn require(
+    pub(super) fn require(
         condition: bool,
         message: impl Into<Box<dyn std::error::Error + Send + Sync>>,
     ) -> io::Result<()> {

@@ -761,8 +761,59 @@ fn migrate_v14_to_v15(conn: &Connection) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_version, migrate, migrate_v10_to_v11, migrate_v24_to_v25, SCHEMA_VERSION};
+    use super::{
+        get_version, migrate, migrate_v10_to_v11, migrate_v24_to_v25, migrate_v7_to_v8,
+        SCHEMA_VERSION,
+    };
     use rusqlite::Connection;
+
+    fn prepare_legacy_connection(conn: &Connection) {
+        // v11、v17 和 v19 都继承了 v8 的连接表及索引。
+        migrate_v7_to_v8(conn).expect("create the existing database connections table and indexes");
+        // 历史连接表没有服务器外键，无服务器夹具也可以保留旧连接。
+        conn.execute(
+            "INSERT INTO database_connections
+                (id, name, server_id, engine, host, port, username, database_name)
+             VALUES (42, 'legacy-postgres', 1, 'postgresql', 'fixture.invalid', 5432, 'fixture-user', 'legacy-db')",
+            [],
+        )
+        .expect("insert a synthetic legacy connection");
+    }
+
+    fn assert_legacy_connection_preserved(conn: &Connection) {
+        let connection: (String, i64, String, String, i64, String, String, String) = conn
+            .query_row(
+                "SELECT name, server_id, engine, host, port, username, database_name, credentials_ref
+                 FROM database_connections WHERE id = 42",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .expect("read the migrated legacy connection");
+        assert_eq!(
+            connection,
+            (
+                "legacy-postgres".into(),
+                1,
+                "postgresql".into(),
+                "fixture.invalid".into(),
+                5432,
+                "fixture-user".into(),
+                "legacy-db".into(),
+                "database-42".into(),
+            )
+        );
+    }
 
     #[test]
     fn migration_v24_preserves_existing_database_connections_and_adds_resource_metadata() {
@@ -856,6 +907,7 @@ mod tests {
     #[test]
     fn migration_v14_creates_plan_and_policy_tables() {
         let conn = Connection::open_in_memory().expect("open in-memory database");
+        prepare_legacy_connection(&conn);
         migrate_v10_to_v11(&conn).expect("create the existing sensitive entries table");
         // v11 数据库已经有 servers 表；后续迁移会为该表添加连接选项。
         conn.execute_batch(
@@ -920,11 +972,13 @@ mod tests {
             )
             .expect("count builtin hard-block rules");
         assert!(builtin_count >= 4, "expected seeded hard-block rules");
+        assert_legacy_connection_preserved(&conn);
     }
 
     #[test]
     fn migration_v17_freezes_legacy_mcp_wildcards() {
         let conn = Connection::open_in_memory().expect("open in-memory database");
+        prepare_legacy_connection(&conn);
         migrate_v10_to_v11(&conn).expect("create the existing sensitive entries table");
         conn.execute_batch(
             "CREATE TABLE servers (id INTEGER PRIMARY KEY, alias TEXT NOT NULL, protocol TEXT NOT NULL);
@@ -959,11 +1013,14 @@ mod tests {
         );
         assert_eq!(scopes[1], ("prod-a,stage-b".into(), scopes[0].1.clone()));
         assert_eq!(scopes[2], ("prod-a".into(), "system_info".into()));
+        assert_eq!(get_version(&conn).expect("version"), SCHEMA_VERSION);
+        assert_legacy_connection_preserved(&conn);
     }
 
     #[test]
     fn migration_v17_wildcard_without_servers_fails_closed() {
         let conn = Connection::open_in_memory().expect("open in-memory database");
+        prepare_legacy_connection(&conn);
         migrate_v10_to_v11(&conn).expect("create the existing sensitive entries table");
         conn.execute_batch(
             "CREATE TABLE servers (id INTEGER PRIMARY KEY, alias TEXT NOT NULL, protocol TEXT NOT NULL);
@@ -984,11 +1041,14 @@ mod tests {
             )
             .expect("read migrated scope");
         assert_eq!(scope, "__no_servers_at_migration__");
+        assert_eq!(get_version(&conn).expect("version"), SCHEMA_VERSION);
+        assert_legacy_connection_preserved(&conn);
     }
 
     #[test]
     fn migration_v19_preserves_tasks_and_accepts_plan_drafts() {
         let conn = Connection::open_in_memory().expect("open database");
+        prepare_legacy_connection(&conn);
         migrate_v10_to_v11(&conn).expect("create the existing sensitive entries table");
         conn.execute_batch(
             "CREATE TABLE mcp_tokens (id INTEGER PRIMARY KEY);
@@ -1015,7 +1075,7 @@ mod tests {
         )
         .expect("prepare v19 schema");
 
-        migrate(&conn).expect("upgrade to v20");
+        migrate(&conn).expect("migrate schema from v19");
         assert_eq!(super::get_version(&conn).expect("version"), SCHEMA_VERSION);
         let old_status: String = conn
             .query_row(
@@ -1048,6 +1108,7 @@ mod tests {
             )
             .expect("preserved steps");
         assert_eq!(step_count, 1);
+        assert_legacy_connection_preserved(&conn);
     }
 
     #[test]

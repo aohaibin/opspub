@@ -6,6 +6,7 @@ use crate::{
         database_connection_ref::{ReadOperation, ReadTarget},
     },
 };
+use serde_json::json;
 
 const CONNECTION: i64 = 42;
 const SECRET: &[u8] = b"DB36B_HOST_F_ORIGINAL_SECRET";
@@ -56,6 +57,16 @@ impl Fixture {
         cursor: Option<Cursor>,
         scenario: Scenario,
     ) -> Result<ReadPage, AuditError> {
+        self.request_with_limit(target, cursor, 1, scenario)
+    }
+
+    fn request_with_limit(
+        &mut self,
+        target: &str,
+        cursor: Option<Cursor>,
+        limit: u16,
+        scenario: Scenario,
+    ) -> Result<ReadPage, AuditError> {
         let trust = Trust {
             subject_id: 7,
             subject: AuthenticatedSubject {
@@ -70,7 +81,7 @@ impl Fixture {
             operation: READ,
             target: ReadTarget::object(CONFIG.namespace, target).expect("target"),
             page: Some(PageParams {
-                limit: PageLimit::try_from(1).expect("limit"),
+                limit: PageLimit::try_from(limit).expect("limit"),
                 cursor,
             }),
             budget: TimeoutMs::try_from(1_000).expect("budget"),
@@ -140,26 +151,52 @@ fn assert_terminal(row: &AuditRow, result: &str, cleanup: &str) {
 fn core_success_committed_page_and_fresh_continuation() {
     let mut fixture = Fixture::memory();
     let first = fixture.run(Scenario::Normal).expect("first page");
-    assert_eq!(first.rows, ["synthetic-row-one"]);
     let raw_cursor = first.next.expect("next cursor");
     let cursor = Cursor::try_from(raw_cursor.clone()).expect("host cursor");
     let second = fixture
         .request("allowed", Some(cursor), Scenario::Normal)
         .expect("second page");
-    assert_eq!(second.rows, ["synthetic-row-two"]);
-    assert!(second.next.is_none());
-    assert_ne!(first.request_id, second.request_id);
-    assert_eq!(fixture.counts(), (2, 2));
+    let second_cursor = Cursor::try_from(second.next.expect("second cursor")).expect("cursor");
+    let third = fixture
+        .request("allowed", Some(second_cursor), Scenario::Normal)
+        .expect("third page");
+    assert!(third.next.is_none());
+    let replies = [first.reply, second.reply, third.reply];
+    assert_eq!(fixture.counts(), (3, 3));
     assert!(fixture.host.runtime.can_reuse());
 
     let rows = audit_rows(&fixture.host.audit);
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     let frames = fixture.host.runtime.frames.borrow();
-    let mut references = Vec::new();
-    for (row, frame) in rows.iter().zip(frames.iter()) {
+    assert_eq!(frames.len(), 3);
+    let projected_rows = [
+        json!([["redacted", null]]),
+        json!([[null, "redacted"]]),
+        json!([["redacted", "redacted"]]),
+    ];
+    let mut references = std::collections::HashSet::new();
+    let mut request_ids = std::collections::HashSet::new();
+    for (((row, frame), reply), projected_row) in rows
+        .iter()
+        .zip(frames.iter())
+        .zip(&replies)
+        .zip(projected_rows)
+    {
         let frame_json: serde_json::Value = serde_json::from_str(frame).expect("frame json");
         let decoded = Request::decode(frame).ok().expect("protocol frame");
         assert_eq!(row.id, String::from(decoded.id()));
+        assert_eq!(row.id, String::from(reply.request_id));
+        assert!(request_ids.insert(row.id.as_str()));
+        let reply_json = serde_json::to_value(reply).expect("projected reply");
+        assert_eq!(reply_json["request_id"], row.id);
+        assert_eq!(
+            reply_json["result"],
+            json!({
+                "kind": "rows",
+                "columns": 2,
+                "rows": projected_row,
+            })
+        );
         assert_eq!(row.subject, 7);
         assert_eq!(row.connection, CONNECTION);
         assert_eq!(row.resource, "sql");
@@ -173,7 +210,7 @@ fn core_success_committed_page_and_fresh_continuation() {
         let reference = frame_json["params"]["connection"]["connection_ref"]
             .as_str()
             .expect("opaque reference");
-        references.push(reference.to_owned());
+        assert!(references.insert(reference.to_owned()));
         for marker in [
             str::from_utf8(SECRET).expect("marker"),
             CONFIG.host,
@@ -183,20 +220,131 @@ fn core_success_committed_page_and_fresh_continuation() {
         ] {
             assert!(!frame.contains(marker));
         }
+        let encoded_reply = reply_json.to_string();
+        assert!(!encoded_reply.contains(reference));
+        assert!(!encoded_reply.contains(&raw_cursor));
+        assert!(!encoded_reply.contains("synthetic-"));
     }
-    assert_ne!(references[0], references[1]);
     let projection = format!("{rows:?}");
     for marker in [
         raw_cursor.as_str(),
-        references[0].as_str(),
-        references[1].as_str(),
-        ROWS[0],
-        ROWS[1],
+        "synthetic-row",
+        "synthetic-cell",
         str::from_utf8(SECRET).expect("marker"),
         CONFIG.host,
         CONFIG.account,
     ] {
         assert!(!projection.contains(marker));
+    }
+    assert!(references
+        .iter()
+        .all(|reference| !projection.contains(reference)));
+}
+
+#[test]
+fn pagination_preserves_scope_and_consumes_the_cursor_on_admission() {
+    let mut fixture = Fixture::memory();
+    let first = fixture.run(Scenario::Normal).expect("first page");
+    let cursor = Cursor::try_from(first.next.expect("cursor")).expect("valid cursor");
+    for (target, limit) in [("unauthorized-object", 1), ("allowed", 2)] {
+        assert_eq!(
+            fixture
+                .request_with_limit(target, Some(cursor), limit, Scenario::Normal)
+                .expect_err("scope or page size mismatch"),
+            AuditError::Operation(FailureCategory::Denied)
+        );
+    }
+    assert_eq!(fixture.counts(), (1, 1));
+    let second = fixture
+        .request("allowed", Some(cursor), Scenario::Normal)
+        .expect("second page");
+    assert!(second.next.is_some());
+    assert_eq!(
+        fixture
+            .request("allowed", Some(cursor), Scenario::Normal)
+            .expect_err("consumed cursor"),
+        AuditError::Operation(FailureCategory::Denied)
+    );
+    assert_eq!(fixture.counts(), (2, 2));
+}
+
+#[test]
+fn pagination_denies_expired_cross_session_and_old_generation_cursors() {
+    let mut other = Fixture::memory();
+    let mut fixture = Fixture::memory();
+    let first = fixture.run(Scenario::Normal).expect("first page");
+    let cursor = Cursor::try_from(first.next.expect("cursor")).expect("valid cursor");
+    assert_eq!(
+        other
+            .request("allowed", Some(cursor), Scenario::Normal)
+            .expect_err("different session"),
+        AuditError::Operation(FailureCategory::Denied)
+    );
+    assert_eq!(other.counts(), (0, 0));
+
+    for condition in ["expired", "config", "credential"] {
+        let mut fixture = Fixture::memory();
+        let first = fixture.run(Scenario::Normal).expect("first page");
+        let cursor = Cursor::try_from(first.next.expect("cursor")).expect("valid cursor");
+        match condition {
+            "expired" => fixture.host.runtime.simulated_now.advance(30_000),
+            "config" => fixture
+                .host
+                .runtime
+                .execution
+                .replace_config(CONNECTION, CONFIG)
+                .expect("new config generation"),
+            _ => fixture
+                .host
+                .runtime
+                .execution
+                .replace_credential(CONFIG.credentials_ref, Ok(SECRET.to_vec()))
+                .expect("new credential generation"),
+        }
+        assert_eq!(
+            fixture
+                .request("allowed", Some(cursor), Scenario::Normal)
+                .expect_err(condition),
+            AuditError::Operation(FailureCategory::Denied)
+        );
+        assert_eq!(fixture.counts(), (1, 1));
+    }
+}
+
+#[test]
+fn pagination_drops_failed_and_late_continuations() {
+    for (scenario, cause, reusable) in [
+        (
+            Scenario::SensitiveResult,
+            FailureCategory::DriverFailure,
+            true,
+        ),
+        (Scenario::Cancel, FailureCategory::Cancelled, true),
+        (Scenario::Timeout, FailureCategory::OperationTimeout, true),
+        (Scenario::Revoke, FailureCategory::Revoked, false),
+    ] {
+        let mut fixture = Fixture::memory();
+        let first = fixture.run(Scenario::Normal).expect("first page");
+        let cursor = Cursor::try_from(first.next.expect("cursor")).expect("valid cursor");
+        assert_eq!(
+            fixture
+                .request("allowed", Some(cursor), scenario)
+                .expect_err("no continuation"),
+            AuditError::Operation(cause)
+        );
+        assert!(fixture.host.cursor.is_none());
+        assert_eq!(fixture.host.runtime.can_reuse(), reusable);
+        assert_eq!(
+            fixture
+                .request("allowed", Some(cursor), Scenario::Normal)
+                .expect_err("no retry with old cursor"),
+            if reusable {
+                AuditError::Operation(FailureCategory::Denied)
+            } else {
+                AuditError::Closed
+            }
+        );
+        assert_eq!(fixture.counts(), (2, 2));
     }
 }
 
@@ -482,6 +630,6 @@ fn faults_reopen_recovers_interruption_without_replay() {
     assert_terminal(&rows[0], "interrupted", "confirmed");
     assert!(rows[0].elapsed.is_none());
     let next = new.run(Scenario::Normal).expect("explicit new request");
-    assert_ne!(next.request_id, id);
+    assert_ne!(next.reply.request_id, id);
     assert_eq!(new.counts(), (1, 1));
 }

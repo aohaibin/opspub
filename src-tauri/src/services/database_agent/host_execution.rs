@@ -419,18 +419,29 @@ impl<P: CredentialProvider> CredentialedRead<'_, P> {
         self,
         adapter: impl FnOnce(&FrozenReadScope, &SyntheticConfig, &[u8], &CancellationToken) -> T,
     ) -> Result<T, ExecutionError> {
-        let (_, result) = self.run_with(
-            CancellationToken::new(),
-            |_, scope, config, secret, cancellation| adapter(scope, config, secret, cancellation),
-            |pending| {
-                // 在仍持有在途登记时复核，丢弃预算耗尽、撤销或轮换后的结果。
-                let state = pending.host.lock()?;
-                let version = pending.admitted.frozen().binding().connection;
-                pending
-                    .admitted
-                    .while_ready(|| state.entries(version.id, Some(version)).map(|_| ()))?
-            },
-        )?;
+        self.execute_projected_with(|_, scope, config, secret, cancellation| {
+            adapter(scope, config, secret, cancellation)
+        })
+    }
+
+    pub(super) fn execute_projected_with<T>(
+        self,
+        adapter: impl FnOnce(
+            &Request,
+            &FrozenReadScope,
+            &SyntheticConfig,
+            &[u8],
+            &CancellationToken,
+        ) -> T,
+    ) -> Result<T, ExecutionError> {
+        let (_, result) = self.run_with(CancellationToken::new(), adapter, |pending| {
+            // 在仍持有在途登记时复核，丢弃预算耗尽、撤销或轮换后的结果。
+            let state = pending.host.lock()?;
+            let version = pending.admitted.frozen().binding().connection;
+            pending
+                .admitted
+                .while_ready(|| state.entries(version.id, Some(version)).map(|_| ()))?
+        })?;
         Ok(result)
     }
 

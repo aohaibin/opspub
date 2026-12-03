@@ -103,7 +103,7 @@ pub(super) struct BrokerFailure {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct BrokerReply {
-    request_id: RequestId,
+    pub(super) request_id: RequestId,
     result: BrokerResult,
 }
 
@@ -275,16 +275,7 @@ impl<'a, P: CredentialProvider, A: ConnectionAdapter> HostBroker<'a, P, A> {
                     .adapter
                     .read(scope, config, secret, cancellation)
                     .map_err(|_| BrokerCode::AdapterFailed)?;
-                let reply = BrokerReply {
-                    request_id,
-                    result: project(scope, output)?,
-                };
-                // 投影形状已受行列上限约束，再校验包括关联 ID 在内的 JSON 字节数。
-                let encoded = serde_json::to_vec(&reply).map_err(|_| BrokerCode::Unavailable)?;
-                if encoded.len() > MAX_RESULT_BYTES {
-                    return Err(BrokerCode::ResultLimitExceeded);
-                }
-                Ok(reply)
+                project_reply(scope, request_id, output)
             })
             .map_err(|error| fail(error.into()))?
             .map_err(fail)
@@ -313,6 +304,23 @@ impl<'a, P: CredentialProvider, A: ConnectionAdapter> HostBroker<'a, P, A> {
         // 在访问凭据前移除映射。并发调用与返回错误后的重试均无法再次认领。
         grants.remove(&key).ok_or_else(unavailable)
     }
+}
+
+pub(super) fn project_reply(
+    scope: &FrozenReadScope,
+    request_id: RequestId,
+    output: AdapterOutput,
+) -> Result<BrokerReply, BrokerCode> {
+    let reply = BrokerReply {
+        request_id,
+        result: project(scope, output)?,
+    };
+    // 投影形状已受行列上限约束，再校验包括关联 ID 在内的 JSON 字节数。
+    let encoded = serde_json::to_vec(&reply).map_err(|_| BrokerCode::Unavailable)?;
+    if encoded.len() > MAX_RESULT_BYTES {
+        return Err(BrokerCode::ResultLimitExceeded);
+    }
+    Ok(reply)
 }
 
 fn project(scope: &FrozenReadScope, output: AdapterOutput) -> Result<BrokerResult, BrokerCode> {

@@ -20,6 +20,9 @@ use super::{
     host_audit::{
         AuditAttempt, AuditError, AuditFields, CleanupStatus, Completion, FailureCategory,
     },
+    host_broker::{
+        project_reply, AdapterCell, AdapterColumn, AdapterData, AdapterOutput, BrokerReply,
+    },
     host_cancellation::{
         CancelAck, CancellationCoordinator, ProtocolTerminal, SessionState, TerminalOutcome,
     },
@@ -33,7 +36,11 @@ use super::{
 };
 
 const CAPABILITIES: &[Capability] = &[Capability::ReadRows];
-const ROWS: &[&str] = &["synthetic-row-one", "synthetic-row-two"];
+const ROWS: &[[Option<&str>; 2]] = &[
+    [Some("synthetic-row-one"), None],
+    [None, Some("synthetic-row-two")],
+    [Some("synthetic-row-three"), Some("synthetic-cell")],
+];
 const ROTATED_SECRET: &[u8] = b"DB36B_HOST_F_ROTATED_SECRET";
 
 /// 这些输入由合成宿主夹具持有，读请求只携带结构化动作和目标。
@@ -53,12 +60,12 @@ struct CursorBinding {
     cursor: Cursor,
     origin: Arc<FrozenReadScope>,
     expires: Instant,
+    offset: usize,
 }
 
 #[derive(Debug)]
 struct ReadPage {
-    request_id: RequestId,
-    rows: Vec<&'static str>,
+    reply: BrokerReply,
     next: Option<String>,
 }
 
@@ -73,6 +80,7 @@ enum Scenario {
     MissingAck,
     MissingOriginalTerminal,
     MissingStop,
+    SensitiveResult,
     RotateBeforeConsume,
     RotateBeforeRead,
     RotateAfterRead,
@@ -196,10 +204,14 @@ impl HostService {
         };
         let prepared = runtime.reserve(trust, request, self.cursor.as_ref());
         let result = match prepared {
-            Ok(reserved) => {
+            Ok((reserved, offset)) => {
+                if offset != 0 {
+                    // 成功预留后消费续页。执行失败或取消后也不能复用原游标。
+                    self.cursor = None;
+                }
                 let attempt = AuditAttempt::bound(reserved.correlation(), fields);
                 self.audit
-                    .execute(attempt, || runtime.run(&reserved, scenario))
+                    .execute(attempt, || runtime.run(&reserved, offset, scenario))
             }
             Err(category) => {
                 let id = allocate_request_id().map_err(|_| AuditError::Unavailable)?;
@@ -249,7 +261,7 @@ impl Runtime {
         trust: &Trust<'_>,
         request: ReadRequest,
         cursor: Option<&CursorBinding>,
-    ) -> Result<ReservedRead, FailureCategory> {
+    ) -> Result<(ReservedRead, usize), FailureCategory> {
         if trust.subject_id <= 0 || request.connection_id != self.connection_id {
             return Err(FailureCategory::Denied);
         }
@@ -257,20 +269,22 @@ impl Runtime {
             .execution
             .version(self.connection_id)
             .map_err(|error| error.audit_category())?;
-        let verified = cursor
-            .filter(|_| {
-                request
-                    .page
-                    .as_ref()
-                    .is_some_and(|page| page.cursor.is_some())
-            })
-            .map(|binding| {
-                VerifiedCursorContext::from_verified(
-                    binding.cursor,
-                    &binding.origin,
-                    binding.expires,
-                )
-            });
+        let continuation = cursor.filter(|_| {
+            request
+                .page
+                .as_ref()
+                .is_some_and(|page| page.cursor.is_some())
+        });
+        if let Some(binding) = continuation {
+            let original_limit = binding.origin.page().map(|page| u16::from(page.limit));
+            let requested_limit = request.page.as_ref().map(|page| u16::from(page.limit));
+            if original_limit != requested_limit {
+                return Err(FailureCategory::Denied);
+            }
+        }
+        let verified = continuation.map(|binding| {
+            VerifiedCursorContext::from_verified(binding.cursor, &binding.origin, binding.expires)
+        });
         let frozen = evaluate(
             &trust.subject,
             &ResourcePolicy {
@@ -296,27 +310,30 @@ impl Runtime {
             super::host_policy::ReadDenial::BudgetExpired => FailureCategory::OperationTimeout,
             _ => FailureCategory::Denied,
         })?;
-        self.execution
+        let reserved = self
+            .execution
             .handoff()
             .reserve(self.session.identity, self.session.transport, frozen)
-            .map_err(|error| ExecutionError::from(error).audit_category())
+            .map_err(|error| ExecutionError::from(error).audit_category())?;
+        Ok((reserved, continuation.map_or(0, |binding| binding.offset)))
     }
 
     fn run(
         &self,
         reserved: &ReservedRead,
+        offset: usize,
         scenario: Scenario,
     ) -> Completion<(ReadPage, Option<CursorBinding>)> {
         let correlation = reserved.correlation();
         let frozen = reserved.frozen();
-        let result = self.run_driver(reserved, &frozen, scenario);
-        if let Err(category) = result {
+        let result = self.run_driver(reserved, &frozen, offset, scenario);
+        if let Err(category) = &result {
             if self.cancellation.terminal(correlation).is_none()
-                && self.cancellation.trigger(correlation, category).is_err()
+                && self.cancellation.trigger(correlation, *category).is_err()
             {
                 self.isolate();
             }
-            if category == FailureCategory::ConfigurationInvalidated {
+            if *category == FailureCategory::ConfigurationInvalidated {
                 self.isolate();
             }
         }
@@ -339,20 +356,20 @@ impl Runtime {
         {
             self.isolate();
         }
-        match terminal {
-            TerminalOutcome::Success
-                if result.is_ok() && cleanup == CleanupStatus::Confirmed && self.can_reuse() =>
+        match (terminal, result) {
+            (TerminalOutcome::Success, Ok((reply, end)))
+                if cleanup == CleanupStatus::Confirmed && self.can_reuse() =>
             {
                 Completion {
-                    result: self.make_page(correlation.request_id, frozen),
+                    result: self.make_page(reply, end, frozen),
                     cleanup,
                 }
             }
-            TerminalOutcome::Failure(category) => Completion {
+            (TerminalOutcome::Failure(category), _) => Completion {
                 result: Err(category),
                 cleanup,
             },
-            TerminalOutcome::Success => {
+            (TerminalOutcome::Success, _) => {
                 self.isolate();
                 Completion {
                     result: Err(FailureCategory::ProtocolFailure),
@@ -366,8 +383,9 @@ impl Runtime {
         &self,
         reserved: &ReservedRead,
         frozen: &FrozenReadScope,
+        offset: usize,
         scenario: Scenario,
-    ) -> Result<(), FailureCategory> {
+    ) -> Result<(BrokerReply, usize), FailureCategory> {
         let correlation = reserved.correlation();
         self.cancellation
             .register(correlation, frozen.binding().connection, frozen.deadline())
@@ -413,17 +431,32 @@ impl Runtime {
                     )
                     .map_err(|error| error.audit_category())?;
             }
-            let mut driver_result = Ok(());
-            let result = credentialed.execute_with(
-                CancellationToken::new(),
-                |frame, _, _, secret, token| {
-                    driver_result = self.drive(correlation, frame, secret, token, scenario);
-                    driver_result.map_err(|_| ())
-                },
-            );
-            driver_result?;
-            result.map_err(|error| error.audit_category())?;
-            self.confirm_completion(correlation, scenario)
+            let mut driver_result = None;
+            let result = credentialed.execute_projected_with(|frame, scope, _, secret, token| {
+                let driven = self.drive(correlation, frame, secret, token, scenario);
+                driver_result = Some(driven);
+                driven?;
+                if scenario == Scenario::DriverError {
+                    return Err(FailureCategory::DriverFailure);
+                }
+                self.project_rows(frame.id(), scope, offset, scenario)
+            });
+            let result = result
+                .map_err(|error| error.audit_category())
+                .and_then(|result| result);
+            if let Some(driven) = driver_result {
+                driven?;
+                if let Err(category) = &result {
+                    // 投影错误走原驱动失败终态。投影后的代次或预算终检失败保留自己的终态。
+                    if *category != FailureCategory::DriverFailure {
+                        self.cancellation
+                            .trigger(correlation, *category)
+                            .map_err(|_| FailureCategory::ProtocolFailure)?;
+                    }
+                }
+                self.confirm_completion(correlation, scenario, result.is_ok())?;
+            }
+            result
         })();
         // 先释放 C 持有的 B 在途登记，再通知 D。协议和停止确认各自到达。
         self.cancellation
@@ -512,6 +545,7 @@ impl Runtime {
         &self,
         correlation: RequestCorrelation,
         scenario: Scenario,
+        success: bool,
     ) -> Result<(), FailureCategory> {
         let coordinator = &self.cancellation;
         coordinator
@@ -519,10 +553,10 @@ impl Runtime {
             .map_err(|_| FailureCategory::ProtocolFailure)?;
         let cancelled = coordinator.terminal(correlation).is_some();
         if scenario != Scenario::MissingOriginalTerminal {
-            let protocol = if scenario == Scenario::DriverError {
-                ProtocolTerminal::Failure
-            } else {
+            let protocol = if success {
                 ProtocolTerminal::Success
+            } else {
+                ProtocolTerminal::Failure
             };
             coordinator
                 .protocol_terminal(correlation, protocol)
@@ -544,14 +578,52 @@ impl Runtime {
         Ok(())
     }
 
-    fn make_page(
+    fn project_rows(
         &self,
         request_id: RequestId,
+        scope: &FrozenReadScope,
+        offset: usize,
+        scenario: Scenario,
+    ) -> Result<(BrokerReply, usize), FailureCategory> {
+        let limit = scope.page().ok_or(FailureCategory::ProtocolFailure)?.limit;
+        let end = (offset + usize::from(u16::from(limit))).min(ROWS.len());
+        let rows = ROWS
+            .get(offset..end)
+            .ok_or(FailureCategory::ProtocolFailure)?
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| match cell {
+                        Some(value) => AdapterCell::Text((*value).to_owned()),
+                        None => AdapterCell::Null,
+                    })
+                    .collect()
+            })
+            .collect();
+        let data = AdapterData::Rows {
+            columns: vec![AdapterColumn::Ordinary, AdapterColumn::Ordinary],
+            rows,
+        };
+        let data = if scenario == Scenario::SensitiveResult {
+            AdapterData::Sensitive
+        } else {
+            data
+        };
+        let output = AdapterOutput {
+            target: scope.binding().target.clone(),
+            data,
+        };
+        let reply =
+            project_reply(scope, request_id, output).map_err(|_| FailureCategory::DriverFailure)?;
+        Ok((reply, end))
+    }
+
+    fn make_page(
+        &self,
+        reply: BrokerReply,
+        end: usize,
         frozen: Arc<FrozenReadScope>,
     ) -> Result<(ReadPage, Option<CursorBinding>), FailureCategory> {
-        let page = frozen.page().ok_or(FailureCategory::ProtocolFailure)?;
-        let start = usize::from(page.cursor.is_some());
-        let end = (start + usize::from(u16::from(page.limit))).min(ROWS.len());
         let next = if end < ROWS.len() {
             let cursor = Cursor::try_from(format!("cur_{}", Uuid::new_v4()))
                 .map_err(|_| FailureCategory::ProtocolFailure)?;
@@ -561,14 +633,14 @@ impl Runtime {
                 cursor,
                 origin: frozen,
                 expires,
+                offset: end,
             })
         } else {
             None
         };
         Ok((
             ReadPage {
-                request_id,
-                rows: ROWS[start..end].to_vec(),
+                reply,
                 next: next.as_ref().map(|binding| String::from(binding.cursor)),
             },
             next,

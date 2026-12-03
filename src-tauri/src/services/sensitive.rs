@@ -456,7 +456,7 @@ mod tests {
         build_rules, hash_value, mask_value, sanitize_text, SensitiveService, REDACTED_CREDENTIAL,
         REDACTED_SOURCE,
     };
-    use crate::database::Database;
+    use crate::database::{schema, Database};
     use crate::models::{SensitiveEntry, SensitiveListFilter, SensitiveScanRequest};
 
     fn scan_entry(db: &Database, content: &str, source: &str) -> SensitiveEntry {
@@ -562,14 +562,36 @@ mod tests {
 
     #[test]
     fn legacy_sources_only_expose_fixed_labels_and_standalone_placeholders() {
-        let uri = format!("file:{}?mode=memory&cache=shared", uuid::Uuid::new_v4());
-        let conn = rusqlite::Connection::open(&uri).expect("open shared in-memory fixture");
-        crate::database::schema::migrate(&conn).expect("initialize fixture schema");
-        conn.execute_batch(
-            "ALTER TABLE sensitive_entries DROP COLUMN source_projected;
-             PRAGMA user_version=23;",
-        )
-        .expect("recreate the legacy schema");
+        // 使用独立的临时文件验证关闭全部连接后仍能重新读取旧记录。
+        let dir = tempfile::tempdir().expect("create isolated fixture directory");
+        let path = dir.path().join("legacy-v23.db");
+        let path = path.to_str().expect("UTF-8 fixture path");
+        let conn = rusqlite::Connection::open(path).expect("open synthetic fixture");
+        schema::build_v23_fixture(&conn).expect("apply historical migrations through v23");
+        assert_eq!(
+            schema::get_version(&conn).expect("read fixture version"),
+            23
+        );
+
+        let projection_columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('sensitive_entries')
+                 WHERE name = 'source_projected'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("inspect v23 sensitive entry columns");
+        assert_eq!(projection_columns, 0);
+        let metadata_columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('database_connections')
+                 WHERE name IN ('category', 'connection_mode', 'capabilities_json', 'driver',
+                                'namespace', 'credentials_ref', 'tls_config')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("inspect v23 connection columns");
+        assert_eq!(metadata_columns, 0);
         let marker = "legacy-marker-synthetic";
         let assignment = format!("password={marker}");
         let value_hash = hash_value(&assignment);
@@ -595,34 +617,56 @@ mod tests {
             )
             .expect("seed legacy record without a projection flag");
         }
-        let db = Database::init(&uri).expect("migrate legacy rows");
-        let list =
-            SensitiveService::list(&db, SensitiveListFilter::default()).expect("list legacy rows");
-        assert_eq!(list.len(), cases.len());
-        for (entry, (_, expected)) in list.iter().zip(cases.iter().rev()) {
-            assert_eq!(entry.source, *expected);
+        drop(conn);
+
+        for open in ["migrate legacy rows", "reopen migrated legacy rows"] {
+            let db = Database::init(path).expect(open);
+            let list = SensitiveService::list(&db, SensitiveListFilter::default())
+                .expect("list legacy rows");
+            assert_eq!(list.len(), cases.len());
+            for (entry, (_, expected)) in list.iter().zip(cases.iter().rev()) {
+                assert_eq!(entry.source, *expected);
+            }
+            for hidden in [marker, "note_foo"] {
+                assert_hidden_from_search(&db, hidden);
+            }
+            let csv = SensitiveService::export_csv(&db, SensitiveListFilter::default())
+                .expect("export legacy entries");
+            let sources = csv::Reader::from_reader(csv.as_bytes())
+                .records()
+                .map(|row| row.expect("parse CSV")[5].to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                sources,
+                cases
+                    .iter()
+                    .rev()
+                    .map(|(_, projected)| *projected)
+                    .collect::<Vec<_>>()
+            );
+
+            let stored = db
+                .get_sensitive_entries(None, None, None)
+                .expect("inspect original legacy rows");
+            assert!(stored.iter().all(|(_, projected)| !projected));
+            assert_eq!(stored.last().expect("bare legacy row").0.source, marker);
+            assert_eq!(
+                stored
+                    .iter()
+                    .map(|(entry, _)| &entry.source)
+                    .collect::<Vec<_>>(),
+                cases
+                    .iter()
+                    .rev()
+                    .map(|(source, _)| source)
+                    .collect::<Vec<_>>()
+            );
         }
-        let stored = db
-            .get_sensitive_entries(None, None, None)
-            .expect("inspect original legacy rows");
-        assert!(stored.iter().all(|(_, projected)| !projected));
-        assert_eq!(stored.last().expect("bare legacy row").0.source, marker);
-        for hidden in [marker, "note_foo"] {
-            assert_hidden_from_search(&db, hidden);
-        }
-        let csv = SensitiveService::export_csv(&db, SensitiveListFilter::default())
-            .expect("export legacy entries");
-        let sources = csv::Reader::from_reader(csv.as_bytes())
-            .records()
-            .map(|row| row.expect("parse CSV")[5].to_owned())
-            .collect::<Vec<_>>();
+
+        let conn = rusqlite::Connection::open(path).expect("inspect persisted schema version");
         assert_eq!(
-            sources,
-            cases
-                .iter()
-                .rev()
-                .map(|(_, projected)| *projected)
-                .collect::<Vec<_>>()
+            schema::get_version(&conn).expect("read migrated version"),
+            schema::SCHEMA_VERSION
         );
     }
 

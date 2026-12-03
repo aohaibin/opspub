@@ -760,6 +760,40 @@ fn migrate_v14_to_v15(conn: &Connection) -> Result<(), AppError> {
 }
 
 #[cfg(test)]
+pub(crate) fn build_v23_fixture(conn: &Connection) -> Result<(), AppError> {
+    // 在空库上重放历史迁移，让夹具在 v23 停下，保留当时的表结构。
+    let migrations: [fn(&Connection) -> Result<(), AppError>; 23] = [
+        migrate_v0_to_v1,
+        migrate_v1_to_v2,
+        migrate_v2_to_v3,
+        migrate_v3_to_v4,
+        migrate_v4_to_v5,
+        migrate_v5_to_v6,
+        migrate_v6_to_v7,
+        migrate_v7_to_v8,
+        migrate_v8_to_v9,
+        migrate_v9_to_v10,
+        migrate_v10_to_v11,
+        migrate_v11_to_v12,
+        migrate_v12_to_v13,
+        migrate_v13_to_v14,
+        migrate_v14_to_v15,
+        migrate_v15_to_v16,
+        migrate_v16_to_v17,
+        migrate_v17_to_v18,
+        migrate_v18_to_v19,
+        migrate_v19_to_v20,
+        migrate_v20_to_v21,
+        migrate_v21_to_v22,
+        migrate_v22_to_v23,
+    ];
+    for migrate in migrations {
+        migrate(conn)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         get_version, migrate, migrate_v10_to_v11, migrate_v24_to_v25, migrate_v7_to_v8,

@@ -1,9 +1,48 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 25;
+pub const SCHEMA_VERSION: i32 = 26;
+
+const MCP_ASSET_SCOPE_SCHEMA: &str = "
+    CREATE TABLE mcp_asset_identities (
+        server_id INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+        generation INTEGER NOT NULL CHECK (typeof(generation) = 'integer' AND generation > 0)
+    );
+    CREATE TABLE mcp_token_asset_scopes (
+        token_id INTEGER PRIMARY KEY REFERENCES mcp_tokens(id) ON DELETE CASCADE,
+        source TEXT NOT NULL CHECK (source IN ('legacy_v17_snapshot', 'confirmed')),
+        restore_disabled INTEGER NOT NULL DEFAULT 0 CHECK (restore_disabled IN (0, 1))
+    );
+    CREATE TABLE mcp_token_asset_grants (
+        token_id INTEGER NOT NULL REFERENCES mcp_token_asset_scopes(token_id) ON DELETE CASCADE,
+        server_id INTEGER NOT NULL REFERENCES mcp_asset_identities(server_id) ON DELETE CASCADE,
+        asset_generation INTEGER NOT NULL
+            CHECK (typeof(asset_generation) = 'integer' AND asset_generation > 0),
+        PRIMARY KEY (token_id, server_id)
+    );
+    CREATE INDEX idx_mcp_token_asset_grants_server
+        ON mcp_token_asset_grants(server_id);
+";
+
+const MCP_ASSET_SCOPE_TABLES: [&str; 3] = [
+    "mcp_asset_identities",
+    "mcp_token_asset_scopes",
+    "mcp_token_asset_grants",
+];
+
+const V17_LEGACY_SCOPE_TEXT: &str = "
+    UPDATE mcp_tokens
+    SET server_scope = COALESCE(
+        (SELECT group_concat(alias, ',') FROM servers WHERE protocol != 'rdp'),
+        '__no_servers_at_migration__'
+    )
+    WHERE server_scope = '*';
+    UPDATE mcp_tokens
+    SET tool_scope = 'disk_usage,list_servers,port_check,service_status,system_info,tail_log'
+    WHERE tool_scope IN ('*', 'readonly');
+";
 
 /// 获取数据库版本
 pub fn get_version(conn: &Connection) -> Result<i32, AppError> {
@@ -55,6 +94,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             22 => migrate_v22_to_v23(conn)?,
             23 => migrate_v23_to_v24(conn)?,
             24 => migrate_v24_to_v25(conn)?,
+            25 => migrate_v25_to_v26(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -69,21 +109,78 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
 /// v17 -> v18：将旧 MCP 通配范围固化为迁移时已有的服务器与只读工具。
 fn migrate_v17_to_v18(conn: &Connection) -> Result<(), AppError> {
     log::info!("数据库迁移 v17 -> v18（固定 MCP Token 授权快照）");
-    conn.execute_batch(
-        "BEGIN;
-        UPDATE mcp_tokens
-        SET server_scope = COALESCE(
-            (SELECT group_concat(alias, ',') FROM servers WHERE protocol != 'rdp'),
-            '__no_servers_at_migration__'
-        )
-        WHERE server_scope = '*';
-        UPDATE mcp_tokens
-        SET tool_scope = 'disk_usage,list_servers,port_check,service_status,system_info,tail_log'
-        WHERE tool_scope IN ('*', 'readonly');
-        PRAGMA user_version=18;
-        COMMIT;",
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if get_version(&tx)? != 17 {
+        return Ok(());
+    }
+    tx.execute_batch(MCP_ASSET_SCOPE_SCHEMA)?;
+    // 先保存来源行，即使当时没有 SSH 资产也能识别已证空快照。
+    tx.execute_batch(
+        "INSERT INTO mcp_token_asset_scopes (token_id, source)
+         SELECT id, 'legacy_v17_snapshot' FROM mcp_tokens WHERE server_scope = '*';
+         INSERT INTO mcp_asset_identities (server_id, generation)
+         SELECT id, 1 FROM servers
+         WHERE protocol = 'ssh' AND EXISTS (SELECT 1 FROM mcp_token_asset_scopes);
+         INSERT INTO mcp_token_asset_grants (token_id, server_id, asset_generation)
+         SELECT scope.token_id, asset.server_id, asset.generation
+         FROM mcp_token_asset_scopes AS scope CROSS JOIN mcp_asset_identities AS asset
+         WHERE scope.source = 'legacy_v17_snapshot';",
     )?;
+    tx.execute_batch(V17_LEGACY_SCOPE_TEXT)?;
+    set_version(&tx, 18)?;
+    tx.commit()?;
     Ok(())
+}
+
+/// v25 -> v26：承接结构化快照，只有旧文本的记录保持未证状态。
+fn migrate_v25_to_v26(conn: &Connection) -> Result<(), AppError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if get_version(&tx)? != 25 {
+        return Ok(());
+    }
+    let existing = mcp_asset_scope_schema(&tx)?;
+    if existing.is_empty() {
+        // 没有来源行表示待重签。
+        tx.execute_batch(MCP_ASSET_SCOPE_SCHEMA)?;
+    } else {
+        // 让 SQLite 用同一份 DDL 生成基准，比较列、约束和索引的持久化定义。
+        let reference = Connection::open_in_memory()?;
+        reference.execute_batch(MCP_ASSET_SCOPE_SCHEMA)?;
+        if existing != mcp_asset_scope_schema(&reference)? {
+            return Err(AppError::Custom("MCP 资产授权快照结构与迁移定义不符".into()));
+        }
+        for table in MCP_ASSET_SCOPE_TABLES {
+            let has_violation: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check(?1, 'main'))",
+                [table],
+                |row| row.get(0),
+            )?;
+            if has_violation {
+                return Err(AppError::Custom(format!(
+                    "MCP 资产授权快照外键校验失败（{table}）"
+                )));
+            }
+        }
+    }
+    set_version(&tx, 26)?;
+    tx.commit()?;
+    Ok(())
+}
+
+type SchemaObject = (String, String, Option<String>);
+
+fn mcp_asset_scope_schema(conn: &Connection) -> Result<Vec<SchemaObject>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT type, name, sql FROM main.sqlite_schema
+         WHERE tbl_name IN (?1, ?2, ?3)
+         ORDER BY type, name",
+    )?;
+    let objects = stmt
+        .query_map(MCP_ASSET_SCOPE_TABLES, |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(objects)
 }
 
 /// v18 -> v19：持久化外部 MCP 操作任务与有序步骤。
@@ -760,9 +857,20 @@ fn migrate_v14_to_v15(conn: &Connection) -> Result<(), AppError> {
 }
 
 #[cfg(test)]
-pub(crate) fn build_v23_fixture(conn: &Connection) -> Result<(), AppError> {
-    // 在空库上重放历史迁移，让夹具在 v23 停下，保留当时的表结构。
-    let migrations: [fn(&Connection) -> Result<(), AppError>; 23] = [
+mod mcp_asset_scope_tests;
+
+#[cfg(test)]
+fn migrate_original_v17_to_v18_fixture(conn: &Connection) -> Result<(), AppError> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(V17_LEGACY_SCOPE_TEXT)?;
+    set_version(&tx, 18)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn build_v17_fixture(conn: &Connection) -> Result<(), AppError> {
+    let migrations: [fn(&Connection) -> Result<(), AppError>; 17] = [
         migrate_v0_to_v1,
         migrate_v1_to_v2,
         migrate_v2_to_v3,
@@ -780,7 +888,19 @@ pub(crate) fn build_v23_fixture(conn: &Connection) -> Result<(), AppError> {
         migrate_v14_to_v15,
         migrate_v15_to_v16,
         migrate_v16_to_v17,
-        migrate_v17_to_v18,
+    ];
+    for migrate in migrations {
+        migrate(conn)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn build_v23_fixture(conn: &Connection) -> Result<(), AppError> {
+    // 保留旧版 v23 建库路径，使来源投影测试继续使用真实旧结构。
+    build_v17_fixture(conn)?;
+    let migrations: [fn(&Connection) -> Result<(), AppError>; 6] = [
+        migrate_original_v17_to_v18_fixture,
         migrate_v18_to_v19,
         migrate_v19_to_v20,
         migrate_v20_to_v21,
@@ -907,10 +1027,7 @@ mod tests {
                 "remote-cli".into()
             )
         );
-        assert_eq!(
-            get_version(&conn).expect("read schema version"),
-            SCHEMA_VERSION
-        );
+        assert_eq!(get_version(&conn).expect("read schema version"), 25);
         let capability_snapshot: String = conn
             .query_row(
                 "SELECT capabilities_json FROM database_connections WHERE id=17",

@@ -17,6 +17,7 @@ use tauri::Manager;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::database::mcp_asset_scope::{McpAssetSelection, McpTokenMetadata};
 use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{
@@ -100,8 +101,18 @@ struct McpHttpState {
 struct McpAuth {
     token_id: i64,
     client: String,
+    // 旧工具目前仍接受别名范围。HTTP 入口暂停转发这些调用。
     server_scope: String,
+    #[allow(dead_code)] // 展示和审计保留签发时的文本。
+    display_server_scope: String,
+    authorized_asset_ids: Vec<i64>,
     tool_scope: String,
+}
+
+impl McpAuth {
+    fn can_dispatch_http_tool(&self, tool: &str) -> bool {
+        !self.authorized_asset_ids.is_empty() && matches!(tool, "search_skills" | "get_skill")
+    }
 }
 
 fn acquire_mcp_call_slot(token_id: i64) -> Result<MutexGuard<'static, ()>, &'static str> {
@@ -359,59 +370,11 @@ impl McpService {
     }
 
     pub fn create_token(db: &Database, input: McpTokenInput) -> Result<McpTokenCreated, AppError> {
-        let name = input.name.trim();
-        if name.is_empty() {
-            return Err(AppError::InvalidInput("令牌名称不能为空".into()));
-        }
-        let client = input.client.trim();
-        if !["claude", "codex", "cursor", "opencode", "custom"].contains(&client) {
-            return Err(AppError::InvalidInput("不支持的 MCP 客户端类型".into()));
-        }
-        if name.chars().count() > 80 || name.chars().any(char::is_control) {
-            return Err(AppError::InvalidInput(
-                "令牌名称最多 80 字且不能包含控制字符".into(),
-            ));
-        }
-        let (server_scope, tool_scope) =
-            normalize_scopes(db, &input.server_scope, &input.tool_scope)?;
-        let expires_at = normalize_expiry(input.expires_at.as_deref())?;
-        let secret = format!(
-            "mcp_{}_{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let hint = format!("{}...{}", &secret[..10], &secret[secret.len() - 6..]);
-        let id = db.add_mcp_token(
-            name,
-            client,
-            &server_scope,
-            &tool_scope,
-            expires_at.as_deref(),
-            &hint,
-        )?;
-        let saved = entry_for(id).and_then(|entry| {
-            entry
-                .set_password(&secret)
-                .map_err(|_| AppError::Custom("系统凭据库拒绝保存 MCP 令牌".into()))?;
-            let check = entry
-                .get_password()
-                .map_err(|_| AppError::Custom("无法回读 MCP 令牌".into()))?;
-            if check != secret {
-                return Err(AppError::Custom("MCP 令牌写入校验失败".into()));
-            }
-            Ok(())
-        });
-        if let Err(error) = saved {
+        create_token_with_keys(db, input, save_token_secret, |id| {
             if let Ok(entry) = entry_for(id) {
                 let _ = entry.delete_credential();
             }
-            let _ = db.delete_mcp_token(id);
-            return Err(AppError::Custom(format!("保存 MCP 令牌失败: {error}")));
-        }
-        let token = db
-            .get_mcp_token(id)?
-            .ok_or_else(|| AppError::NotFound("MCP 令牌创建后未找到".into()))?;
-        Ok(McpTokenCreated { token, secret })
+        })
     }
 
     pub fn revoke_token(db: &Database, id: i64) -> Result<bool, AppError> {
@@ -583,50 +546,108 @@ fn saved_port(db: &Database) -> Result<u16, AppError> {
         .unwrap_or(DEFAULT_HTTP_PORT))
 }
 
-fn normalize_scopes(
+fn create_token_with_keys(
     db: &Database,
-    servers: &str,
-    tools: &str,
-) -> Result<(String, String), AppError> {
-    fn split(value: &str) -> Vec<&str> {
-        let mut items = value
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        items.sort_unstable();
-        items.dedup();
-        items
+    input: McpTokenInput,
+    save_key: impl FnOnce(i64, &str) -> Result<(), AppError>,
+    cleanup_key: impl FnOnce(i64),
+) -> Result<McpTokenCreated, AppError> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(AppError::InvalidInput("令牌名称不能为空".into()));
     }
-    let servers = split(servers);
-    let tools = split(tools);
-    if servers.is_empty() || tools.is_empty() {
-        return Err(AppError::InvalidInput("请选择授权服务器和工具范围".into()));
+    let client = input.client.trim();
+    if !["claude", "codex", "cursor", "opencode", "custom"].contains(&client) {
+        return Err(AppError::InvalidInput("不支持的 MCP 客户端类型".into()));
     }
-    let known = db.get_all_servers()?;
-    if servers.iter().any(|s| {
-        *s == "*" && servers.len() != 1
-            || (*s != "*"
-                && !known
-                    .iter()
-                    .any(|server| server.alias == *s && server.protocol != "rdp"))
-    }) {
+    if name.chars().count() > 80 || name.chars().any(char::is_control) {
         return Err(AppError::InvalidInput(
-            "服务器范围包含不存在的别名或仅远程桌面条目，请重新选择".into(),
+            "令牌名称最多 80 字且不能包含控制字符".into(),
         ));
     }
-    let server_scope = if servers == ["*"] {
-        known
-            .iter()
-            .filter(|server| server.protocol != "rdp")
-            .map(|server| server.alias.as_str())
-            .collect::<Vec<_>>()
-    } else {
-        servers
-    };
-    if server_scope.is_empty() {
-        return Err(AppError::InvalidInput("当前没有可授权的 SSH 服务器".into()));
+    let selection = token_asset_selection(&input)?;
+    let tool_scope = normalize_tool_scope(&input.tool_scope)?;
+    let expires_at = normalize_expiry(input.expires_at.as_deref())?;
+    let secret = format!(
+        "mcp_{}_{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let hint =
+        token_hint(&secret).ok_or_else(|| AppError::Custom("无法生成 MCP 令牌提示".into()))?;
+    let (id, asset_count) = db.add_pending_mcp_token(
+        McpTokenMetadata {
+            name,
+            client,
+            server_scope: "",
+            tool_scope: &tool_scope,
+            expires_at: expires_at.as_deref(),
+            token_hint: &hint,
+        },
+        selection,
+    )?;
+    let activated =
+        save_key(id, &secret).and_then(|()| db.activate_pending_mcp_token(id, &hint, asset_count));
+    match activated {
+        Ok(token) => Ok(McpTokenCreated { token, secret }),
+        Err(error) => {
+            cleanup_key(id);
+            // 清理失败时保留 pending，认证只接受已验证写入的 active 记录。
+            if db.discard_pending_mcp_token(id, &hint).is_err() {
+                log::error!("无法清理未激活的 MCP 令牌");
+            }
+            Err(error)
+        }
     }
+}
+
+fn save_token_secret(id: i64, secret: &str) -> Result<(), AppError> {
+    let entry = entry_for(id).map_err(|_| AppError::Custom("无法访问 MCP 系统凭据库".into()))?;
+    entry
+        .set_password(secret)
+        .map_err(|_| AppError::Custom("系统凭据库拒绝保存 MCP 令牌".into()))?;
+    let check = entry
+        .get_password()
+        .map_err(|_| AppError::Custom("无法回读 MCP 令牌".into()))?;
+    if check != secret {
+        return Err(AppError::Custom("MCP 令牌写入校验失败".into()));
+    }
+    Ok(())
+}
+
+fn token_hint(secret: &str) -> Option<String> {
+    let prefix = secret.get(..10)?;
+    let suffix = secret.get(secret.len().checked_sub(6)?..)?;
+    Some(format!("{prefix}...{suffix}"))
+}
+
+fn token_asset_selection(input: &McpTokenInput) -> Result<McpAssetSelection<'_>, AppError> {
+    if input
+        .server_scope
+        .as_deref()
+        .is_some_and(|scope| !scope.is_empty())
+    {
+        return Err(AppError::InvalidInput(
+            "旧 serverScope 字符串无法确认资产身份，请使用 serverIds 或 allCurrentSsh".into(),
+        ));
+    }
+    match (&input.server_ids, input.all_current_ssh) {
+        (Some(ids), false) => Ok(McpAssetSelection::ServerIds(ids)),
+        (None, true) => Ok(McpAssetSelection::AllCurrentSsh),
+        _ => Err(AppError::InvalidInput(
+            "请选择 serverIds 或 allCurrentSsh 中的一种授权方式".into(),
+        )),
+    }
+}
+
+fn normalize_tool_scope(tools: &str) -> Result<String, AppError> {
+    let mut tools = tools
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    tools.sort_unstable();
+    tools.dedup();
     let definitions = mcp_tools();
     if tools.iter().any(|name| {
         *name != "readonly"
@@ -662,7 +683,7 @@ fn normalize_scopes(
         return Err(AppError::InvalidInput("当前没有可授权的 MCP 工具".into()));
     }
     tool_scope.sort_unstable();
-    Ok((server_scope.join(","), tool_scope.join(",")))
+    Ok(tool_scope.join(","))
 }
 
 fn probe_http_endpoint(port: u16) -> bool {
@@ -731,7 +752,7 @@ async fn mcp_rpc(
                 axum::Json(serde_json::json!({
                     "error": "unauthorized",
                     "state": "invalid_token",
-                    "message": "MCP Token 无效、已撤销或已过期，请在 OpsPub 检查接入凭据"
+                    "message": "MCP Token 或资产授权无效，请在 OpsPub 检查接入凭据和资产范围"
                 })),
             )
                 .into_response()
@@ -780,6 +801,15 @@ fn valid_origin(headers: &HeaderMap) -> bool {
 }
 
 fn authenticate_http(app: &tauri::AppHandle, headers: &HeaderMap) -> Result<McpAuth, StatusCode> {
+    let db = &app.state::<crate::state::AppState>().db;
+    authenticate_http_with_keys(db, headers, |id| entry_for(id).ok()?.get_password().ok())
+}
+
+fn authenticate_http_with_keys(
+    db: &Database,
+    headers: &HeaderMap,
+    mut load_key: impl FnMut(i64) -> Option<String>,
+) -> Result<McpAuth, StatusCode> {
     let provided = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -791,50 +821,51 @@ fn authenticate_http(app: &tauri::AppHandle, headers: &HeaderMap) -> Result<McpA
         })
         .filter(|value| !value.is_empty())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let db = &app.state::<crate::state::AppState>().db;
+    let hint = token_hint(provided).ok_or(StatusCode::UNAUTHORIZED)?;
     let tokens = db
         .get_all_mcp_tokens()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    for token in tokens {
-        if token.status != "active" {
-            continue;
-        }
-        if token
-            .server_scope
-            .split(',')
-            .any(|scope| scope.trim() == "*")
-            || token
-                .tool_scope
-                .split(',')
-                .any(|scope| matches!(scope.trim(), "*" | "readonly"))
+    for candidate in tokens {
+        if candidate.status != "active"
+            || candidate.revoked_at.is_some()
+            || candidate.token_hint != hint
+            || !token_is_current(&candidate.expires_at)
         {
-            // Fail closed if a partially migrated or manually altered DB still has dynamic grants.
             continue;
         }
-        if let Some(expires_at) = token.expires_at.as_deref() {
-            let Ok(expiry) = chrono::NaiveDateTime::parse_from_str(expires_at, TOKEN_TIME_FORMAT)
-            else {
-                continue;
-            };
-            if expiry <= chrono::Local::now().naive_local() {
-                continue;
-            }
+        if load_key(candidate.id).as_deref() != Some(provided) {
+            continue;
         }
-        let Ok(secret) = entry_for(token.id).and_then(|entry| {
-            entry
-                .get_password()
-                .map_err(|e| AppError::Custom(e.to_string()))
-        }) else {
+        // 凭据读取可能阻塞，之后重新读取令牌和当前资产，避免使用读取凭据前的授权。
+        let Some((token, scope)) = db
+            .read_mcp_http_authorization(candidate.id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        else {
             continue;
         };
-        if secret == provided {
-            return Ok(McpAuth {
-                token_id: token.id,
-                client: token.client,
-                server_scope: token.server_scope,
-                tool_scope: token.tool_scope,
-            });
+        if token.token_hint != hint || token.created_at != candidate.created_at {
+            continue;
         }
+        let definitions = mcp_tools();
+        if token.tool_scope.split(',').map(str::trim).any(|name| {
+            !definitions
+                .as_array()
+                .is_some_and(|items| items.iter().any(|tool| tool["name"].as_str() == Some(name)))
+        }) {
+            continue;
+        }
+        return Ok(McpAuth {
+            token_id: token.id,
+            client: token.client,
+            server_scope: String::new(),
+            display_server_scope: token.server_scope,
+            authorized_asset_ids: scope
+                .grants
+                .into_iter()
+                .map(|grant| grant.server_id)
+                .collect(),
+            tool_scope: token.tool_scope,
+        });
     }
     Err(StatusCode::UNAUTHORIZED)
 }
@@ -878,7 +909,15 @@ fn handle_rpc(app: &tauri::AppHandle, auth: Option<McpAuth>, request: Value) -> 
             let Some(auth) = auth else {
                 return rpc_error(id, -32001, "需要 Bearer Token");
             };
-            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": mcp_tools_for_scope(&auth.tool_scope) } })
+            let mut tools = mcp_tools_for_scope(&auth.tool_scope);
+            if let Some(tools) = tools.as_array_mut() {
+                tools.retain(|tool| {
+                    tool["name"]
+                        .as_str()
+                        .is_some_and(|name| auth.can_dispatch_http_tool(name))
+                });
+            }
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } })
         }
         "tools/call" => {
             let Some(auth) = auth else {
@@ -902,7 +941,12 @@ fn handle_rpc(app: &tauri::AppHandle, auth: Option<McpAuth>, request: Value) -> 
                 Ok(slot) => slot,
                 Err(error) => return tool_failure(id, error),
             };
-            let mut response = handle_tool_call(app, auth.clone(), id.clone(), params);
+            // 在消费端完成代次复核前，HTTP 只分发不涉及资产或任务的工具。
+            let mut response = if auth.can_dispatch_http_tool(&tool) {
+                handle_tool_call(app, auth.clone(), id.clone(), params)
+            } else {
+                rpc_error(id.clone(), -32003, "此工具尚未启用结构化资产授权")
+            };
             // 仅通知本机用户；原调用仍返回锁定错误，解锁不能重放先前被拒绝的操作。
             ai_unlock_prompt::notify_if_locked(app, &auth, &tool, &response);
             if let Err(error) = sanitize_mcp_response(db, &mut response) {
@@ -2796,6 +2840,9 @@ fn entry_for(id: i64) -> Result<Entry, AppError> {
 }
 
 #[cfg(test)]
+mod token_auth_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2813,7 +2860,9 @@ mod tests {
         let auth = McpAuth {
             token_id: 1,
             client: "test-client".into(),
-            server_scope: "server".into(),
+            server_scope: String::new(),
+            display_server_scope: "server".into(),
+            authorized_asset_ids: vec![1],
             tool_scope: "system_info".into(),
         };
         let arguments = serde_json::json!({
@@ -2972,42 +3021,22 @@ mod tests {
     }
 
     #[test]
-    fn scopes_validate_aliases_and_actual_tools() {
-        let db = Database::init(":memory:").expect("db");
-        sample_server(&db);
+    fn tool_scopes_validate_and_freeze_actual_tools() {
         assert_eq!(
-            normalize_scopes(
-                &db,
-                " mcp-test, mcp-test ",
-                "system_info,disk_usage,disk_usage"
-            )
-            .expect("scope"),
-            ("mcp-test".into(), "disk_usage,system_info".into())
+            normalize_tool_scope("system_info,disk_usage,disk_usage").expect("scope"),
+            "disk_usage,system_info"
         );
-        for (servers, tools) in [
-            ("", "readonly"),
-            ("missing", "readonly"),
-            ("*,mcp-test", "readonly"),
-            ("*", "ssh_exec"),
-            ("*", "readonly,system_info"),
-            ("*", ""),
-        ] {
-            assert!(
-                normalize_scopes(&db, servers, tools).is_err(),
-                "{servers} {tools}"
-            );
+        for tools in ["ssh_exec", "readonly,system_info", ""] {
+            assert!(normalize_tool_scope(tools).is_err(), "{tools}");
         }
-        let (server_scope, tool_scope) =
-            normalize_scopes(&db, "*", "readonly").expect("snapshot full scope");
-        assert_eq!(server_scope, "mcp-test");
+        let tool_scope = normalize_tool_scope("readonly").expect("snapshot readonly tools");
         assert_eq!(
             tool_scope,
             "cpu_info,deployment_history,deployment_preflight,disk_usage,docker_list,docker_logs,get_skill,get_task_status,list_deployment_artifacts,list_deployment_targets,list_servers,memory_usage,port_check,process_list,search_skills,service_list,service_logs,service_status,system_info,tail_log"
         );
-        assert!(!server_scope.contains('*'));
         assert!(!tool_scope.contains("readonly"));
         assert!(!tool_scope.contains("submit_plan"));
-        let (_, full_scope) = normalize_scopes(&db, "*", "*").expect("full scope");
+        let full_scope = normalize_tool_scope("*").expect("snapshot full tools");
         assert!(full_scope.split(',').any(|tool| tool == "submit_plan"));
         assert!(!tool_allowed("disk_usage", "system_info"));
     }

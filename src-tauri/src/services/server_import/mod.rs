@@ -193,26 +193,33 @@ fn persist_entry(
     save: impl FnOnce(i64, &StoredSshCredential) -> Result<(), AppError>,
     cleanup: impl FnOnce(i64),
 ) -> Result<i64, AppError> {
-    let id = db.insert_imported_server(&entry.row, auth, policy)?;
-    if let Some(password) = entry.password.as_ref().filter(|s| !s.is_empty()) {
-        if let Err(error) = save(
-            id,
-            &StoredSshCredential {
-                password: Some(password.clone()),
-                private_key_path: None,
-                private_key_text: None,
-                passphrase: None,
-            },
-        ) {
-            // 系统凭据库失败不能显示导入成功；只清理本次新建条目，不触碰既有服务器。
-            db.delete_server(id)?;
-            cleanup(id);
-            return Err(AppError::Custom(format!(
-                "凭据保存失败，该条目未导入：{error}"
-            )));
-        }
-    }
-    Ok(id)
+    let Some(password) = entry.password.as_ref().filter(|s| !s.is_empty()) else {
+        return db.insert_imported_server_with_credential(
+            &entry.row,
+            auth,
+            policy,
+            |_| Ok(()),
+            |_| {},
+        );
+    };
+    db.insert_imported_server_with_credential(
+        &entry.row,
+        auth,
+        policy,
+        |id| {
+            save(
+                id,
+                &StoredSshCredential {
+                    password: Some(password.clone()),
+                    private_key_path: None,
+                    private_key_text: None,
+                    passphrase: None,
+                },
+            )
+            .map_err(|_| AppError::Custom("凭据保存失败，该条目未导入".into()))
+        },
+        cleanup,
+    )
 }
 
 pub fn save_template(path: &Path, groups: Vec<String>) -> Result<(), AppError> {

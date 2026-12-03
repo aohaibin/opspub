@@ -690,6 +690,7 @@ impl Database {
         result
     }
 
+    #[cfg(test)]
     pub fn add_mcp_token(
         &self,
         name: &str,
@@ -716,22 +717,13 @@ impl Database {
         )
     }
 
-    pub fn delete_mcp_token(&self, id: i64) -> Result<bool, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        let affected = conn.execute("DELETE FROM mcp_tokens WHERE id=?1", [id])?;
-        Ok(affected > 0)
-    }
-
     pub fn revoke_mcp_token(&self, id: i64) -> Result<bool, AppError> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let affected = conn.execute(
-            "UPDATE mcp_tokens SET status='revoked', revoked_at=datetime('now','localtime') WHERE id=?1 AND status='active'",
+            "UPDATE mcp_tokens SET status='revoked', revoked_at=datetime('now','localtime') WHERE id=?1 AND status IN ('active', 'pending')",
             [id],
         )?;
         Ok(affected > 0)

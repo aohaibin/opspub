@@ -1,8 +1,11 @@
 use chrono::{Local, NaiveDateTime};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-use super::{placeholders, Database};
-use crate::{error::AppError, models::server_form::ServerConnectionOptions};
+use super::{map_mcp_token_row, placeholders, Database, MCP_TOKEN_COLUMNS};
+use crate::{
+    error::AppError,
+    models::{server_form::ServerConnectionOptions, McpToken},
+};
 
 const TOKEN_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
@@ -39,15 +42,32 @@ pub(crate) struct McpAssetScope {
     pub(crate) grants: Vec<McpAssetGrant>,
 }
 
-// 签发与授权主链接入本 DAO 后移除此标注。
-#[allow(dead_code)]
 impl Database {
-    /// 仅供已确认签发的调用者。令牌元数据、来源与当前资产代次一起提交。
+    #[cfg(test)]
     pub(crate) fn add_confirmed_mcp_token(
         &self,
         token: McpTokenMetadata<'_>,
         selection: McpAssetSelection<'_>,
     ) -> Result<i64, AppError> {
+        self.insert_mcp_token_with_scope(token, selection, false)
+            .map(|(id, _)| id)
+    }
+
+    /// 在凭据保存前预留令牌 ID，并原子写入来源和资产代次。
+    pub(crate) fn add_pending_mcp_token(
+        &self,
+        token: McpTokenMetadata<'_>,
+        selection: McpAssetSelection<'_>,
+    ) -> Result<(i64, usize), AppError> {
+        self.insert_mcp_token_with_scope(token, selection, true)
+    }
+
+    fn insert_mcp_token_with_scope(
+        &self,
+        token: McpTokenMetadata<'_>,
+        selection: McpAssetSelection<'_>,
+        pending: bool,
+    ) -> Result<(i64, usize), AppError> {
         let mut conn = self
             .conn
             .lock()
@@ -85,11 +105,34 @@ impl Database {
                 ));
             }
         }
-        let token_id = insert_mcp_token_metadata(&tx, token)?;
+        let token_id = if pending {
+            // 展示别名也从签发的同一份资产快照中读取。
+            let mut query = tx.prepare("SELECT alias FROM servers WHERE id = ?1")?;
+            let aliases = ids
+                .iter()
+                .map(|id| query.query_row([id], |row| row.get::<_, String>(0)))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(",");
+            let token_id = insert_mcp_token_metadata(
+                &tx,
+                McpTokenMetadata {
+                    server_scope: &aliases,
+                    ..token
+                },
+            )?;
+            tx.execute(
+                "UPDATE mcp_tokens SET status = 'pending' WHERE id = ?1",
+                [token_id],
+            )?;
+            token_id
+        } else {
+            insert_mcp_token_metadata(&tx, token)?
+        };
         tx.execute(
             "INSERT INTO mcp_token_asset_scopes (token_id, source) VALUES (?1, 'confirmed')",
             [token_id],
         )?;
+        let asset_count = ids.len();
         for server_id in ids {
             // 既有未授权资产在首次确认时建立身份。异常孤儿成员不能恢复成有效授权。
             tx.execute(
@@ -115,10 +158,68 @@ impl Database {
             }
         }
         tx.commit()?;
-        Ok(token_id)
+        Ok((token_id, asset_count))
+    }
+
+    pub(crate) fn activate_pending_mcp_token(
+        &self,
+        id: i64,
+        hint: &str,
+        asset_count: usize,
+    ) -> Result<McpToken, AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE mcp_tokens SET status = 'active'
+             WHERE id = ?1 AND token_hint = ?2 AND status = 'pending' AND revoked_at IS NULL",
+            params![id, hint],
+        )?;
+        let token = if updated == 1 {
+            read_http_authorization(&tx, id)?
+                .filter(|(_, scope)| scope.grants.len() == asset_count)
+                .map(|(token, _)| token)
+        } else {
+            None
+        }
+        .ok_or_else(|| {
+            AppError::InvalidInput("签发期间令牌有效期或资产范围已失效，请重新选择".into())
+        })?;
+        tx.commit()?;
+        Ok(token)
+    }
+
+    pub(crate) fn discard_pending_mcp_token(&self, id: i64, hint: &str) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM mcp_tokens WHERE id = ?1 AND token_hint = ?2 AND status = 'pending'",
+            params![id, hint],
+        )?;
+        Ok(())
+    }
+
+    /// 认证返回的元数据和资产范围来自同一 SQLite 读事务。
+    pub(crate) fn read_mcp_http_authorization(
+        &self,
+        id: i64,
+    ) -> Result<Option<(McpToken, McpAssetScope)>, AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction()?;
+        let authorization = read_http_authorization(&tx, id)?;
+        tx.commit()?;
+        Ok(authorization)
     }
 
     /// 用于资产范围读取。返回已证空范围时，所有目标仍默认拒绝。
+    #[allow(dead_code)] // 供后续资产授权调用方复用。
     pub(crate) fn read_mcp_asset_scope(
         &self,
         token_id: i64,
@@ -134,6 +235,7 @@ impl Database {
     }
 
     /// 供审批或任务的现有事务调用。判定与依赖该判定的写入应处于同一写事务。
+    #[allow(dead_code)] // 供后续事务内授权调用方复用。
     pub(crate) fn mcp_asset_allowed_in_transaction(
         tx: &Transaction<'_>,
         token_id: i64,
@@ -144,6 +246,32 @@ impl Database {
                 .is_some_and(|scope| !scope.grants.is_empty()),
         )
     }
+}
+
+fn read_http_authorization(
+    tx: &Transaction<'_>,
+    id: i64,
+) -> Result<Option<(McpToken, McpAssetScope)>, AppError> {
+    let Some(scope) = read_scope(tx, id, None)? else {
+        return Ok(None);
+    };
+    if scope.grants.is_empty() {
+        return Ok(None);
+    }
+    let stored_count: usize = tx.query_row(
+        "SELECT COUNT(*) FROM mcp_token_asset_grants WHERE token_id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    if scope.grants.len() != stored_count {
+        return Ok(None);
+    }
+    let token = tx.query_row(
+        &format!("SELECT {MCP_TOKEN_COLUMNS} FROM mcp_tokens WHERE id = ?1"),
+        [id],
+        map_mcp_token_row,
+    )?;
+    Ok(Some((token, scope)))
 }
 
 pub(super) fn insert_mcp_token_metadata(

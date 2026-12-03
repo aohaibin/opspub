@@ -1175,7 +1175,10 @@ pub struct McpToken {
 pub struct McpTokenInput {
     pub name: String,
     pub client: String,
-    pub server_scope: String,
+    pub server_scope: Option<String>,
+    pub server_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub all_current_ssh: bool,
     pub tool_scope: String,
     pub expires_at: Option<String>,
 }

@@ -21,7 +21,9 @@ use super::{
     },
     host_policy::{ConnectionVersion, FrozenReadScope},
 };
-use crate::database_agent_protocol::Request;
+use crate::{
+    database_agent_protocol::Request, services::database_connection_ref::ConnectionRefError,
+};
 
 // 两个来源各自分配代次。重建合成来源也不能让旧快照重新匹配。
 static NEXT_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -45,7 +47,29 @@ pub(crate) enum SyntheticCredentialFault {
 }
 
 /// 秘密缓冲只在合成来源和本次执行之间共享，避免按请求复制。
-struct Secret(Vec<u8>);
+pub(super) struct Secret(Vec<u8>);
+
+impl Secret {
+    pub(super) fn new(bytes: Vec<u8>) -> Result<Self, CredentialUnavailable> {
+        if bytes.is_empty() {
+            return Err(CredentialUnavailable);
+        }
+        Ok(Self(bytes))
+    }
+}
+
+pub(super) struct CredentialUnavailable;
+
+/// 代次查询只读取元数据。来源由宿主独占，轮换与准入在同一把宿主锁下排序。
+pub(super) trait CredentialProvider: Send {
+    fn generation(&self, credentials_ref: u64) -> Option<NonZeroU64>;
+
+    fn read_expected(
+        &mut self,
+        credentials_ref: u64,
+        expected: NonZeroU64,
+    ) -> Result<Arc<Secret>, CredentialUnavailable>;
+}
 
 struct ConfigEntry {
     generation: NonZeroU64,
@@ -55,6 +79,32 @@ struct ConfigEntry {
 struct CredentialEntry {
     generation: NonZeroU64,
     value: Result<Arc<Secret>, SyntheticCredentialFault>,
+}
+
+#[derive(Default)]
+pub(crate) struct SyntheticCredentials {
+    entries: HashMap<u64, CredentialEntry>,
+}
+
+impl CredentialProvider for SyntheticCredentials {
+    fn generation(&self, credentials_ref: u64) -> Option<NonZeroU64> {
+        self.entries
+            .get(&credentials_ref)
+            .map(|entry| entry.generation)
+    }
+
+    fn read_expected(
+        &mut self,
+        credentials_ref: u64,
+        expected: NonZeroU64,
+    ) -> Result<Arc<Secret>, CredentialUnavailable> {
+        self.entries
+            .get(&credentials_ref)
+            .filter(|entry| entry.generation == expected)
+            .and_then(|entry| entry.value.as_ref().ok())
+            .map(Arc::clone)
+            .ok_or(CredentialUnavailable)
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -71,6 +121,8 @@ pub(crate) enum ExecutionError {
     Revoked,
     #[error("宿主执行预算已耗尽")]
     DeadlineExpired,
+    #[error("宿主连接引用已过期")]
+    ReferenceExpired,
     #[error("宿主适配器执行失败")]
     DriverFailure,
     #[error("宿主执行状态不可用")]
@@ -84,7 +136,7 @@ impl ExecutionError {
                 FailureCategory::ConfigurationInvalidated
             }
             Self::AuthenticationFailed => FailureCategory::AuthenticationFailed,
-            Self::Denied => FailureCategory::Denied,
+            Self::Denied | Self::ReferenceExpired => FailureCategory::Denied,
             Self::Revoked => FailureCategory::Revoked,
             Self::DeadlineExpired => FailureCategory::OperationTimeout,
             Self::DriverFailure | Self::Unavailable => FailureCategory::DriverFailure,
@@ -97,27 +149,27 @@ impl From<HandoffError> for ExecutionError {
         match error {
             HandoffError::Closed | HandoffError::SessionMismatch => Self::Revoked,
             HandoffError::DeadlineExpired => Self::DeadlineExpired,
+            HandoffError::Reference(ConnectionRefError::Expired) => Self::ReferenceExpired,
             HandoffError::Internal => Self::Unavailable,
             _ => Self::Denied,
         }
     }
 }
 
-#[derive(Default)]
-struct ExecutionState {
+struct ExecutionState<P> {
     configs: HashMap<i64, ConfigEntry>,
-    credentials: HashMap<u64, CredentialEntry>,
+    credentials: P,
     in_flight: HashMap<String, (RequestCorrelation, CancellationToken)>,
     #[cfg(test)]
     reads: usize,
 }
 
-impl ExecutionState {
+impl<P: CredentialProvider> ExecutionState<P> {
     fn entries(
         &self,
         connection_id: i64,
         expected: Option<ConnectionVersion>,
-    ) -> Result<(&ConfigEntry, &CredentialEntry), ExecutionError> {
+    ) -> Result<(&ConfigEntry, NonZeroU64), ExecutionError> {
         let config = self
             .configs
             .get(&connection_id)
@@ -127,9 +179,9 @@ impl ExecutionState {
             .ok_or(ExecutionError::ConfigurationInvalidated)?;
         let credential = self
             .credentials
-            .get(&config.value.credentials_ref)
-            .filter(|entry| {
-                expected.is_none_or(|version| entry.generation == version.credential_generation)
+            .generation(config.value.credentials_ref)
+            .filter(|generation| {
+                expected.is_none_or(|version| *generation == version.credential_generation)
             })
             .ok_or_else(|| {
                 if expected.is_some() {
@@ -145,11 +197,10 @@ impl ExecutionState {
         &mut self,
         expected: ConnectionVersion,
     ) -> Result<Arc<Secret>, ExecutionError> {
-        let (_, credential) = self.entries(expected.id, Some(expected))?;
-        let secret = credential
-            .value
-            .as_ref()
-            .map(Arc::clone)
+        let (config, generation) = self.entries(expected.id, Some(expected))?;
+        let secret = self
+            .credentials
+            .read_expected(config.value.credentials_ref, generation)
             .map_err(|_| ExecutionError::AuthenticationFailed);
         #[cfg(test)]
         {
@@ -160,20 +211,59 @@ impl ExecutionState {
 }
 
 /// 与 Host-B 联合检查时先锁代次来源，再锁会话。驱动回调在两把锁释放后运行。
-pub(crate) struct HostExecution {
+pub(super) struct HostExecution<P = SyntheticCredentials> {
     handoff: HostHandoff,
-    state: Mutex<ExecutionState>,
+    state: Mutex<ExecutionState<P>>,
 }
 
 impl HostExecution {
     pub(crate) fn new(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self::with_provider(now, SyntheticCredentials::default())
+    }
+
+    pub(crate) fn replace_credential(
+        &self,
+        credentials_ref: u64,
+        value: Result<Vec<u8>, SyntheticCredentialFault>,
+    ) -> Result<(), ExecutionError> {
+        let mut state = self.lock()?;
+        let generation = next_generation(&NEXT_CREDENTIAL_GENERATION)?;
+        let value = value.and_then(|bytes| {
+            Secret::new(bytes)
+                .map(Arc::new)
+                .map_err(|_| SyntheticCredentialFault::Corrupt)
+        });
+        state
+            .credentials
+            .entries
+            .insert(credentials_ref, CredentialEntry { generation, value });
+        Ok(())
+    }
+
+    pub(crate) fn remove_credential(&self, credentials_ref: u64) -> Result<(), ExecutionError> {
+        self.lock()?.credentials.entries.remove(&credentials_ref);
+        Ok(())
+    }
+}
+
+impl<P: CredentialProvider> HostExecution<P> {
+    pub(super) fn with_provider(
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+        credentials: P,
+    ) -> Self {
         Self {
             handoff: HostHandoff::new(now),
-            state: Mutex::new(ExecutionState::default()),
+            state: Mutex::new(ExecutionState {
+                configs: HashMap::new(),
+                credentials,
+                in_flight: HashMap::new(),
+                #[cfg(test)]
+                reads: 0,
+            }),
         }
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, ExecutionState>, ExecutionError> {
+    fn lock(&self) -> Result<MutexGuard<'_, ExecutionState<P>>, ExecutionError> {
         self.state.lock().map_err(|_| ExecutionError::Unavailable)
     }
 
@@ -202,31 +292,6 @@ impl HostExecution {
         Ok(())
     }
 
-    pub(crate) fn replace_credential(
-        &self,
-        credentials_ref: u64,
-        value: Result<Vec<u8>, SyntheticCredentialFault>,
-    ) -> Result<(), ExecutionError> {
-        let mut state = self.lock()?;
-        let generation = next_generation(&NEXT_CREDENTIAL_GENERATION)?;
-        let value = value.and_then(|secret| {
-            if secret.is_empty() {
-                Err(SyntheticCredentialFault::Corrupt)
-            } else {
-                Ok(Arc::new(Secret(secret)))
-            }
-        });
-        state
-            .credentials
-            .insert(credentials_ref, CredentialEntry { generation, value });
-        Ok(())
-    }
-
-    pub(crate) fn remove_credential(&self, credentials_ref: u64) -> Result<(), ExecutionError> {
-        self.lock()?.credentials.remove(&credentials_ref);
-        Ok(())
-    }
-
     /// 为 Host-A 提供同一时点的代次元数据，冻结范围时无需读取秘密。
     pub(crate) fn version(&self, id: i64) -> Result<ConnectionVersion, ExecutionError> {
         let state = self.lock()?;
@@ -234,7 +299,7 @@ impl HostExecution {
         Ok(ConnectionVersion {
             id,
             config_generation: config.generation,
-            credential_generation: credential.generation,
+            credential_generation: credential,
         })
     }
 
@@ -243,7 +308,7 @@ impl HostExecution {
         session: SessionIdentity,
         transport: TransportIdentity,
         issued: &'a IssuedRead,
-    ) -> Result<PendingRead<'a>, ExecutionError> {
+    ) -> Result<PendingRead<'a, P>, ExecutionError> {
         let state = self.lock()?;
         let admitted = self
             .handoff
@@ -283,18 +348,18 @@ fn next_generation(counter: &AtomicU64) -> Result<NonZeroU64, ExecutionError> {
 }
 
 #[must_use]
-pub(crate) struct PendingRead<'a> {
-    host: &'a HostExecution,
+pub(super) struct PendingRead<'a, P = SyntheticCredentials> {
+    host: &'a HostExecution<P>,
     transport: TransportIdentity,
     admitted: AdmittedRead<'a>,
 }
 
-impl<'a> PendingRead<'a> {
+impl<'a, P: CredentialProvider> PendingRead<'a, P> {
     pub(crate) fn execute(self, adapter: impl SyntheticAdapter) -> Result<Request, ExecutionError> {
         self.read_credential()?.execute(adapter)
     }
 
-    pub(super) fn read_credential(self) -> Result<CredentialedRead<'a>, ExecutionError> {
+    pub(super) fn read_credential(self) -> Result<CredentialedRead<'a, P>, ExecutionError> {
         let mut state = self.host.lock()?;
         let version = self.admitted.frozen().binding().connection;
         let secret = self
@@ -318,12 +383,12 @@ pub(crate) trait SyntheticAdapter {
     ) -> Result<(), ()>;
 }
 
-pub(super) struct CredentialedRead<'a> {
-    pending: PendingRead<'a>,
+pub(super) struct CredentialedRead<'a, P = SyntheticCredentials> {
+    pending: PendingRead<'a, P>,
     secret: Arc<Secret>,
 }
 
-impl CredentialedRead<'_> {
+impl<P: CredentialProvider> CredentialedRead<'_, P> {
     fn execute(self, adapter: impl SyntheticAdapter) -> Result<Request, ExecutionError> {
         self.execute_with(
             CancellationToken::new(),
@@ -345,6 +410,42 @@ impl CredentialedRead<'_> {
             &CancellationToken,
         ) -> Result<(), ()>,
     ) -> Result<Request, ExecutionError> {
+        let (request, result) = self.run_with(cancellation, adapter, |_| Ok(()))?;
+        result.map_err(|()| ExecutionError::DriverFailure)?;
+        Ok(request)
+    }
+
+    pub(super) fn execute_projected<T>(
+        self,
+        adapter: impl FnOnce(&FrozenReadScope, &SyntheticConfig, &[u8], &CancellationToken) -> T,
+    ) -> Result<T, ExecutionError> {
+        let (_, result) = self.run_with(
+            CancellationToken::new(),
+            |_, scope, config, secret, cancellation| adapter(scope, config, secret, cancellation),
+            |pending| {
+                // 在仍持有在途登记时复核，丢弃预算耗尽、撤销或轮换后的结果。
+                let state = pending.host.lock()?;
+                let version = pending.admitted.frozen().binding().connection;
+                pending
+                    .admitted
+                    .while_ready(|| state.entries(version.id, Some(version)).map(|_| ()))?
+            },
+        )?;
+        Ok(result)
+    }
+
+    fn run_with<T>(
+        self,
+        cancellation: CancellationToken,
+        adapter: impl FnOnce(
+            &Request,
+            &FrozenReadScope,
+            &SyntheticConfig,
+            &[u8],
+            &CancellationToken,
+        ) -> T,
+        complete: impl FnOnce(&PendingRead<'_, P>) -> Result<(), ExecutionError>,
+    ) -> Result<(Request, T), ExecutionError> {
         let Self {
             mut pending,
             secret,
@@ -368,25 +469,25 @@ impl CredentialedRead<'_> {
             request_id,
         };
         // 准入先发生时，取消句柄已经可见。秘密在本次回调退出时释放。
-        let secret = secret;
-        adapter(
+        let result = adapter(
             &request,
             pending.admitted.frozen(),
             &config,
             &secret.0,
             &cancellation,
-        )
-        .map_err(|()| ExecutionError::DriverFailure)?;
-        Ok(request)
+        );
+        drop(secret);
+        complete(&pending)?;
+        Ok((request, result))
     }
 }
 
-struct InFlight<'a> {
-    host: &'a HostExecution,
+struct InFlight<'a, P> {
+    host: &'a HostExecution<P>,
     request_id: String,
 }
 
-impl Drop for InFlight<'_> {
+impl<P> Drop for InFlight<'_, P> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.host.state.lock() {
             state.in_flight.remove(&self.request_id);

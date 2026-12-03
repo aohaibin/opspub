@@ -18,6 +18,7 @@ use crate::database_agent_protocol::{
 };
 
 pub(crate) mod host_audit;
+mod host_broker;
 pub(crate) mod host_cancellation;
 pub(crate) mod host_execution;
 pub(crate) mod host_handoff;

@@ -168,7 +168,7 @@ impl Fixture {
 
     fn weak_secret(&self) -> Weak<Secret> {
         let state = self.host.lock().expect("state");
-        let entry = &state.credentials[&REFERENCE];
+        let entry = &state.credentials.entries[&REFERENCE];
         Arc::downgrade(entry.value.as_ref().ok().expect("secret"))
     }
 }

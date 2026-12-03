@@ -64,6 +64,16 @@ pub(crate) struct IssuedRead {
     reference: ConnectionRef,
 }
 
+impl IssuedRead {
+    pub(super) fn reference(&self) -> ConnectionRef {
+        self.reference
+    }
+
+    pub(super) fn correlation(&self) -> RequestCorrelation {
+        self.correlation
+    }
+}
+
 /// 持有者在执行收尾完成前保留本登记。只有交接成功才会得到可发送的帧。
 #[must_use]
 pub(crate) struct AdmittedRead<'a> {

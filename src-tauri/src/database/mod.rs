@@ -7,6 +7,9 @@ mod policy_rules;
 pub mod schema;
 mod server_form;
 mod server_import;
+// SSH 绑定读取由后续凭据门禁批接入。
+#[allow(dead_code)]
+pub(crate) mod server_identity;
 
 use std::{
     io::Write,
@@ -494,9 +497,9 @@ impl Database {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO servers (alias, hostname, port, username, auth_type, tags, `group`, ai_policy, os_type, arch, allow_sudo, use_local_proxy, bastion_id, ai_username, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            rusqlite::params![alias, hostname, port, username, auth_type, tags, group, ai_policy, os_type, arch, allow_sudo as i32, use_local_proxy as i32, bastion_id, ai_username, now, now],
+            "INSERT INTO servers (alias, hostname, port, username, auth_type, tags, `group`, ai_policy, os_type, arch, allow_sudo, use_local_proxy, bastion_id, ai_username, created_at, updated_at, asset_instance_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            rusqlite::params![alias, hostname, port, username, auth_type, tags, group, ai_policy, os_type, arch, allow_sudo as i32, use_local_proxy as i32, bastion_id, ai_username, now, now, server_identity::new_asset_instance_id()],
         )?;
         let id = tx.last_insert_rowid();
         mcp_asset_scope::invalidate_server_identities(&tx, &[id])?;

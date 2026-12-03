@@ -29,6 +29,9 @@ pub mod resource_connection;
 pub mod sensitive;
 pub mod server;
 pub mod server_form;
+// 内部契约由后续凭据门禁批调用。
+#[allow(dead_code)]
+pub(crate) mod server_identity;
 pub mod server_import;
 pub mod server_transport;
 pub mod sftp;

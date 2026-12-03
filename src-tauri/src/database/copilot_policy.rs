@@ -343,7 +343,12 @@ mod tests {
     fn test_db() -> Database {
         let conn = Connection::open_in_memory().expect("in-memory db");
         schema::migrate(&conn).expect("schema");
-        conn.execute("INSERT INTO servers(alias,hostname,ai_policy,os_type) VALUES('test','localhost','approval','linux')", []).expect("server");
+        conn.execute(
+            "INSERT INTO servers(alias,hostname,ai_policy,os_type,asset_instance_id)
+             VALUES('test','localhost','approval','linux',?1)",
+            [crate::database::server_identity::new_asset_instance_id()],
+        )
+        .expect("server");
         Database {
             conn: Mutex::new(conn),
             path: std::path::PathBuf::new(),

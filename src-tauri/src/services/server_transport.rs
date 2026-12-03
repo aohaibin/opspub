@@ -1,6 +1,9 @@
 use super::server::ServerService;
 use crate::{
-    database::Database,
+    database::{
+        server_identity::{validate_bastion_hop, LOCAL_PROXY_CONFIG_KEY},
+        Database,
+    },
     error::AppError,
     models::{Server, TerminalOpenRequest},
 };
@@ -120,6 +123,29 @@ pub(crate) fn parse_proxy(value: &str) -> Result<reqwest::Url, AppError> {
     Ok(url)
 }
 
+/// 使用与传输一致的解析规则，调用方可从同一 SQLite 快照提供本机代理配置。
+pub(crate) fn resolve_root_proxy(
+    use_local_proxy: bool,
+    connection_proxy: &str,
+    read_local_proxy: impl FnOnce() -> Result<Option<String>, AppError>,
+) -> Result<Option<reqwest::Url>, AppError> {
+    if use_local_proxy {
+        let value = read_local_proxy()?
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("请先在设置 → 网络代理配置本机代理地址"))?;
+        let url = if value.contains("://") {
+            parse_proxy(&value)?
+        } else {
+            parse_proxy(&format!("http://{value}"))?
+        };
+        return Ok(Some(url));
+    }
+    if connection_proxy.is_empty() {
+        return Ok(None);
+    }
+    parse_proxy(connection_proxy).map(Some)
+}
+
 pub(crate) fn timeout(server: &Server) -> Duration {
     Duration::from_secs(match server.connection_options.network_env.as_str() {
         "lan" => 3,
@@ -164,7 +190,7 @@ pub(crate) fn connect(
     chain: &[i64],
 ) -> Result<TcpStream, AppError> {
     if let Some(id) = server.bastion_id {
-        if chain.len() > 5 || chain.contains(&id) {
+        if validate_bastion_hop(chain, id).is_err() {
             return Err(invalid("跳板机链包含循环或超过 5 跳"));
         }
         if server.use_local_proxy || !server.connection_options.connection_proxy.is_empty() {
@@ -202,24 +228,15 @@ pub(crate) fn connect(
             })?;
         return Ok(client);
     }
-    let proxy = if server.use_local_proxy {
-        let value = db
-            .get_config("network.proxy_address")?
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| invalid("请先在设置 → 网络代理配置本机代理地址"))?;
-        if value.contains("://") {
-            value
-        } else {
-            format!("http://{value}")
-        }
-    } else {
-        server.connection_options.connection_proxy.clone()
-    };
+    let proxy = resolve_root_proxy(
+        server.use_local_proxy,
+        &server.connection_options.connection_proxy,
+        || db.get_config(LOCAL_PROXY_CONFIG_KEY),
+    )?;
     let deadline = timeout(server);
-    if proxy.is_empty() {
+    let Some(url) = proxy else {
         return connect_direct(&server.hostname, server.port as u16, deadline);
-    }
-    let url = parse_proxy(&proxy)?;
+    };
     let mut stream = connect_direct(
         url.host_str().ok_or_else(|| invalid("代理主机为空"))?,
         url.port_or_known_default()

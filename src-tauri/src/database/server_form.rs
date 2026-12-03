@@ -1,4 +1,4 @@
-use super::{mcp_asset_scope, Database};
+use super::{mcp_asset_scope, server_identity::new_asset_instance_id, Database};
 use crate::{error::AppError, models::server_form::ServerFormRequest};
 use rusqlite::TransactionBehavior;
 
@@ -37,8 +37,8 @@ impl Database {
             }
             id
         } else {
-            tx.execute("INSERT INTO servers(alias,hostname,port,username,auth_type,tags,`group`,ai_policy,os_type) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                rusqlite::params![input.alias,input.hostname,input.port,input.username,input.auth_type,input.tags,input.group,input.ai_policy,input.os_type])?;
+            tx.execute("INSERT INTO servers(alias,hostname,port,username,auth_type,tags,`group`,ai_policy,os_type,asset_instance_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                rusqlite::params![input.alias,input.hostname,input.port,input.username,input.auth_type,input.tags,input.group,input.ai_policy,input.os_type,new_asset_instance_id()])?;
             tx.last_insert_rowid()
         };
         let connection_options = serde_json::to_string(&input.connection_options)?;

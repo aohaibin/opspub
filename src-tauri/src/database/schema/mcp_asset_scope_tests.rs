@@ -2,10 +2,18 @@ use super::*;
 use rusqlite::OptionalExtension;
 
 fn insert_asset(conn: &Connection, alias: &str, protocol: &str) -> i64 {
-    conn.execute(
-        "INSERT INTO servers (alias, hostname, protocol) VALUES (?1, 'asset.invalid', ?2)",
-        [alias, protocol],
-    )
+    if get_version(conn).expect("schema version") == SCHEMA_VERSION {
+        conn.execute(
+            "INSERT INTO servers (alias, hostname, protocol, asset_instance_id)
+             VALUES (?1, 'asset.invalid', ?2, ?3)",
+            rusqlite::params![alias, protocol, new_asset_instance_id()],
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO servers (alias, hostname, protocol) VALUES (?1, 'asset.invalid', ?2)",
+            [alias, protocol],
+        )
+    }
     .expect("insert synthetic asset");
     conn.last_insert_rowid()
 }
@@ -78,7 +86,7 @@ fn v17_snapshot_uses_exact_ssh_ids_and_keeps_legacy_tools() {
     let ambiguous = insert_legacy_record(&conn, "alpha,beta", "*");
 
     migrate(&conn).expect("upgrade v17");
-    assert_eq!(get_version(&conn).expect("version"), 26);
+    assert_eq!(get_version(&conn).expect("version"), SCHEMA_VERSION);
     let expected = vec![(normal, 1), (comma, 1), (star, 1), (sentinel, 1)];
     assert_eq!(grants(&conn, wildcard), expected);
     assert_eq!(
@@ -100,7 +108,7 @@ fn v17_snapshot_uses_exact_ssh_ids_and_keeps_legacy_tools() {
         assert!(grants(&conn, token_id).is_empty());
     }
     assert_integrity(&conn);
-    println!("v17 -> v26: exact SSH ID/generation pairs {expected:?}, one RDP excluded, two explicit scopes unverified");
+    println!("v17 -> current: exact SSH ID/generation pairs {expected:?}, one RDP excluded, two explicit scopes unverified");
 }
 
 #[test]
@@ -195,7 +203,7 @@ fn reopens_every_intermediate_version_with_and_without_proof() {
             drop(conn);
             let conn = Connection::open(path).expect("reopen upgraded database");
             migrate(&conn).expect("rerun migration");
-            assert_eq!(get_version(&conn).expect("version"), 26);
+            assert_eq!(get_version(&conn).expect("version"), SCHEMA_VERSION);
             assert_eq!(legacy_text(&conn, id), text_before);
             let (expected_source, expected_grants) = if capture {
                 (Some("legacy_v17_snapshot"), vec![(1, 1)])
@@ -255,9 +263,9 @@ fn v17_failure_rolls_back_schema_text_and_snapshot_before_retry() {
     migrate(&conn).expect("retry");
     insert_asset(&conn, "after-commit", "ssh");
     migrate(&conn).expect("rerun");
-    assert_eq!(get_version(&conn).expect("version"), 26);
+    assert_eq!(get_version(&conn).expect("version"), SCHEMA_VERSION);
     assert_eq!(grants(&conn, id), vec![(server, 1)]);
-    println!("v17 injected failure: v17, original text, 0 new tables; retry/rerun: v26, 1 grant");
+    println!("v17 injected failure: v17, original text, 0 new tables; retry/rerun: current, 1 grant");
 }
 
 #[test]
@@ -280,12 +288,12 @@ fn v26_failure_rolls_back_ddl_and_never_infers_legacy_grants() {
         .expect("remove fault");
     migrate(&conn).expect("retry");
     migrate_v25_to_v26(&conn).expect("ignore stale v25 transition");
-    assert_eq!(get_version(&conn).expect("version"), 26);
+    assert_eq!(get_version(&conn).expect("version"), SCHEMA_VERSION);
     assert_eq!(scope_source(&conn, id), None);
     assert!(grants(&conn, id).is_empty());
     assert_integrity(&conn);
     println!(
-        "v26 injected DDL failure: v25 and 0 new tables; retry/rerun: v26 and 0 inferred grants"
+        "v26 injected DDL failure: v25 and 0 new tables; retry/rerun: current and 0 inferred grants"
     );
 }
 

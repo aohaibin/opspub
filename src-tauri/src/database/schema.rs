@@ -1,9 +1,10 @@
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
+use super::server_identity::{is_asset_instance_id, new_asset_instance_id};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 26;
+pub const SCHEMA_VERSION: i32 = 27;
 
 const MCP_ASSET_SCOPE_SCHEMA: &str = "
     CREATE TABLE mcp_asset_identities (
@@ -95,6 +96,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             23 => migrate_v23_to_v24(conn)?,
             24 => migrate_v24_to_v25(conn)?,
             25 => migrate_v25_to_v26(conn)?,
+            26 => migrate_v26_to_v27(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -103,6 +105,70 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
     }
 
     log::info!("数据库迁移完成, 当前版本: {}", version);
+    Ok(())
+}
+
+/// v26 -> v27：为现有服务器分配独立于数字行 ID 的资产实例标识。
+fn migrate_v26_to_v27(conn: &Connection) -> Result<(), AppError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if get_version(&tx)? != 26 {
+        return Ok(());
+    }
+
+    let has_column: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('servers') WHERE name = 'asset_instance_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_column {
+        // 追加列保持快照整表复制的列顺序，安装约束前在事务内补齐旧行。
+        tx.execute_batch("ALTER TABLE servers ADD COLUMN asset_instance_id TEXT NOT NULL DEFAULT '';")?;
+    }
+
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT id, CASE WHEN typeof(asset_instance_id) = 'text'
+                         AND COUNT(*) OVER (PARTITION BY asset_instance_id COLLATE BINARY) = 1
+                         THEN asset_instance_id END FROM servers",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    // 重复组中任何一行的旧归属都无法确定，整组重新分配。
+    let mut update = tx.prepare("UPDATE servers SET asset_instance_id = ?1 WHERE id = ?2")?;
+    for (id, instance) in rows {
+        if !instance.as_deref().is_some_and(is_asset_instance_id) {
+            update.execute(rusqlite::params![new_asset_instance_id(), id])?;
+        }
+    }
+    drop(update);
+
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX idx_servers_asset_instance_id ON servers(asset_instance_id COLLATE BINARY);
+         CREATE TRIGGER servers_asset_instance_id_required BEFORE INSERT ON servers
+         WHEN typeof(NEW.asset_instance_id) != 'text'
+           OR length(CAST(NEW.asset_instance_id AS BLOB)) != 36
+           OR substr(NEW.asset_instance_id, 9, 1) != '-'
+           OR substr(NEW.asset_instance_id, 14, 1) != '-'
+           OR substr(NEW.asset_instance_id, 19, 1) != '-'
+           OR substr(NEW.asset_instance_id, 24, 1) != '-'
+           OR length(replace(NEW.asset_instance_id, '-', '')) != 32
+           OR replace(NEW.asset_instance_id, '-', '') GLOB '*[^0-9a-f]*'
+           OR substr(NEW.asset_instance_id, 15, 1) != '4'
+           OR substr(NEW.asset_instance_id, 20, 1) NOT GLOB '[89ab]'
+         BEGIN
+             SELECT RAISE(ABORT, 'invalid asset_instance_id');
+         END;
+         CREATE TRIGGER servers_asset_instance_id_immutable BEFORE UPDATE OF asset_instance_id ON servers
+         WHEN NEW.asset_instance_id IS NOT OLD.asset_instance_id COLLATE BINARY
+         BEGIN
+             SELECT RAISE(ABORT, 'asset_instance_id is immutable');
+         END;",
+    )?;
+    set_version(&tx, 27)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -914,6 +980,14 @@ pub(crate) fn build_v23_fixture(conn: &Connection) -> Result<(), AppError> {
 }
 
 #[cfg(test)]
+pub(super) fn build_v26_fixture(conn: &Connection) -> Result<(), AppError> {
+    build_v23_fixture(conn)?;
+    migrate_v23_to_v24(conn)?;
+    migrate_v24_to_v25(conn)?;
+    migrate_v25_to_v26(conn)
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         get_version, migrate, migrate_v10_to_v11, migrate_v24_to_v25, migrate_v7_to_v8,
@@ -1199,6 +1273,7 @@ mod tests {
     #[test]
     fn migration_v19_preserves_tasks_and_accepts_plan_drafts() {
         let conn = Connection::open_in_memory().expect("open database");
+        super::migrate_v2_to_v3(&conn).expect("create the existing servers table");
         prepare_legacy_connection(&conn);
         migrate_v10_to_v11(&conn).expect("create the existing sensitive entries table");
         conn.execute_batch(

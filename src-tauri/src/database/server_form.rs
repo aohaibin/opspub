@@ -1,5 +1,6 @@
-use super::Database;
+use super::{mcp_asset_scope, Database};
 use crate::{error::AppError, models::server_form::ServerFormRequest};
+use rusqlite::TransactionBehavior;
 
 impl Database {
     /// 资产与连接选项在同一事务写入；凭据保存失败时不留下半条服务器记录。
@@ -14,7 +15,7 @@ impl Database {
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let duplicate: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM servers WHERE lower(alias)=lower(?1) AND id != ?2)",
             rusqlite::params![input.alias, input.id.unwrap_or(0)],
@@ -40,12 +41,23 @@ impl Database {
                 rusqlite::params![input.alias,input.hostname,input.port,input.username,input.auth_type,input.tags,input.group,input.ai_policy,input.os_type])?;
             tx.last_insert_rowid()
         };
-        tx.execute("UPDATE servers SET alias=?1,hostname=?2,port=?3,username=?4,auth_type=?5,tags=?6,`group`=?7,ai_policy=?8,os_type=?9,allow_sudo=?10,use_local_proxy=?11,bastion_id=?12,ai_username=?13,protocol=?14,connection_options=?15,host_key_fingerprint=?16,
+        let connection_options = serde_json::to_string(&input.connection_options)?;
+        let update = || {
+            tx.execute("UPDATE servers SET alias=?1,hostname=?2,port=?3,username=?4,auth_type=?5,tags=?6,`group`=?7,ai_policy=?8,os_type=?9,allow_sudo=?10,use_local_proxy=?11,bastion_id=?12,ai_username=?13,protocol=?14,connection_options=?15,host_key_fingerprint=?16,
             last_connection_status=CASE WHEN ?18 THEN 'verified' WHEN ?16='' OR username!=?4 OR auth_type!=?5 THEN 'unknown' ELSE last_connection_status END,
             last_connection_message=CASE WHEN ?18 THEN 'SSH 连接验证成功' WHEN ?16='' OR username!=?4 OR auth_type!=?5 THEN '' ELSE last_connection_message END,
             last_connected_at=CASE WHEN ?18 THEN datetime('now','localtime') WHEN ?16='' THEN NULL ELSE last_connected_at END,
             arch=?19,updated_at=datetime('now','localtime') WHERE id=?17",
-            rusqlite::params![input.alias,input.hostname,input.port,input.username,input.auth_type,input.tags,input.group,input.ai_policy,input.os_type,input.allow_sudo,input.use_local_proxy,input.bastion_id,input.ai_username,input.protocol,serde_json::to_string(&input.connection_options)?,fingerprint,id,verified,input.arch])?;
+            rusqlite::params![input.alias,input.hostname,input.port,input.username,input.auth_type,input.tags,input.group,input.ai_policy,input.os_type,input.allow_sudo,input.use_local_proxy,input.bastion_id,input.ai_username,input.protocol,connection_options,fingerprint,id,verified,input.arch])
+        };
+        if input.id.is_some() {
+            mcp_asset_scope::update_server_identity(&tx, id, update)?;
+        } else {
+            update()?;
+            if input.protocol == "ssh" {
+                mcp_asset_scope::invalidate_server_identities(&tx, &[id])?;
+            }
+        }
         persist_credential(id)?;
         tx.commit()?;
         Ok(id)

@@ -1,6 +1,7 @@
 mod action_plan;
 mod copilot_policy;
 mod device_channel;
+pub(crate) mod mcp_asset_scope;
 mod mcp_task;
 mod policy_rules;
 pub mod schema;
@@ -9,7 +10,7 @@ mod server_import;
 
 use std::{path::PathBuf, sync::Mutex};
 
-use rusqlite::{backup::Backup, Connection, OptionalExtension};
+use rusqlite::{backup::Backup, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::error::AppError;
 use crate::models::{
@@ -214,6 +215,8 @@ impl Database {
 
         // 执行 Schema 迁移
         schema::migrate(&conn)?;
+        // 服务器或令牌删除时，在同一语句级联清理 v26 授权数据。
+        conn.pragma_update(None, "foreign_keys", true)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -444,17 +447,21 @@ impl Database {
         bastion_id: Option<i64>,
         ai_username: &str,
     ) -> Result<i64, AppError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        conn.execute(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO servers (alias, hostname, port, username, auth_type, tags, `group`, ai_policy, os_type, arch, allow_sudo, use_local_proxy, bastion_id, ai_username, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             rusqlite::params![alias, hostname, port, username, auth_type, tags, group, ai_policy, os_type, arch, allow_sudo as i32, use_local_proxy as i32, bastion_id, ai_username, now, now],
         )?;
-        Ok(conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        mcp_asset_scope::invalidate_server_identities(&tx, &[id])?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// 更新服务器
@@ -477,26 +484,25 @@ impl Database {
         bastion_id: Option<i64>,
         ai_username: &str,
     ) -> Result<(), AppError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
-        conn.execute(
-            "UPDATE servers SET alias=?1, hostname=?2, port=?3, username=?4, auth_type=?5, tags=?6, `group`=?7, ai_policy=?8, os_type=?9, arch=?10, allow_sudo=?11, use_local_proxy=?12, bastion_id=?13, ai_username=?14, updated_at=datetime('now','localtime')
-             WHERE id=?15",
-            rusqlite::params![alias, hostname, port, username, auth_type, tags, group, ai_policy, os_type, arch, allow_sudo as i32, use_local_proxy as i32, bastion_id, ai_username, id],
-        )?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        mcp_asset_scope::update_server_identity(&tx, id, || {
+            tx.execute(
+                "UPDATE servers SET alias=?1, hostname=?2, port=?3, username=?4, auth_type=?5, tags=?6, `group`=?7, ai_policy=?8, os_type=?9, arch=?10, allow_sudo=?11, use_local_proxy=?12, bastion_id=?13, ai_username=?14, updated_at=datetime('now','localtime')
+                 WHERE id=?15",
+                rusqlite::params![alias, hostname, port, username, auth_type, tags, group, ai_policy, os_type, arch, allow_sudo as i32, use_local_proxy as i32, bastion_id, ai_username, id],
+            )
+        })?;
+        tx.commit()?;
         Ok(())
     }
 
     /// 删除服务器
     pub fn delete_server(&self, id: i64) -> Result<bool, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        let affected = conn.execute("DELETE FROM servers WHERE id = ?1", [id])?;
-        Ok(affected > 0)
+        Ok(self.batch_delete_servers(&[id])? > 0)
     }
 
     /// 批量删除服务器，返回实际删除行数
@@ -504,15 +510,18 @@ impl Database {
         if ids.is_empty() {
             return Ok(0);
         }
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        mcp_asset_scope::invalidate_server_identities(&tx, ids)?;
         let sql = format!(
             "DELETE FROM servers WHERE id IN ({})",
             placeholders(ids.len(), 1)
         );
-        let affected = conn.execute(&sql, rusqlite::params_from_iter(ids.iter()))?;
+        let affected = tx.execute(&sql, rusqlite::params_from_iter(ids.iter()))?;
+        tx.commit()?;
         Ok(affected)
     }
 
@@ -622,22 +631,26 @@ impl Database {
         fingerprint: &str,
         arch: &str,
     ) -> Result<(), AppError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
-        conn.execute(
-            "UPDATE servers SET
-                last_connection_status = ?1,
-                last_connection_message = ?2,
-                host_key_fingerprint = CASE WHEN ?3 = '' THEN host_key_fingerprint ELSE ?3 END,
-                arch = CASE WHEN ?4 = '' THEN arch ELSE ?4 END,
-                last_connected_at = CASE WHEN ?1 = 'verified' THEN datetime('now','localtime') ELSE last_connected_at END,
-                last_used_at = CASE WHEN ?1 = 'verified' THEN datetime('now','localtime') ELSE last_used_at END,
-                updated_at = datetime('now','localtime')
-             WHERE id = ?5",
-            rusqlite::params![status, message, fingerprint, arch, id],
-        )?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        mcp_asset_scope::update_server_identity(&tx, id, || {
+            tx.execute(
+                "UPDATE servers SET
+                    last_connection_status = ?1,
+                    last_connection_message = ?2,
+                    host_key_fingerprint = CASE WHEN ?3 = '' THEN host_key_fingerprint ELSE ?3 END,
+                    arch = CASE WHEN ?4 = '' THEN arch ELSE ?4 END,
+                    last_connected_at = CASE WHEN ?1 = 'verified' THEN datetime('now','localtime') ELSE last_connected_at END,
+                    last_used_at = CASE WHEN ?1 = 'verified' THEN datetime('now','localtime') ELSE last_used_at END,
+                    updated_at = datetime('now','localtime')
+                 WHERE id = ?5",
+                rusqlite::params![status, message, fingerprint, arch, id],
+            )
+        })?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -690,11 +703,17 @@ impl Database {
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO mcp_tokens (name, client, server_scope, tool_scope, expires_at, token_hint) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![name, client, server_scope, tool_scope, expires_at, token_hint],
-        )?;
-        Ok(conn.last_insert_rowid())
+        mcp_asset_scope::insert_mcp_token_metadata(
+            &conn,
+            mcp_asset_scope::McpTokenMetadata {
+                name,
+                client,
+                server_scope,
+                tool_scope,
+                expires_at,
+                token_hint,
+            },
+        )
     }
 
     pub fn delete_mcp_token(&self, id: i64) -> Result<bool, AppError> {

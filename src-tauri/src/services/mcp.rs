@@ -22,7 +22,8 @@ use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{
     McpClientConfig, McpClientState, McpStatus, McpTaskStatus, McpToken, McpTokenCreated,
-    McpTokenInput, McpTokenTest, McpToolDefinition, NewMcpOperationTask, NewMcpTaskStep,
+    McpTokenInput, McpTokenScopeInput, McpTokenScopePreview, McpTokenTest, McpToolDefinition,
+    NewMcpOperationTask, NewMcpTaskStep,
     WorkbenchCommandRequest,
 };
 use crate::services::audit::AuditService;
@@ -369,6 +370,16 @@ impl McpService {
         Ok(tokens)
     }
 
+    pub fn preview_token_scope(
+        db: &Database,
+        input: McpTokenScopeInput,
+    ) -> Result<McpTokenScopePreview, AppError> {
+        db.preview_mcp_token_scope(token_asset_selection(
+            input.server_ids.as_deref(),
+            input.all_current_ssh,
+        )?)
+    }
+
     pub fn create_token(db: &Database, input: McpTokenInput) -> Result<McpTokenCreated, AppError> {
         create_token_with_keys(db, input, save_token_secret, |id| {
             if let Ok(entry) = entry_for(id) {
@@ -565,9 +576,23 @@ fn create_token_with_keys(
             "令牌名称最多 80 字且不能包含控制字符".into(),
         ));
     }
-    let selection = token_asset_selection(&input)?;
+    if input
+        .server_scope
+        .as_deref()
+        .is_some_and(|scope| !scope.is_empty())
+    {
+        return Err(AppError::InvalidInput(
+            "旧 serverScope 字符串无法确认资产身份，请使用 serverIds 或 allCurrentSsh".into(),
+        ));
+    }
+    let selection = token_asset_selection(input.server_ids.as_deref(), input.all_current_ssh)?;
     let tool_scope = normalize_tool_scope(&input.tool_scope)?;
     let expires_at = normalize_expiry(input.expires_at.as_deref())?;
+    let confirmation = input
+        .scope_confirmation
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::InvalidInput("请先核对 SSH 授权范围".into()))?;
     let secret = format!(
         "mcp_{}_{}",
         uuid::Uuid::new_v4().simple(),
@@ -585,6 +610,7 @@ fn create_token_with_keys(
             token_hint: &hint,
         },
         selection,
+        confirmation,
     )?;
     let activated =
         save_key(id, &secret).and_then(|()| db.activate_pending_mcp_token(id, &hint, asset_count));
@@ -621,17 +647,11 @@ fn token_hint(secret: &str) -> Option<String> {
     Some(format!("{prefix}...{suffix}"))
 }
 
-fn token_asset_selection(input: &McpTokenInput) -> Result<McpAssetSelection<'_>, AppError> {
-    if input
-        .server_scope
-        .as_deref()
-        .is_some_and(|scope| !scope.is_empty())
-    {
-        return Err(AppError::InvalidInput(
-            "旧 serverScope 字符串无法确认资产身份，请使用 serverIds 或 allCurrentSsh".into(),
-        ));
-    }
-    match (&input.server_ids, input.all_current_ssh) {
+fn token_asset_selection(
+    server_ids: Option<&[i64]>,
+    all_current_ssh: bool,
+) -> Result<McpAssetSelection<'_>, AppError> {
+    match (server_ids, all_current_ssh) {
         (Some(ids), false) => Ok(McpAssetSelection::ServerIds(ids)),
         (None, true) => Ok(McpAssetSelection::AllCurrentSsh),
         _ => Err(AppError::InvalidInput(

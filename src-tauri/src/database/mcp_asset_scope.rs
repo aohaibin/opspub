@@ -1,10 +1,15 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{Local, NaiveDateTime};
+use ring::hmac;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::Serialize;
 
 use super::{map_mcp_token_row, placeholders, Database, MCP_TOKEN_COLUMNS};
 use crate::{
     error::AppError,
-    models::{server_form::ServerConnectionOptions, McpToken},
+    models::{
+        server_form::ServerConnectionOptions, McpToken, McpTokenScopePreview, McpTokenScopeServer,
+    },
 };
 
 const TOKEN_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -12,6 +17,28 @@ const TOKEN_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 pub(crate) enum McpAssetSelection<'a> {
     ServerIds(&'a [i64]),
     AllCurrentSsh,
+}
+
+impl McpAssetSelection<'_> {
+    fn server_ids(&self, tx: &Transaction<'_>) -> Result<Vec<i64>, AppError> {
+        match self {
+            Self::ServerIds(ids) => {
+                let mut ids = ids.to_vec();
+                ids.sort_unstable();
+                ids.dedup();
+                Ok(ids)
+            }
+            Self::AllCurrentSsh => {
+                let mut query = tx.prepare(
+                    "SELECT id FROM servers WHERE protocol = 'ssh' AND id > 0 ORDER BY id",
+                )?;
+                let ids = query
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ids)
+            }
+        }
+    }
 }
 
 pub(crate) struct McpTokenMetadata<'a> {
@@ -43,13 +70,34 @@ pub(crate) struct McpAssetScope {
 }
 
 impl Database {
+    pub(crate) fn preview_mcp_token_scope(
+        &self,
+        selection: McpAssetSelection<'_>,
+    ) -> Result<McpTokenScopePreview, AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction()?;
+        let ids = selection.server_ids(&tx)?;
+        let members = read_scope_confirmation_members(&tx, &ids)?;
+        let key = scope_confirmation_key(&tx)?;
+        let bytes = scope_confirmation_bytes(&selection, &members)?;
+        let scope_confirmation = URL_SAFE_NO_PAD.encode(hmac::sign(&key, &bytes));
+        tx.commit()?;
+        Ok(McpTokenScopePreview {
+            scope_confirmation,
+            servers: members.into_iter().map(|member| member.display).collect(),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn add_confirmed_mcp_token(
         &self,
         token: McpTokenMetadata<'_>,
         selection: McpAssetSelection<'_>,
     ) -> Result<i64, AppError> {
-        self.insert_mcp_token_with_scope(token, selection, false)
+        self.insert_mcp_token_with_scope(token, selection, None)
             .map(|(id, _)| id)
     }
 
@@ -58,15 +106,16 @@ impl Database {
         &self,
         token: McpTokenMetadata<'_>,
         selection: McpAssetSelection<'_>,
+        confirmation: &str,
     ) -> Result<(i64, usize), AppError> {
-        self.insert_mcp_token_with_scope(token, selection, true)
+        self.insert_mcp_token_with_scope(token, selection, Some(confirmation))
     }
 
     fn insert_mcp_token_with_scope(
         &self,
         token: McpTokenMetadata<'_>,
         selection: McpAssetSelection<'_>,
-        pending: bool,
+        confirmation: Option<&str>,
     ) -> Result<(i64, usize), AppError> {
         let mut conn = self
             .conn
@@ -77,41 +126,13 @@ impl Database {
             return Err(AppError::InvalidInput("令牌有效期无效或已过期".into()));
         }
 
-        let ids = match selection {
-            McpAssetSelection::ServerIds(ids) => {
-                let mut ids = ids.to_vec();
-                ids.sort_unstable();
-                ids.dedup();
-                ids
-            }
-            McpAssetSelection::AllCurrentSsh => {
-                let mut query = tx.prepare(
-                    "SELECT id FROM servers WHERE protocol = 'ssh' AND id > 0 ORDER BY id",
-                )?;
-                let ids = query
-                    .query_map([], |row| row.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                ids
-            }
-        };
-        if ids.is_empty() {
-            return Err(AppError::InvalidInput("请选择至少一台 SSH 服务器".into()));
-        }
-
-        for &id in &ids {
-            if !has_resolved_ssh_route(&tx, id)? {
-                return Err(AppError::InvalidInput(
-                    "授权范围包含无效的 SSH 服务器或无法解析的跳板机链".into(),
-                ));
-            }
-        }
-        let token_id = if pending {
-            // 展示别名也从签发的同一份资产快照中读取。
-            let mut query = tx.prepare("SELECT alias FROM servers WHERE id = ?1")?;
-            let aliases = ids
+        let ids = selection.server_ids(&tx)?;
+        let token_id = if let Some(confirmation) = confirmation {
+            let members = verify_scope_confirmation(&tx, &selection, &ids, confirmation)?;
+            let aliases = members
                 .iter()
-                .map(|id| query.query_row([id], |row| row.get::<_, String>(0)))
-                .collect::<Result<Vec<_>, _>>()?
+                .map(|member| member.display.alias.as_str())
+                .collect::<Vec<_>>()
                 .join(",");
             let token_id = insert_mcp_token_metadata(
                 &tx,
@@ -126,7 +147,20 @@ impl Database {
             )?;
             token_id
         } else {
-            insert_mcp_token_metadata(&tx, token)?
+            #[cfg(not(test))]
+            return Err(scope_confirmation_changed());
+            #[cfg(test)]
+            {
+                if ids.is_empty() {
+                    return Err(empty_scope());
+                }
+                for &id in &ids {
+                    if !has_resolved_ssh_route(&tx, id)? {
+                        return Err(invalid_route());
+                    }
+                }
+                insert_mcp_token_metadata(&tx, token)?
+            }
         };
         tx.execute(
             "INSERT INTO mcp_token_asset_scopes (token_id, source) VALUES (?1, 'confirmed')",
@@ -300,8 +334,127 @@ fn expiry_is_current(expires_at: Option<&str>) -> bool {
     })
 }
 
+#[derive(Serialize)]
+struct ScopeConfirmationMember {
+    display: McpTokenScopeServer,
+    route: Vec<ScopeConfirmationHop>,
+}
+
+#[derive(Serialize)]
+struct ScopeConfirmationHop {
+    id: i64,
+    generation: Option<i64>,
+    identity: ServerIdentity,
+}
+
+fn scope_confirmation_changed() -> AppError {
+    AppError::InvalidInput("SSH 授权范围或连接身份已变化，请重新核对".into())
+}
+
+fn empty_scope() -> AppError {
+    AppError::InvalidInput("请选择至少一台 SSH 服务器".into())
+}
+
+fn invalid_route() -> AppError {
+    AppError::InvalidInput("授权范围包含无效的 SSH 服务器或无法解析的跳板机链".into())
+}
+
+fn read_scope_confirmation_members(
+    tx: &Transaction<'_>,
+    ids: &[i64],
+) -> Result<Vec<ScopeConfirmationMember>, AppError> {
+    if ids.is_empty() {
+        return Err(empty_scope());
+    }
+    let mut aliases = tx.prepare_cached("SELECT alias FROM servers WHERE id = ?1")?;
+    let mut generations =
+        tx.prepare_cached("SELECT generation FROM mcp_asset_identities WHERE server_id = ?1")?;
+    ids.iter()
+        .map(|&id| {
+            let ids = resolved_ssh_route(tx, id)?.ok_or_else(invalid_route)?;
+            let mut route = Vec::with_capacity(ids.len());
+            for hop in ids {
+                let identity = server_identity(tx, hop)?.ok_or_else(invalid_route)?;
+                let generation = generations.query_row([hop], |row| row.get(0)).optional()?;
+                if generation.is_some_and(|value| value <= 0) {
+                    return Err(invalid_route());
+                }
+                route.push(ScopeConfirmationHop {
+                    id: hop,
+                    generation,
+                    identity,
+                });
+            }
+            let root = &route.first().ok_or_else(invalid_route)?.identity;
+            let display = McpTokenScopeServer {
+                id,
+                alias: aliases.query_row([id], |row| row.get(0))?,
+                hostname: root.hostname.clone(),
+                port: root.port,
+                username: root.username.clone(),
+            };
+            Ok(ScopeConfirmationMember { display, route })
+        })
+        .collect()
+}
+
+fn scope_confirmation_bytes(
+    selection: &McpAssetSelection<'_>,
+    members: &[ScopeConfirmationMember],
+) -> Result<Vec<u8>, AppError> {
+    let all_current_ssh = matches!(selection, McpAssetSelection::AllCurrentSsh);
+    Ok(serde_json::to_vec(&(all_current_ssh, members))?)
+}
+
+fn verify_scope_confirmation(
+    tx: &Transaction<'_>,
+    selection: &McpAssetSelection<'_>,
+    ids: &[i64],
+    confirmation: &str,
+) -> Result<Vec<ScopeConfirmationMember>, AppError> {
+    if confirmation.len() != 43 {
+        return Err(scope_confirmation_changed());
+    }
+    let tag = URL_SAFE_NO_PAD
+        .decode(confirmation)
+        .map_err(|_| scope_confirmation_changed())?;
+    let members = read_scope_confirmation_members(tx, ids).map_err(|error| match error {
+        AppError::InvalidInput(_) => scope_confirmation_changed(),
+        _ => error,
+    })?;
+    let key = scope_confirmation_key(tx)?;
+    let bytes = scope_confirmation_bytes(selection, &members)?;
+    hmac::verify(&key, &bytes, &tag).map_err(|_| scope_confirmation_changed())?;
+    Ok(members)
+}
+
+fn scope_confirmation_key(tx: &Transaction<'_>) -> Result<hmac::Key, AppError> {
+    // 连接内随机密钥随恢复事务失效，不进入工作区快照或 IPC。
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS mcp_scope_confirmation_key (
+            id INTEGER PRIMARY KEY CHECK (id = 1), secret BLOB NOT NULL
+         );
+         INSERT OR IGNORE INTO temp.mcp_scope_confirmation_key VALUES (1, randomblob(32));",
+    )?;
+    let secret: Vec<u8> = tx.query_row(
+        "SELECT secret FROM temp.mcp_scope_confirmation_key WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, &secret))
+}
+
+pub(super) fn invalidate_scope_confirmations(tx: &Transaction<'_>) -> Result<(), AppError> {
+    tx.execute_batch("DROP TABLE IF EXISTS temp.mcp_scope_confirmation_key;")?;
+    Ok(())
+}
+
 /// 和服务器表单使用同样的五跳上限。历史资产也必须在当前事务内解析完整链路。
 fn has_resolved_ssh_route(tx: &Transaction<'_>, server_id: i64) -> Result<bool, AppError> {
+    Ok(resolved_ssh_route(tx, server_id)?.is_some())
+}
+
+fn resolved_ssh_route(tx: &Transaction<'_>, server_id: i64) -> Result<Option<Vec<i64>>, AppError> {
     let mut query = tx.prepare_cached(
         "SELECT bastion_id FROM servers WHERE id = ?1 AND id > 0 AND protocol = 'ssh'",
     )?;
@@ -309,19 +462,19 @@ fn has_resolved_ssh_route(tx: &Transaction<'_>, server_id: i64) -> Result<bool, 
     let mut current = server_id;
     for depth in 0..visited.len() {
         if visited[..depth].contains(&current) {
-            return Ok(false);
+            return Ok(None);
         }
         visited[depth] = current;
         match query
             .query_row([current], |row| row.get::<_, Option<i64>>(0))
             .optional()?
         {
-            Some(None) => return Ok(true),
+            Some(None) => return Ok(Some(visited[..=depth].to_vec())),
             Some(Some(bastion_id)) => current = bastion_id,
-            None => return Ok(false),
+            None => return Ok(None),
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn read_scope(
@@ -379,7 +532,7 @@ fn read_scope(
     Ok(Some(McpAssetScope { source, grants }))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize)]
 struct ServerIdentity {
     hostname: String,
     port: i64,
@@ -394,30 +547,29 @@ struct ServerIdentity {
 }
 
 fn server_identity(tx: &Transaction<'_>, id: i64) -> Result<Option<ServerIdentity>, AppError> {
-    tx.query_row(
+    tx.prepare_cached(
         "SELECT hostname, port, username, auth_type, protocol, host_key_fingerprint, ai_username,
                 use_local_proxy, bastion_id, connection_options
          FROM servers WHERE id = ?1",
-        [id],
-        |row| {
-            let raw: String = row.get(9)?;
-            let connection_proxy = serde_json::from_str::<ServerConnectionOptions>(&raw)
-                .map(|options| options.connection_proxy)
-                .map_err(|_| raw);
-            Ok(ServerIdentity {
-                hostname: row.get(0)?,
-                port: row.get(1)?,
-                username: row.get(2)?,
-                auth_type: row.get(3)?,
-                protocol: row.get(4)?,
-                fingerprint: row.get(5)?,
-                ai_username: row.get(6)?,
-                use_local_proxy: row.get(7)?,
-                bastion_id: row.get(8)?,
-                connection_proxy,
-            })
-        },
-    )
+    )?
+    .query_row([id], |row| {
+        let raw: String = row.get(9)?;
+        let connection_proxy = serde_json::from_str::<ServerConnectionOptions>(&raw)
+            .map(|options| options.connection_proxy)
+            .map_err(|_| raw);
+        Ok(ServerIdentity {
+            hostname: row.get(0)?,
+            port: row.get(1)?,
+            username: row.get(2)?,
+            auth_type: row.get(3)?,
+            protocol: row.get(4)?,
+            fingerprint: row.get(5)?,
+            ai_username: row.get(6)?,
+            use_local_proxy: row.get(7)?,
+            bastion_id: row.get(8)?,
+            connection_proxy,
+        })
+    })
     .optional()
     .map_err(AppError::from)
 }

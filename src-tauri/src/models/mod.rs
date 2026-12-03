@@ -1179,8 +1179,34 @@ pub struct McpTokenInput {
     pub server_ids: Option<Vec<i64>>,
     #[serde(default)]
     pub all_current_ssh: bool,
+    pub scope_confirmation: Option<String>,
     pub tool_scope: String,
     pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpTokenScopeInput {
+    pub server_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub all_current_ssh: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpTokenScopePreview {
+    pub scope_confirmation: String,
+    pub servers: Vec<McpTokenScopeServer>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpTokenScopeServer {
+    pub id: i64,
+    pub alias: String,
+    pub hostname: String,
+    pub port: i64,
+    pub username: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

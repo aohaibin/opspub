@@ -56,15 +56,205 @@ fn headers(key: &str) -> HeaderMap {
     headers
 }
 
-fn issue(db: &Database, input: McpTokenInput) -> McpTokenCreated {
+fn preview(db: &Database, input: &McpTokenInput) -> McpTokenScopePreview {
+    McpService::preview_token_scope(
+        db,
+        McpTokenScopeInput {
+            server_ids: input.server_ids.clone(),
+            all_current_ssh: input.all_current_ssh,
+        },
+    )
+    .expect("synthetic scope preview")
+}
+
+fn confirm(db: &Database, mut input: McpTokenInput) -> McpTokenInput {
+    input.scope_confirmation = Some(preview(db, &input).scope_confirmation);
+    input
+}
+
+fn issue_confirmed(db: &Database, input: McpTokenInput) -> McpTokenCreated {
     create_token_with_keys(db, input, |_, _| Ok(()), |_| panic!("unexpected cleanup"))
         .expect("synthetic token")
+}
+
+fn issue(db: &Database, input: McpTokenInput) -> McpTokenCreated {
+    issue_confirmed(db, confirm(db, input))
 }
 
 fn auth(db: &Database, issued: &McpTokenCreated) -> Result<McpAuth, StatusCode> {
     authenticate_http_with_keys(db, &headers(&issued.secret), |id| {
         (id == issued.token.id).then(|| issued.secret.clone())
     })
+}
+
+fn assert_scope_changed(db: &Database, request: McpTokenInput) {
+    let before = db.get_all_mcp_tokens().expect("token list").len();
+    let result = create_token_with_keys(
+        db,
+        request,
+        |_, _| panic!("unexpected key write"),
+        |_| panic!("unexpected cleanup"),
+    );
+    assert!(matches!(result, Err(AppError::InvalidInput(ref text)) if text.contains("请重新核对")));
+    assert_eq!(db.get_all_mcp_tokens().expect("token list").len(), before);
+}
+
+#[test]
+fn scope_confirmation_checks_current_members_and_accepts_reordered_ids() {
+    let (_dir, db, _sql) = fixture();
+    let a = server(&db, "fixture,a", None);
+    let before_add = confirm(&db, all_ssh());
+    let b = server(&db, "*", None);
+    assert_scope_changed(&db, before_add);
+    let before_remove = confirm(&db, all_ssh());
+    let before_selected_remove = confirm(&db, input(&[a, b]));
+    db.delete_server(b).expect("remove synthetic member");
+    assert_scope_changed(&db, before_remove);
+    assert_scope_changed(&db, before_selected_remove);
+    let c = server(&db, "replacement", None);
+    let issued = issue(&db, all_ssh());
+    assert_eq!(
+        auth(&db, &issued)
+            .expect("current all")
+            .authorized_asset_ids,
+        [a, c]
+    );
+
+    let ordered = preview(&db, &input(&[a, c]));
+    assert_eq!(
+        serde_json::to_value(&ordered.servers[0]).expect("DTO"),
+        serde_json::json!({
+            "id": a, "alias": "fixture,a", "hostname": "192.0.2.1", "port": 22, "username": "synthetic"
+        })
+    );
+    let mut reordered = input(&[c, a, c]);
+    reordered.scope_confirmation = Some(ordered.scope_confirmation);
+    let issued = issue_confirmed(&db, reordered);
+    assert_eq!(
+        auth(&db, &issued).expect("selected").authorized_asset_ids,
+        [a, c]
+    );
+}
+
+#[test]
+fn scope_confirmation_checks_same_id_and_transitive_bastion_without_generations() {
+    let (_dir, db, sql) = fixture();
+    let outer = server(&db, "outer", None);
+    let alternative = server(&db, "alternative", None);
+    let inner = server(&db, "inner", Some(outer));
+    let target = server(&db, "target", Some(inner));
+    let confirmed = confirm(&db, input(&[target]));
+    let count: i64 = sql
+        .query_row("SELECT COUNT(*) FROM mcp_asset_identities", [], |r| {
+            r.get(0)
+        })
+        .expect("identity rows");
+    assert_eq!(count, 0, "preview does not start granting");
+
+    // 保持秒级时间戳和目标展示不变，只修改一层上游跳板的连接身份。
+    sql.execute(
+        "UPDATE servers SET ai_username = 'changed' WHERE id = ?1",
+        [outer],
+    )
+    .expect("edit bastion identity");
+    assert_scope_changed(&db, confirmed);
+    let confirmed = confirm(&db, input(&[target]));
+    sql.execute(
+        "UPDATE servers SET bastion_id = ?1 WHERE id = ?2",
+        [alternative, inner],
+    )
+    .expect("edit indirect dependency");
+    assert_scope_changed(&db, confirmed);
+    let confirmed = confirm(&db, input(&[target]));
+    sql.execute(
+        "UPDATE servers SET hostname = 'new-fixture.invalid' WHERE id = ?1",
+        [target],
+    )
+    .expect("edit same ID");
+    assert_scope_changed(&db, confirmed);
+    let issued = issue(&db, input(&[target]));
+    assert_eq!(
+        auth(&db, &issued)
+            .expect("reconfirmed")
+            .authorized_asset_ids,
+        [target]
+    );
+    let confirmed = confirm(&db, input(&[target]));
+    sql.execute(
+        "UPDATE mcp_asset_identities SET generation = generation + 1 WHERE server_id = ?1",
+        [target],
+    )
+    .expect("change generation");
+    assert_scope_changed(&db, confirmed);
+}
+
+#[test]
+fn scope_confirmation_is_required_and_pending_write_rolls_back_completely() {
+    let (_dir, db, sql) = fixture();
+    let first = server(&db, "first", None);
+    let second = server(&db, "second", None);
+    let reject = |input| {
+        create_token_with_keys(
+            &db,
+            input,
+            |_, _| panic!("unexpected key write"),
+            |_| panic!("unexpected cleanup"),
+        )
+    };
+    assert!(
+        matches!(reject(input(&[first])), Err(AppError::InvalidInput(ref text)) if text.contains("请先核对"))
+    );
+    let confirmed = confirm(&db, input(&[first, second]));
+    sql.execute_batch(&format!(
+        "CREATE TRIGGER fail_grant BEFORE INSERT ON mcp_token_asset_grants
+         WHEN NEW.server_id = {second} BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;"
+    ))
+    .expect("inject synthetic write failure");
+    assert!(matches!(reject(confirmed), Err(AppError::Database(_))));
+    for table in [
+        "mcp_tokens",
+        "mcp_token_asset_scopes",
+        "mcp_token_asset_grants",
+        "mcp_asset_identities",
+    ] {
+        let count: i64 = sql
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .expect("rolled-back table");
+        assert_eq!(count, 0, "{table}");
+    }
+    let sequence: i64 = sql
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'mcp_tokens'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("rolled-back sequence");
+    assert_eq!(sequence, 0);
+    sql.execute_batch("DROP TRIGGER fail_grant;")
+        .expect("remove synthetic failure");
+    let issued = issue(&db, input(&[first, second]));
+    assert_eq!(
+        auth(&db, &issued).expect("retry").authorized_asset_ids,
+        [first, second]
+    );
+}
+
+#[test]
+fn scope_confirmation_is_invalid_after_restoring_even_identical_assets() {
+    let (_dir, db, _sql) = fixture();
+    let target = server(&db, "target", None);
+    let before = confirm(&db, input(&[target]));
+    let backup = db.export_snapshot().expect("synthetic backup");
+    db.restore_snapshot(&backup)
+        .expect("restore identical assets");
+    assert_scope_changed(&db, before);
+    let issued = issue(&db, input(&[target]));
+    assert_eq!(
+        auth(&db, &issued)
+            .expect("post-restore reissue")
+            .authorized_asset_ids,
+        [target]
+    );
 }
 
 #[test]
@@ -138,14 +328,16 @@ fn issuance_rejects_legacy_conflicts_invalid_assets_and_expiry_before_key_access
     });
     reject(McpTokenInput {
         expires_at: Some("2000-01-01 00:00:00".into()),
-        ..input(&[id])
+        ..confirm(&db, input(&[id]))
     });
     reject(McpTokenInput {
         expires_at: Some("invalid".into()),
-        ..input(&[id])
+        ..confirm(&db, input(&[id]))
     });
     for ids in [&[][..], &[id, 999], &[id, rdp], &[id, unresolved], &[0]] {
-        reject(input(ids));
+        let mut request = confirm(&db, input(&[id]));
+        request.server_ids = Some(ids.to_vec());
+        reject(request);
     }
     reject(all_ssh());
     assert!(db.get_all_mcp_tokens().expect("token list").is_empty());
@@ -162,7 +354,7 @@ fn pending_issuance_is_invisible_to_auth_and_credential_failure_cascades_cleanup
     let cleaned = Cell::new(None);
     let failed = create_token_with_keys(
         &db,
-        input(&[asset]),
+        confirm(&db, input(&[asset])),
         |id, key| {
             pending.set(Some(id));
             assert_eq!(
@@ -202,7 +394,7 @@ fn activation_rejects_a_selection_that_changes_during_key_save() {
     let cleaned = Cell::new(false);
     assert!(create_token_with_keys(
         &db,
-        input(&[a, b]),
+        confirm(&db, input(&[a, b])),
         |_, _| {
             db.delete_server(b)?;
             Ok(())
@@ -221,7 +413,7 @@ fn revoked_pending_token_cannot_activate() {
     let cleaned = Cell::new(None);
     assert!(create_token_with_keys(
         &db,
-        input(&[asset]),
+        confirm(&db, input(&[asset])),
         |id, _| {
             assert!(db.revoke_mcp_token(id)?);
             Ok(())
@@ -543,7 +735,7 @@ fn restore_cancels_pending_issuance_and_keeps_post_restore_credentials_disjoint(
     let cleanup = Cell::new(None);
     let failure = create_token_with_keys(
         &db,
-        input(&[asset]),
+        confirm(&db, input(&[asset])),
         |id, key| {
             keys.borrow_mut().insert(id, key.to_owned());
             pending.replace(Some((id, key.to_owned())));
@@ -561,7 +753,7 @@ fn restore_cancels_pending_issuance_and_keeps_post_restore_credentials_disjoint(
             assert!(db.get_mcp_token(id)?.is_none());
             let new_token = create_token_with_keys(
                 &db,
-                input(&[asset]),
+                confirm(&db, input(&[asset])),
                 |new_id, new_key| {
                     assert!(keys
                         .borrow_mut()

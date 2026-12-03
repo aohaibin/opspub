@@ -1,26 +1,40 @@
 import { useEffect, useState } from "react";
 import { Alert, Form, Input, Modal, Radio, Select } from "antd";
 import type { Server } from "@/types/server";
-import type { McpTokenCreated, McpToolDefinition } from "@/types/mcp";
+import type {
+  McpTokenCreated,
+  McpTokenInput,
+  McpTokenScopeServer,
+  McpTokenServerSelection,
+  McpToolDefinition,
+} from "@/types/mcp";
 import { mcpApi } from "@/lib/api/mcp";
-import { getErrorMessage } from "@/lib/api/client";
+import { serverApi } from "@/lib/api/server";
+import { getErrorCode, getErrorMessage } from "@/lib/api/client";
 import { CLIENTS, modalStyles } from "@/pages/mcp/shared";
 
 interface Values {
   name: string;
   client: string;
   serverMode: "selected" | "all";
-  servers: string[];
+  serverIds: number[];
   toolMode: "readonly" | "selected";
   tools: string[];
   expiry: string;
   expiresAt?: string;
 }
 
+const isSshAsset = (server: Server) =>
+  server.protocol === "ssh" && server.id > 0;
+
+const serverLabel = (server: McpTokenScopeServer) =>
+  `${server.alias} · ${server.username}@${server.hostname} · 端口 ${server.port} · #${server.id}`;
+
 export function TokenCreateModal({
   open,
   client,
   servers,
+  onServersRefreshed,
   tools,
   onClose,
   onCreated,
@@ -28,6 +42,7 @@ export function TokenCreateModal({
   open: boolean;
   client: string;
   servers: Server[];
+  onServersRefreshed: (servers: Server[]) => void;
   tools: McpToolDefinition[];
   onClose: () => void;
   onCreated: (created: McpTokenCreated) => void;
@@ -35,18 +50,32 @@ export function TokenCreateModal({
   const [form] = Form.useForm<Values>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [review, setReview] = useState<{
+    input: McpTokenInput;
+    servers: McpTokenScopeServer[];
+  } | null>(null);
   const serverMode = Form.useWatch("serverMode", form);
   const toolMode = Form.useWatch("toolMode", form);
   const expiry = Form.useWatch("expiry", form);
-  const sshServers = servers.filter((s) => s.protocol !== "rdp");
+  const sshServers = servers.filter(isSshAsset);
   useEffect(() => {
     if (open) {
       form.resetFields();
       form.setFieldsValue({ client });
+      setReview(null);
       setError("");
     }
   }, [open, client, form]);
-  const submit = async () => {
+  const refreshChoices = async () => {
+    try {
+      onServersRefreshed(await serverApi.list());
+    } catch {
+      // 保留签发失败原因，页面原有的列表刷新仍可重试。
+    }
+  };
+  const prepareReview = async () => {
+    if (busy) return;
+    setError("");
     let values: Values;
     try {
       values = await form.validateFields();
@@ -54,8 +83,17 @@ export function TokenCreateModal({
       return;
     }
     setBusy(true);
-    setError("");
     try {
+      const [first, ...remaining] = values.serverIds ?? [];
+      let scope: McpTokenServerSelection;
+      if (values.serverMode === "all") {
+        scope = { allCurrentSsh: true };
+      } else {
+        if (first === undefined)
+          throw new Error("请至少选择一台 SSH 服务器");
+        scope = { serverIds: [first, ...remaining] };
+      }
+
       let expiresAt: string | null = null;
       if (values.expiry !== "never") {
         const date =
@@ -68,38 +106,69 @@ export function TokenCreateModal({
         // 后端使用本地时间，不能用 UTC ISO 字符串偷偷改变令牌到期时刻。
         expiresAt = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
       }
-      const result = await mcpApi.createToken({
-        name: values.name.trim(),
-        client: values.client,
-        serverScope:
-          values.serverMode === "all" ? "*" : values.servers.join(","),
-        toolScope:
-          values.toolMode === "readonly" ? "readonly" : values.tools.join(","),
-        expiresAt,
+      const preview = await mcpApi.previewTokenScope(scope);
+      if (preview.servers.some((server) => !Number.isSafeInteger(server.id)))
+        throw new Error("授权范围包含无法确认 ID 的 SSH 服务器，请检查资产列表");
+      setReview({
+        input: {
+          name: values.name.trim(),
+          client: values.client,
+          ...scope,
+          scopeConfirmation: preview.scopeConfirmation,
+          toolScope:
+            values.toolMode === "readonly" ? "readonly" : values.tools.join(","),
+          expiresAt,
+        },
+        servers: preview.servers,
       });
-      onCreated(result);
     } catch (e) {
       setError(getErrorMessage(e));
+      if (getErrorCode(e) === "INVALID_INPUT") await refreshChoices();
+    } finally {
+      setBusy(false);
+    }
+  };
+  const confirm = async () => {
+    if (!review || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      onCreated(await mcpApi.createToken(review.input));
+    } catch (e) {
+      setError(getErrorMessage(e));
+      if (getErrorCode(e) === "INVALID_INPUT") {
+        setReview(null);
+        await refreshChoices();
+      }
     } finally {
       setBusy(false);
     }
   };
   return (
     <Modal
-      title="新建 Scoped Token"
+      title={review ? "确认 SSH 授权范围" : "新建 Scoped Token"}
       open={open}
       centered
       width={620}
       maskClosable={false}
       styles={modalStyles}
       rootClassName="mcp-modal"
-      onCancel={busy ? undefined : onClose}
+      onCancel={
+        busy
+          ? undefined
+          : review
+            ? () => {
+                setReview(null);
+                setError("");
+              }
+            : onClose
+      }
       closable={!busy}
       keyboard={!busy}
-      onOk={() => void submit()}
+      onOk={() => void (review ? confirm() : prepareReview())}
       confirmLoading={busy}
-      okText="创建令牌"
-      cancelText="取消"
+      okText={review ? "确认签发" : "核对授权范围"}
+      cancelText={review ? "返回修改" : "取消"}
       cancelButtonProps={{ disabled: busy }}
     >
       <p className="mcp-muted">
@@ -109,7 +178,20 @@ export function TokenCreateModal({
       {error && (
         <Alert showIcon type="error" title={error} className="mcp-form-error" />
       )}
+      {review && (
+        <div className="mcp-scope-summary">
+          <strong>
+            {review.input.allCurrentSsh
+              ? "全部当前 SSH 服务器"
+              : "指定 SSH 服务器"} · {review.servers.length} 台
+          </strong>
+          {review.servers.map((server) => (
+            <span key={server.id}>{serverLabel(server)}</span>
+          ))}
+        </div>
+      )}
       <Form
+        hidden={!!review}
         form={form}
         layout="vertical"
         disabled={busy}
@@ -117,7 +199,7 @@ export function TokenCreateModal({
           name: "",
           client,
           serverMode: "selected",
-          servers: [],
+          serverIds: [],
           toolMode: "readonly",
           tools: [],
           expiry: "30",
@@ -150,39 +232,41 @@ export function TokenCreateModal({
           <Radio.Group
             options={[
               { value: "selected", label: "指定服务器" },
-              { value: "all", label: "全部 SSH 服务器" },
+              { value: "all", label: "全部当前 SSH 服务器" },
             ]}
           />
         </Form.Item>
-        {serverMode === "selected" ? (
+        {serverMode === "selected" && (
           <Form.Item
-            name="servers"
+            name="serverIds"
             rules={[
               {
                 required: true,
                 type: "array",
                 min: 1,
-                message: "请至少选择一台服务器",
+                message: "请至少选择一台 SSH 服务器",
               },
             ]}
-            extra="只列出 SSH 服务器。含逗号或 * 的别名请先修改后再单独授权。"
           >
             <Select
               mode="multiple"
               optionFilterProp="label"
               placeholder="搜索并选择服务器"
+              aria-label="选择 SSH 服务器"
+              notFoundContent="当前没有匹配的 SSH 服务器"
               options={sshServers.map((s) => ({
-                value: s.alias,
-                label: `${s.alias} · ${s.hostname}`,
-                disabled: s.alias.includes(",") || s.alias === "*",
+                value: s.id,
+                label: serverLabel(s),
+                disabled: !Number.isSafeInteger(s.id),
               }))}
             />
           </Form.Item>
-        ) : (
+        )}
+        {serverMode === "all" && (
           <Alert
             type="info"
             showIcon
-            title="此令牌也会覆盖后续新增的 SSH 服务器。"
+            title="范围在签发时确定。后续新增的 SSH 服务器需要重新授权。"
             className="mcp-form-error"
           />
         )}

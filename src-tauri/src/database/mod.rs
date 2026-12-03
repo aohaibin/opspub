@@ -333,6 +333,7 @@ impl Database {
                 "INSERT INTO main.sqlite_sequence (name, seq) VALUES ('mcp_tokens', ?1)",
                 [token_sequence],
             )?;
+            mcp_asset_scope::invalidate_scope_confirmations(&tx)?;
             tx.commit()?;
             Ok::<(), AppError>(())
         })();

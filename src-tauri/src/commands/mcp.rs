@@ -1,7 +1,7 @@
 use crate::error::CommandError;
 use crate::models::{
     McpClientConfig, McpClientState, McpStatus, McpToken, McpTokenCreated, McpTokenInput,
-    McpTokenTest, McpToolDefinition,
+    McpTokenScopeInput, McpTokenScopePreview, McpTokenTest, McpToolDefinition,
 };
 use crate::services::mcp::McpService;
 use crate::state::AppState;
@@ -41,6 +41,14 @@ pub async fn stop_mcp_http(app: tauri::AppHandle) -> Result<McpStatus, CommandEr
 #[tauri::command]
 pub fn list_mcp_tokens(state: tauri::State<'_, AppState>) -> Result<Vec<McpToken>, CommandError> {
     McpService::list_tokens(&state.db).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn preview_mcp_token_scope(
+    app: tauri::AppHandle,
+    input: McpTokenScopeInput,
+) -> Result<McpTokenScopePreview, CommandError> {
+    blocking(move || McpService::preview_token_scope(&app.state::<AppState>().db, input)).await
 }
 
 #[tauri::command]

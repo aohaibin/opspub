@@ -9,6 +9,8 @@ import {
   copyText,
   exportConfigFile,
   modalStyles,
+  restoredTokenNotice,
+  tokenScopeLabel,
   tokenState,
   toolScopeLabel,
 } from "@/pages/mcp/shared";
@@ -41,12 +43,16 @@ export function ClientConfigModal({
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const sequence = useRef(0);
+  const restored = tokens.some(
+    (token) => token.id === tokenId && token.status === "restored_disabled",
+  );
   const available = tokens.filter(
     (t) =>
       tokenState(t) === "active" &&
       (t.client === client || t.client === "custom"),
   );
   const selected = available.find((t) => t.id === tokenId);
+  const usableConfig = selected ? config : null;
   const windows =
     /^[A-Za-z]:[\\/]/.test(endpoint?.stdioPath ?? "") ||
     endpoint?.stdioPath.startsWith("\\\\");
@@ -105,13 +111,13 @@ export function ClientConfigModal({
     }
   };
   const exportConfig = () => {
-    if (!config) return;
+    if (!usableConfig) return;
     try {
-      const extension = config.format === "TOML" ? "toml" : "json";
+      const extension = usableConfig.format === "TOML" ? "toml" : "json";
       exportConfigFile(
-        config.content,
+        usableConfig.content,
         `opspub-mcp-${client ?? "client"}.${extension}`,
-        config.format,
+        usableConfig.format,
       );
       setError("");
     } catch (e) {
@@ -138,10 +144,10 @@ export function ClientConfigModal({
           </Button>
           <Button
             icon={<Copy size={15} />}
-            disabled={!config || busy || injecting}
+            disabled={!usableConfig || busy || injecting}
             onClick={() =>
-              config &&
-              void copyText(config.content).catch((e) =>
+              usableConfig &&
+              void copyText(usableConfig.content).catch((e) =>
                 setError(getErrorMessage(e)),
               )
             }
@@ -150,7 +156,7 @@ export function ClientConfigModal({
           </Button>
           <Button
             icon={<Download size={15} />}
-            disabled={!config || busy || injecting}
+            disabled={!usableConfig || busy || injecting}
             onClick={exportConfig}
           >
             导出配置
@@ -159,7 +165,7 @@ export function ClientConfigModal({
             type="primary"
             icon={<FileCheck2 size={15} />}
             loading={injecting}
-            disabled={!config || !selected || busy}
+            disabled={!usableConfig || busy}
             onClick={() => void inject()}
           >
             备份并注入
@@ -178,7 +184,7 @@ export function ClientConfigModal({
         <div className="mcp-token-select">
           <Select
             id="mcp-client-token"
-            value={tokenId}
+            value={selected?.id}
             onChange={setTokenId}
             disabled={injecting}
             placeholder="请选择有效令牌"
@@ -194,14 +200,10 @@ export function ClientConfigModal({
             新建令牌
           </Button>
         </div>
+        {restored && <Alert showIcon type="warning" title={restoredTokenNotice} />}
         {selected && (
           <div className="mcp-scope-summary">
-            <span>
-              服务器：
-              {selected.serverScope === "*"
-                ? "全部 SSH 服务器（含后续新增）"
-                : selected.serverScope}
-            </span>
+            <span>服务器范围记录：{tokenScopeLabel(selected)}</span>
             <span>有效期：{selected.expiresAt ?? "永久"}</span>
             <span>工具：{toolScopeLabel(selected.toolScope)}</span>
           </div>
@@ -214,7 +216,7 @@ export function ClientConfigModal({
           />
         )}
         {error && <Alert showIcon type="error" title={error} />}
-        {saved && !config?.backupPath && (
+        {selected && saved && !usableConfig?.backupPath && (
           <Alert
             type="success"
             showIcon
@@ -222,12 +224,12 @@ export function ClientConfigModal({
           />
         )}
         {busy && <div className="mcp-empty">正在生成配置…</div>}
-        {config && (
+        {usableConfig && (
           <>
             <div className="mcp-caption mcp-config-path">
-              {config.path} · {config.format}
+              {usableConfig.path} · {usableConfig.format}
             </div>
-            <pre className="mcp-code">{config.content}</pre>
+            <pre className="mcp-code">{usableConfig.content}</pre>
             {launchCommand && (
               <details className="mcp-schema">
                 <summary>{windows ? "PowerShell" : "Shell"} 启动命令</summary>
@@ -248,13 +250,13 @@ export function ClientConfigModal({
             <p className="mcp-caption">
               配置使用系统凭据索引，无需将真实令牌写入文件、启动参数或导出文件。
             </p>
-            {config.backupPath && (
+            {usableConfig.backupPath && (
               <Alert
                 type="success"
                 showIcon
                 title="配置已写入，原文件已备份"
                 description={
-                  <span className="mcp-break">{config.backupPath}</span>
+                  <span className="mcp-break">{usableConfig.backupPath}</span>
                 }
               />
             )}

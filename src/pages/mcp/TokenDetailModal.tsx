@@ -7,7 +7,9 @@ import { getErrorMessage } from "@/lib/api/client";
 import {
   clientName,
   modalStyles,
+  restoredTokenNotice,
   stateName,
+  tokenScopeLabel,
   tokenState,
   toolScopeLabel,
 } from "@/pages/mcp/shared";
@@ -27,6 +29,8 @@ export function TokenDetailModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const sequence = useRef(0);
+  const state = token ? tokenState(token) : null;
+  const testableTokenId = running && state === "active" ? token?.id : undefined;
   const test = async (id: number) => {
     const request = ++sequence.current;
     setBusy(true);
@@ -45,11 +49,11 @@ export function TokenDetailModal({
     setResult(null);
     setError("");
     setBusy(false);
-    if (token && autoTest) void test(token.id);
+    if (testableTokenId !== undefined && autoTest) void test(testableTokenId);
     return () => {
       sequence.current++;
     };
-  }, [token?.id, autoTest]);
+  }, [token?.id, testableTokenId, autoTest]);
   return (
     <Modal
       title="令牌详情与连通测试"
@@ -66,8 +70,10 @@ export function TokenDetailModal({
             type="primary"
             icon={<Activity size={15} />}
             loading={busy}
-            disabled={!token || tokenState(token) !== "active" || !running}
-            onClick={() => token && void test(token.id)}
+            disabled={testableTokenId === undefined}
+            onClick={() => {
+              if (testableTokenId !== undefined) void test(testableTokenId);
+            }}
           >
             测试授权
           </Button>
@@ -98,11 +104,8 @@ export function TokenDetailModal({
               },
               {
                 key: "servers",
-                label: "服务器",
-                children:
-                  token.serverScope === "*"
-                    ? "全部 SSH 服务器（含后续新增）"
-                    : token.serverScope,
+                label: "服务器范围记录",
+                children: tokenScopeLabel(token),
               },
               {
                 key: "tools",
@@ -126,39 +129,45 @@ export function TokenDetailModal({
                 : []),
             ]}
           />
-          <Alert
-            type={result?.toolCallVerified ? "success" : "info"}
-            showIcon
-            title={result?.toolCallVerified ? `本地工具调用已验证：${result.testedTool}` : "测试不连接远程服务器。具备本地探针授权时会执行真实 MCP 工具调用。"}
-          />
-          {!running && (
-            <Alert type="warning" showIcon title="请先启动 MCP 端点再测试。" />
-          )}
-          {error && (
-            <Alert
-              type="error"
-              showIcon
-              title="令牌测试失败"
-              description={error}
-            />
-          )}
-          {result && (
-            <Alert
-              type={result.toolCallVerified ? "success" : "warning"}
-              showIcon
-              title={`授权检查通过 · ${result.latencyMs} ms`}
-              description={
-                <div className="mcp-modal-stack">
-                  <span>{result.message}</span>
-                  <span>{result.testedAt}</span>
-                  <div className="mcp-tool-tags">
-                    {result.tools.map((t) => (
-                      <Tag key={t}>{t}</Tag>
-                    ))}
-                  </div>
-                </div>
-              }
-            />
+          {state === "restored_disabled" ? (
+            <Alert type="warning" showIcon title={restoredTokenNotice} />
+          ) : (
+            <>
+              <Alert
+                type={result?.toolCallVerified ? "success" : "info"}
+                showIcon
+                title={result?.toolCallVerified ? `本地工具调用已验证：${result.testedTool}` : "测试不连接远程服务器。具备本地探针授权时会执行真实 MCP 工具调用。"}
+              />
+              {!running && (
+                <Alert type="warning" showIcon title="请先启动 MCP 端点再测试。" />
+              )}
+              {error && (
+                <Alert
+                  type="error"
+                  showIcon
+                  title="令牌测试失败"
+                  description={error}
+                />
+              )}
+              {result && (
+                <Alert
+                  type={result.toolCallVerified ? "success" : "warning"}
+                  showIcon
+                  title={`授权检查通过 · ${result.latencyMs} ms`}
+                  description={
+                    <div className="mcp-modal-stack">
+                      <span>{result.message}</span>
+                      <span>{result.testedAt}</span>
+                      <div className="mcp-tool-tags">
+                        {result.tools.map((t) => (
+                          <Tag key={t}>{t}</Tag>
+                        ))}
+                      </div>
+                    </div>
+                  }
+                />
+              )}
+            </>
           )}
         </div>
       )}

@@ -19,7 +19,12 @@ import { TokenCreateModal } from "@/pages/mcp/TokenCreateModal";
 import { TokenPanel } from "@/pages/mcp/TokenPanel";
 import { TokenDetailModal } from "@/pages/mcp/TokenDetailModal";
 import { ToolCatalog } from "@/pages/mcp/ToolCatalog";
-import { copyText, modalStyles } from "@/pages/mcp/shared";
+import {
+  copyText,
+  modalStyles,
+  restoredTokenNotice,
+  tokenState,
+} from "@/pages/mcp/shared";
 import "@/pages/mcp/mcp.css";
 
 export default function McpPage() {
@@ -46,6 +51,10 @@ export default function McpPage() {
   const resumeClient = useRef<string | null>(null);
   const loadSequence = useRef(0);
   const mounted = useRef(true);
+  const createdRestored = tokens.some(
+    (token) =>
+      token.id === created?.token.id && token.status === "restored_disabled",
+  );
   const reportError = (e: unknown) => setError(getErrorMessage(e));
 
   const load = useCallback(async (visible = true) => {
@@ -135,10 +144,18 @@ export default function McpPage() {
     setCreateClient(client);
   };
   const quickInject = async (client: string) => {
+    const configuredId = clients.find(
+      (state) => state.client === client,
+    )?.tokenId;
+    if (tokens.some(
+      (token) => token.id === configuredId && token.status === "restored_disabled",
+    )) {
+      openConfig(client);
+      return;
+    }
     const active = tokens.filter(
       (token) =>
-        token.status === "active" &&
-        (!token.expiresAt || new Date(token.expiresAt.replace(" ", "T")).getTime() > Date.now()) &&
+        tokenState(token) === "active" &&
         (token.client === client || token.client === "custom"),
     );
     if (active.length !== 1) {
@@ -165,7 +182,7 @@ export default function McpPage() {
     void load(false);
   };
   const closeSecret = () => {
-    if (resumeClient.current && created) {
+    if (resumeClient.current && created && !createdRestored) {
       setConfigToken(created.token.id);
       setConfigClient(resumeClient.current);
     }
@@ -174,7 +191,7 @@ export default function McpPage() {
     setSecretError("");
   };
   const copySecret = async () => {
-    if (!created) return;
+    if (!created || createdRestored) return;
     setCopying(true);
     setSecretError("");
     try {
@@ -190,7 +207,9 @@ export default function McpPage() {
     modal.confirm({
       title: `撤销「${token.name}」？`,
       content:
-        "使用此令牌的客户端将无法发起新的 MCP 请求。已经执行中的操作不会因此中止。",
+        token.status === "restored_disabled"
+          ? "撤销会清理此令牌的本地凭据，恢复失效记录将保留。"
+          : "使用此令牌的客户端将无法发起新的 MCP 请求。已经执行中的操作不会因此中止。",
       okText: "撤销令牌",
       cancelText: "取消",
       okButtonProps: { danger: true },
@@ -283,6 +302,7 @@ export default function McpPage() {
         open={createClient !== null}
         client={createClient ?? "claude"}
         servers={servers}
+        onServersRefreshed={setServers}
         tools={tools}
         onClose={() => {
           setCreateClient(null);
@@ -303,7 +323,7 @@ export default function McpPage() {
         onClose={() => setCatalogOpen(false)}
       />
       <Modal
-        title="令牌已创建"
+        title={createdRestored ? "恢复后失效" : "令牌已创建"}
         open={!!created}
         centered
         width={640}
@@ -314,31 +334,39 @@ export default function McpPage() {
         closable={!copying}
         keyboard={!copying}
         footer={
-          <>
-            <Button disabled={copying} onClick={closeSecret}>
-              使用系统托管，关闭
-            </Button>
-            <Button
-              type="primary"
-              icon={<Copy size={15} />}
-              loading={copying}
-              onClick={() => void copySecret()}
-            >
-              复制并关闭
-            </Button>
-          </>
+          createdRestored ? (
+            <Button onClick={closeSecret}>关闭</Button>
+          ) : (
+            <>
+              <Button disabled={copying} onClick={closeSecret}>
+                使用系统托管，关闭
+              </Button>
+              <Button
+                type="primary"
+                icon={<Copy size={15} />}
+                loading={copying}
+                onClick={() => void copySecret()}
+              >
+                复制并关闭
+              </Button>
+            </>
+          )
         }
       >
-        <div className="mcp-modal-stack">
-          <Alert
-            type="success"
-            showIcon
-            title="已保存到系统凭据库"
-            description="内置客户端配置可直接使用此令牌，无需手动复制。完整令牌仅在此展示一次，使用自定义 HTTP 客户端时请妥善保存。"
-          />
-          <code className="mcp-code mcp-secret">{created?.secret}</code>
-          {secretError && <Alert showIcon type="error" title={secretError} />}
-        </div>
+        {createdRestored ? (
+          <Alert type="warning" showIcon title={restoredTokenNotice} />
+        ) : (
+          <div className="mcp-modal-stack">
+            <Alert
+              type="success"
+              showIcon
+              title="已保存到系统凭据库"
+              description="内置客户端配置可直接使用此令牌，无需手动复制。完整令牌仅在此展示一次，使用自定义 HTTP 客户端时请妥善保存。"
+            />
+            <code className="mcp-code mcp-secret">{created?.secret}</code>
+            {secretError && <Alert showIcon type="error" title={secretError} />}
+          </div>
+        )}
       </Modal>
     </div>
   );

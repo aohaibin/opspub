@@ -6,6 +6,8 @@ import type {
   McpToken,
   McpTokenCreated,
   McpTokenInput,
+  McpTokenScopePreview,
+  McpTokenServerSelection,
   McpToolDefinition,
   McpTokenTest,
 } from "@/types/mcp";
@@ -16,6 +18,8 @@ export const mcpApi = {
   startHttp: (port?: number) => invoke<McpStatus>("start_mcp_http", { port }),
   stopHttp: () => invoke<McpStatus>("stop_mcp_http"),
   listTokens: () => invoke<McpToken[]>("list_mcp_tokens"),
+  previewTokenScope: (input: McpTokenServerSelection) =>
+    invoke<McpTokenScopePreview>("preview_mcp_token_scope", { input }),
   createToken: (input: McpTokenInput) =>
     invoke<McpTokenCreated>("create_mcp_token", { input }),
   revokeToken: (id: number) => invoke<boolean>("revoke_mcp_token", { id }),

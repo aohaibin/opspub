@@ -334,6 +334,7 @@ pub fn run() {
             commands::mcp::start_mcp_http,
             commands::mcp::stop_mcp_http,
             commands::mcp::list_mcp_tokens,
+            commands::mcp::preview_mcp_token_scope,
             commands::mcp::create_mcp_token,
             commands::mcp::revoke_mcp_token,
             commands::mcp::get_mcp_client_config,

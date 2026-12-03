@@ -6,6 +6,7 @@ import type { McpToken } from "@/types/mcp";
 import {
   clientName,
   stateName,
+  tokenScopeLabel,
   tokenState,
   toolScopeLabel,
 } from "@/pages/mcp/shared";
@@ -43,7 +44,7 @@ export function TokenPanel({
       render: (id: number) => <code className="mcp-token-id">{id}</code>,
     },
     {
-      title: "名称 / 授权范围",
+      title: "名称 / 范围记录",
       key: "name",
       width: "31%",
       render: (_, token) => (
@@ -54,7 +55,8 @@ export function TokenPanel({
               color={
                 tokenState(token) === "active"
                   ? "success"
-                  : tokenState(token) === "expired"
+                  : tokenState(token) === "expired" ||
+                      tokenState(token) === "restored_disabled"
                     ? "warning"
                     : "default"
               }
@@ -63,11 +65,11 @@ export function TokenPanel({
             </Tag>
           </div>
           <span className="mcp-caption">
-            {clientName(token.client)} ·{" "}
-            {token.serverScope === "*"
-              ? "全部 SSH 服务器"
-              : token.serverScope.split(",").join("、")}
+            {clientName(token.client)} · {tokenScopeLabel(token)}
           </span>
+          {token.status === "restored_disabled" && (
+            <span className="mcp-caption">请重新签发</span>
+          )}
         </div>
       ),
     },
@@ -151,6 +153,7 @@ export function TokenPanel({
             { value: "active", label: "有效" },
             { value: "expired", label: "已过期" },
             { value: "revoked", label: "已撤销" },
+            { value: "restored_disabled", label: "恢复后失效" },
           ]}
         />
       </div>

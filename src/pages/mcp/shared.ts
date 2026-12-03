@@ -41,19 +41,24 @@ export const clientName = (key: string) =>
 export const tokenState = (token: McpToken) =>
   token.status === "active" &&
   token.expiresAt &&
-  new Date(token.expiresAt.replace(" ", "T")).getTime() <= Date.now()
+  !(new Date(token.expiresAt.replace(" ", "T")).getTime() > Date.now())
     ? "expired"
     : token.status;
 const STATE_NAMES: Record<string, string> = {
+  pending: "签发中",
   active: "有效",
   expired: "已过期",
   revoked: "已撤销",
+  restored_disabled: "恢复后失效",
   configured: "已配置",
   unconfigured: "未注入",
   outdated: "需更新",
   invalid: "配置异常",
 };
 export const stateName = (state: string) => STATE_NAMES[state] ?? state;
+export const restoredTokenNotice = "此令牌在备份恢复后已失效，请重新签发。";
+export const tokenScopeLabel = (token: McpToken) =>
+  token.serverScope || "无范围记录";
 export const toolScopeLabel = (scope: string) =>
   scope === "readonly"
     ? "只读工具"

@@ -19,22 +19,43 @@ export interface McpToken {
   id: number;
   name: string;
   client: string;
+  /** 仅供显示的范围记录，不能用于识别授权资产或证明授权来源。 */
   serverScope: string;
   toolScope: string;
   expiresAt: string | null;
-  status: "active" | "revoked" | string;
+  status: "pending" | "active" | "expired" | "revoked" | "restored_disabled";
   tokenHint: string;
   createdAt: string;
   revokedAt: string | null;
 }
 
-export interface McpTokenInput {
+export type McpTokenServerSelection = {
+  serverScope?: never;
+} & (
+  | { serverIds: [number, ...number[]]; allCurrentSsh?: never }
+  | { serverIds?: never; allCurrentSsh: true }
+);
+
+export interface McpTokenScopeServer {
+  id: number;
+  alias: string;
+  hostname: string;
+  port: number;
+  username: string;
+}
+
+export interface McpTokenScopePreview {
+  scopeConfirmation: string;
+  servers: McpTokenScopeServer[];
+}
+
+export type McpTokenInput = McpTokenServerSelection & {
   name: string;
   client: string;
-  serverScope: string;
+  scopeConfirmation: string;
   toolScope: string;
   expiresAt?: string | null;
-}
+};
 
 export interface McpTokenCreated {
   token: McpToken;

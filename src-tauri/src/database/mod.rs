@@ -8,7 +8,11 @@ pub mod schema;
 mod server_form;
 mod server_import;
 
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use rusqlite::{backup::Backup, Connection, OptionalExtension, TransactionBehavior};
 
@@ -254,58 +258,93 @@ impl Database {
             ));
         }
 
-        let temp_path = self.path.with_extension("restore.tmp");
-        std::fs::write(&temp_path, bytes)?;
-        let result = (|| {
-            let source = Connection::open(&temp_path)?;
-            let integrity: String =
-                source.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-            if integrity != "ok" {
-                return Err(AppError::InvalidInput(format!(
-                    "备份数据库完整性校验失败: {integrity}"
-                )));
-            }
-            schema::migrate(&source)?;
-            let tables = {
-                let mut stmt = source.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")?;
-                let names = stmt
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                names
-            };
-            drop(source);
-
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|e| AppError::Custom(e.to_string()))?;
-            conn.execute(
-                "ATTACH DATABASE ?1 AS backup_db",
-                [&temp_path.to_string_lossy().to_string()],
+        // 每次恢复使用独立的临时文件，避免两个请求在校验和读取之间覆盖同一份快照。
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut snapshot = tempfile::Builder::new()
+            .prefix("restore-")
+            .suffix(".db")
+            .tempfile_in(parent)?;
+        snapshot.write_all(bytes)?;
+        let snapshot = snapshot.into_temp_path();
+        let source = Connection::open(&snapshot)?;
+        let integrity: String = source.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            return Err(AppError::InvalidInput(format!(
+                "备份数据库完整性校验失败: {integrity}"
+            )));
+        }
+        schema::migrate(&source)?;
+        let tables = {
+            let mut stmt = source.prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
             )?;
-            let copy_result = (|| {
-                conn.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
-                for table in tables {
-                    let identifier = table.replace('"', "\"\"");
-                    conn.execute_batch(&format!("DELETE FROM main.\"{identifier}\"; INSERT INTO main.\"{identifier}\" SELECT * FROM backup_db.\"{identifier}\";"))?;
-                }
-                conn.execute_batch(
-                    "DELETE FROM main.sqlite_sequence;
-                     INSERT INTO main.sqlite_sequence SELECT * FROM backup_db.sqlite_sequence;",
-                )?;
-                conn.execute_batch("COMMIT; PRAGMA foreign_keys=ON;")?;
-                Ok::<(), AppError>(())
-            })();
-            if copy_result.is_err() {
-                let _ = conn.execute_batch("ROLLBACK; PRAGMA foreign_keys=ON;");
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            names
+        };
+        drop(source);
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        conn.execute(
+            "ATTACH DATABASE ?1 AS backup_db",
+            [snapshot.to_string_lossy().as_ref()],
+        )?;
+        let copy_result = (|| {
+            // 整表替换时保留快照中的外键关系，避免逐表删除触发级联。
+            conn.pragma_update(None, "foreign_keys", false)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // 凭据槽以数字 ID 命名，旧快照不能倒退序列并把槽分配给新的签发。
+            let token_sequence: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(value), 0) FROM (
+                    SELECT seq AS value FROM main.sqlite_sequence WHERE name = 'mcp_tokens'
+                    UNION ALL SELECT MAX(id) FROM main.mcp_tokens
+                    UNION ALL SELECT seq FROM backup_db.sqlite_sequence WHERE name = 'mcp_tokens'
+                    UNION ALL SELECT MAX(id) FROM backup_db.mcp_tokens
+                    UNION ALL SELECT 0
+                )",
+                [],
+                |row| row.get(0),
+            )?;
+            for table in tables {
+                let identifier = table.replace('"', "\"\"");
+                tx.execute_batch(&format!(
+                    "DELETE FROM main.\"{identifier}\";
+                     INSERT INTO main.\"{identifier}\" SELECT * FROM backup_db.\"{identifier}\";"
+                ))?;
             }
-            let detach_result = conn
-                .execute_batch("DETACH DATABASE backup_db;")
-                .map_err(AppError::from);
-            copy_result.and(detach_result)
+            tx.execute_batch(
+                "DELETE FROM main.sqlite_sequence;
+                 INSERT INTO main.sqlite_sequence SELECT * FROM backup_db.sqlite_sequence
+                 WHERE name <> 'mcp_tokens';
+                 UPDATE main.mcp_token_asset_scopes SET restore_disabled = 1
+                 WHERE restore_disabled = 0;
+                 UPDATE main.mcp_tokens SET status = 'restored_disabled'
+                 WHERE status IN ('active', 'pending');",
+            )?;
+            tx.execute(
+                "INSERT INTO main.sqlite_sequence (name, seq) VALUES ('mcp_tokens', ?1)",
+                [token_sequence],
+            )?;
+            tx.commit()?;
+            Ok::<(), AppError>(())
         })();
-        let _ = std::fs::remove_file(&temp_path);
-        result
+
+        // 事务已提交或回滚，连接清理的错误不能把已成功的恢复报告为失败。
+        if let Err(error) = conn.pragma_update(None, "foreign_keys", true) {
+            log::error!("恢复后无法重新启用 SQLite 外键检查: {error}");
+        }
+        if let Err(error) = conn.execute_batch("DETACH DATABASE backup_db;") {
+            log::error!("恢复后无法分离 SQLite 快照: {error}");
+        }
+        copy_result
     }
 
     // ─── 配置 DAO ────────────────────────────────────

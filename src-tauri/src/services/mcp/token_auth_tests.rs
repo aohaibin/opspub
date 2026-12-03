@@ -397,3 +397,270 @@ fn import_asset_is_hidden_until_mocked_key_save_commits() {
         [existing]
     );
 }
+
+#[test]
+fn restore_disables_snapshot_tokens_and_keeps_their_audit_links() {
+    let (_dir, db, sql) = fixture();
+    let asset = server(&db, "snapshot-asset", None);
+    let active = issue(&db, input(&[asset]));
+    let expired = issue(&db, input(&[asset]));
+    let revoked = issue(&db, input(&[asset]));
+    sql.execute(
+        "UPDATE mcp_tokens SET expires_at = '2000-01-01 00:00:00' WHERE id = ?1",
+        [expired.token.id],
+    )
+    .expect("expire synthetic token");
+    assert!(db.revoke_mcp_token(revoked.token.id).expect("revoke"));
+    let revoked_at = db
+        .get_mcp_token(revoked.token.id)
+        .expect("read")
+        .expect("revocation record")
+        .revoked_at;
+    sql.execute(
+        "INSERT INTO mcp_operation_tasks
+         (id, token_id, source_client, idempotency_key, request_sha256, summary, status,
+          created_at, updated_at, expires_at)
+         VALUES ('snapshot-task', ?1, 'codex', 'fixture', 'fixture', 'fixture', 'queued', 1, 1, 100)",
+        [active.token.id],
+    )
+    .expect("task");
+    sql.execute(
+        "INSERT INTO ai_approvals
+         (id, server_id, server_alias, action, command, requested_at, expires_at)
+         VALUES (1, ?1, 'snapshot-asset', 'fixture', 'fixture', 1, 100)",
+        [asset],
+    )
+    .expect("approval");
+    sql.execute(
+        "INSERT INTO mcp_approval_bindings (approval_id, task_id, token_id, source_client, created_at)
+         VALUES (1, 'snapshot-task', ?1, 'codex', 1)",
+        [active.token.id],
+    )
+    .expect("binding");
+    sql.execute(
+        "INSERT INTO audit_logs (server_alias, command) VALUES ('snapshot-asset', 'fixture-audit')",
+        [],
+    )
+    .expect("audit");
+    db.set_config("restore-fixture", "snapshot")
+        .expect("config");
+    let snapshot = db.export_snapshot().expect("snapshot");
+
+    // 凭据读取开始时令牌仍有效。恢复提交之后，当前授权复核必须拒绝这次请求。
+    assert!(auth(&db, &active).is_ok());
+    db.set_config("restore-fixture", "live").expect("config");
+    let loaded = Cell::new(false);
+    let result = authenticate_http_with_keys(&db, &headers(&active.secret), |id| {
+        assert_eq!(id, active.token.id);
+        db.restore_snapshot(&snapshot)
+            .expect("restore during mock lookup");
+        loaded.set(true);
+        Some(active.secret.clone())
+    });
+    assert!(loaded.get());
+    assert!(matches!(result, Err(StatusCode::UNAUTHORIZED)));
+
+    for snapshot_again in [&snapshot, &db.export_snapshot().expect("disabled snapshot")] {
+        db.restore_snapshot(snapshot_again).expect("repeat restore");
+        for token in [&active, &expired, &revoked] {
+            assert!(matches!(auth(&db, token), Err(StatusCode::UNAUTHORIZED)));
+            assert!(db
+                .read_mcp_asset_scope(token.token.id)
+                .expect("scope")
+                .is_none());
+        }
+    }
+    let mut expected = serde_json::to_value(&active.token).expect("metadata");
+    expected["status"] = serde_json::json!("restored_disabled");
+    let restored = db
+        .get_mcp_token(active.token.id)
+        .expect("read")
+        .expect("restored");
+    assert_eq!(serde_json::to_value(restored).expect("metadata"), expected);
+    let expired = db
+        .get_mcp_token(expired.token.id)
+        .expect("read")
+        .expect("expired");
+    assert_eq!(expired.expires_at.as_deref(), Some("2000-01-01 00:00:00"));
+    assert_eq!(expired.status, "restored_disabled");
+    let revoked = db
+        .get_mcp_token(revoked.token.id)
+        .expect("read")
+        .expect("revoked");
+    assert_eq!(revoked.status, "revoked");
+    assert_eq!(revoked.revoked_at, revoked_at);
+    assert_eq!(
+        db.get_config("restore-fixture").expect("config").as_deref(),
+        Some("snapshot")
+    );
+
+    let links: (i64, i64, String, i64, i64, String) = sql
+        .query_row(
+            "SELECT task.token_id, approval.id, scope.source, scope.restore_disabled,
+                    grant_row.asset_generation, audit.command
+             FROM mcp_approval_bindings AS binding
+             JOIN mcp_tokens AS token ON token.id = binding.token_id
+             JOIN mcp_operation_tasks AS task ON task.id = binding.task_id AND task.token_id = token.id
+             JOIN ai_approvals AS approval ON approval.id = binding.approval_id
+             JOIN mcp_token_asset_scopes AS scope ON scope.token_id = token.id
+             JOIN mcp_token_asset_grants AS grant_row ON grant_row.token_id = token.id
+             JOIN audit_logs AS audit ON audit.server_alias = approval.server_alias
+             WHERE grant_row.server_id = ?1",
+            [asset],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        )
+        .expect("restored task, approval, scope, grant and audit");
+    assert_eq!(
+        links,
+        (
+            active.token.id,
+            1,
+            "confirmed".into(),
+            1,
+            1,
+            "fixture-audit".into()
+        )
+    );
+    let (disabled, violations): (i64, i64) = sql
+        .query_row(
+            "SELECT (SELECT count(*) FROM mcp_token_asset_scopes WHERE restore_disabled = 1),
+                    (SELECT count(*) FROM pragma_foreign_key_check)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("restored disabled records and foreign keys");
+    assert_eq!((disabled, violations), (3, 0));
+}
+
+#[test]
+fn restore_cancels_pending_issuance_and_keeps_post_restore_credentials_disjoint() {
+    let (_dir, db, sql) = fixture();
+    let asset = server(&db, "snapshot-asset", None);
+    let older = db.export_snapshot().expect("snapshot before any issuance");
+    let keys = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let pending = std::cell::RefCell::new(None);
+    let replacement = std::cell::RefCell::new(None);
+    let cleanup = Cell::new(None);
+    let failure = create_token_with_keys(
+        &db,
+        input(&[asset]),
+        |id, key| {
+            keys.borrow_mut().insert(id, key.to_owned());
+            pending.replace(Some((id, key.to_owned())));
+            let pending_snapshot = db.export_snapshot()?;
+            db.restore_snapshot(&pending_snapshot)?;
+            let token = db.get_mcp_token(id)?.expect("restored pending metadata");
+            assert_eq!(token.status, "restored_disabled");
+            let disabled: i64 = sql.query_row(
+                "SELECT restore_disabled FROM mcp_token_asset_scopes WHERE token_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(disabled, 1);
+            db.restore_snapshot(&older)?;
+            assert!(db.get_mcp_token(id)?.is_none());
+            let new_token = create_token_with_keys(
+                &db,
+                input(&[asset]),
+                |new_id, new_key| {
+                    assert!(keys
+                        .borrow_mut()
+                        .insert(new_id, new_key.to_owned())
+                        .is_none());
+                    Ok(())
+                },
+                |_| panic!("unexpected replacement cleanup"),
+            )?;
+            replacement.replace(Some(new_token));
+            Ok(())
+        },
+        // 模拟凭据删除失败，旧槽仍保留原密钥。
+        |id| cleanup.set(Some(id)),
+    );
+    assert!(failure.is_err());
+    let (old_id, old_key) = pending.into_inner().expect("reserved token");
+    let replacement = replacement.into_inner().expect("replacement");
+    assert_eq!(cleanup.get(), Some(old_id));
+    assert!(replacement.token.id > old_id);
+    let authenticate =
+        |key| authenticate_http_with_keys(&db, &headers(key), |id| keys.borrow().get(&id).cloned());
+    assert!(authenticate(&replacement.secret).is_ok());
+    assert!(matches!(
+        authenticate(&old_key),
+        Err(StatusCode::UNAUTHORIZED)
+    ));
+
+    // 第二次恢复删除新令牌行后，也不能回收其凭据槽。
+    db.restore_snapshot(&older).expect("second restore");
+    assert!(matches!(
+        authenticate(&replacement.secret),
+        Err(StatusCode::UNAUTHORIZED)
+    ));
+    assert!(issue(&db, input(&[asset])).token.id > replacement.token.id);
+}
+
+#[test]
+fn restore_rolls_back_workspace_and_authorization_when_token_invalidation_fails() {
+    let (_source_dir, source, _source_sql) = fixture();
+    let backup_asset = server(&source, "snapshot-asset", None);
+    let backup_token = issue(&source, input(&[backup_asset]));
+    source
+        .set_config("restore-fixture", "snapshot")
+        .expect("config");
+    let snapshot = source.export_snapshot().expect("snapshot");
+
+    let (_dir, db, sql) = fixture();
+    let asset = server(&db, "live-asset", None);
+    let live = issue(&db, input(&[asset]));
+    let removed = issue(&db, input(&[asset]));
+    sql.execute("DELETE FROM mcp_tokens WHERE id = ?1", [removed.token.id])
+        .expect("delete unused fixture token");
+    db.set_config("restore-fixture", "live").expect("config");
+    sql.execute_batch(
+        "CREATE TRIGGER fixture_stop_restore BEFORE UPDATE OF status ON mcp_tokens
+         WHEN NEW.status = 'restored_disabled'
+           AND (SELECT value FROM app_config WHERE key = 'restore-fixture') = 'snapshot'
+           AND (SELECT restore_disabled FROM mcp_token_asset_scopes WHERE token_id = NEW.id) = 1
+         BEGIN SELECT RAISE(ABORT, 'fixture stop after snapshot copy'); END;",
+    )
+    .expect("inject late write failure");
+
+    let error = db
+        .restore_snapshot(&snapshot)
+        .expect_err("restore must roll back");
+    assert!(error
+        .to_string()
+        .contains("fixture stop after snapshot copy"));
+    assert_eq!(
+        db.get_config("restore-fixture").expect("config").as_deref(),
+        Some("live")
+    );
+    let auth_live = auth(&db, &live).expect("original authorization");
+    assert_eq!(auth_live.authorized_asset_ids, [asset]);
+    assert_eq!(auth_live.display_server_scope, "live-asset");
+    assert!(matches!(
+        auth(&db, &backup_token),
+        Err(StatusCode::UNAUTHORIZED)
+    ));
+    let sequence: i64 = sql
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'mcp_tokens'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("live sequence");
+    assert_eq!(sequence, removed.token.id);
+
+    sql.execute_batch("DROP TRIGGER fixture_stop_restore")
+        .expect("remove fault");
+    db.restore_snapshot(&snapshot).expect("retry restore");
+    assert_eq!(
+        db.get_config("restore-fixture").expect("config").as_deref(),
+        Some("snapshot")
+    );
+    assert!(matches!(
+        auth(&db, &backup_token),
+        Err(StatusCode::UNAUTHORIZED)
+    ));
+    assert!(issue(&db, input(&[backup_asset])).token.id > removed.token.id);
+}

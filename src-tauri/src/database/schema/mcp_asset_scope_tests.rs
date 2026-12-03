@@ -444,3 +444,70 @@ fn confirmed_storage_keeps_generation_and_restore_disable_separate() {
     assert_integrity(&conn);
     println!("confirmed: 1 exact grant, old/current generations 1/2, restore flag independent, 0 grants after same-name replacement");
 }
+
+#[test]
+fn restore_disables_legacy_tokens_after_snapshot_migration() {
+    use crate::database::Database;
+
+    let dir = tempfile::tempdir().expect("isolated snapshots");
+    let live_path = dir.path().join("live.db");
+    let db = Database::init(live_path.to_str().expect("live path")).expect("live database");
+    let live = Connection::open(live_path).expect("read live database");
+    for (version, capture) in [(17, true), (25, true), (25, false)] {
+        let path = dir.path().join(format!("v{version}-{capture}.db"));
+        let source = Connection::open(&path).expect("historical database");
+        let token_id = if version == 17 {
+            build_v17_fixture(&source).expect("v17 schema");
+            insert_asset(&source, "original,ssh", "ssh");
+            insert_legacy_record(&source, "*", "readonly")
+        } else {
+            build_intermediate(&source, version, capture)
+        };
+        let source_text = legacy_text(&source, token_id);
+        drop(source);
+        let snapshot = std::fs::read(&path).expect("pre-migration snapshot");
+
+        db.restore_snapshot(&snapshot)
+            .expect("restore historical snapshot");
+        assert_eq!(get_version(&live).expect("version"), SCHEMA_VERSION);
+        let token = db
+            .get_mcp_token(token_id)
+            .expect("read")
+            .expect("legacy metadata");
+        assert_eq!(
+            (token.id, token.name.as_str(), token.token_hint.as_str()),
+            (token_id, "synthetic", "fixture-only")
+        );
+        assert_eq!(token.status, "restored_disabled");
+        if version == 25 {
+            assert_eq!(legacy_text(&live, token_id), source_text);
+        }
+        assert!(db
+            .read_mcp_http_authorization(token_id)
+            .expect("authorization")
+            .is_none());
+        let restore_disabled: Option<i64> = live
+            .query_row(
+                "SELECT restore_disabled FROM mcp_token_asset_scopes WHERE token_id = ?1",
+                [token_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("flag");
+        if capture {
+            assert_eq!(restore_disabled, Some(1));
+            assert_eq!(
+                scope_source(&live, token_id).as_deref(),
+                Some("legacy_v17_snapshot")
+            );
+            assert_eq!(grants(&live, token_id), [(1, 1)]);
+        } else {
+            assert_eq!(restore_disabled, None);
+            assert!(grants(&live, token_id).is_empty());
+        }
+        assert_integrity(&live);
+        let original = Connection::open(&path).expect("reopen original");
+        assert_eq!(get_version(&original).expect("source version"), version);
+        assert_eq!(legacy_text(&original, token_id), source_text);
+    }
+}

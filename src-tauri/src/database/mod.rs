@@ -883,12 +883,13 @@ impl Database {
         credentials_ref: &str,
         tls_config: &str,
     ) -> Result<bool, AppError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let affected = conn.execute(
+        let tx = conn.transaction()?;
+        let affected = tx.execute(
             "UPDATE database_connections SET name=?1, server_id=?2, engine=?3, host=?4,
              port=?5, username=?6, database_name=?7, db_index=?8, is_prod_protect=?9,
              prod_databases=?10, prod_db_list=?11, ssh_tunnel=?12, ai_tier=?13,
@@ -920,6 +921,7 @@ impl Database {
                 id
             ],
         )?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 

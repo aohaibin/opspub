@@ -1,4 +1,8 @@
 mod filesystem;
+#[cfg(windows)]
+pub(super) use filesystem::StoreDirectory as PinnedNtfsDirectory;
+#[cfg(unix)]
+pub(super) use filesystem::open_directory as pin_unix_directory;
 mod selection;
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use crate::database::Database;
+use crate::services::database_connection::MinioBrowses;
 use crate::services::mcp::McpServerManager;
 use crate::services::sftp::SftpManager;
 use crate::services::terminal::TerminalManager;
@@ -9,6 +10,7 @@ use ai_profile::client::Verifier;
 /// 应用全局状态，通过 tauri::State 注入到 Command 中
 pub struct AppState {
     pub db: Database,
+    pub minio_browses: MinioBrowses,
     pub terminals: TerminalManager,
     pub sftps: SftpManager,
     pub mcp: McpServerManager,
@@ -20,6 +22,7 @@ impl AppState {
     pub fn new(db: Database, verifier: Verifier) -> Self {
         Self {
             db,
+            minio_browses: MinioBrowses::default(),
             terminals: TerminalManager::default(),
             sftps: SftpManager::default(),
             mcp: McpServerManager::default(),

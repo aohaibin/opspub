@@ -12,6 +12,7 @@ export const CONNECTION_ENGINES = [
   { value: "opensearch", label: "OpenSearch", category: "search", port: 9200, user: "admin" },
   { value: "redis", label: "Redis", category: "key-value", port: 6379, user: "" },
   { value: "mongodb", label: "MongoDB", category: "document", port: 27017, user: "" },
+  { value: "minio", label: "MinIO", category: "object-storage", port: 9000, user: "minioadmin" },
 ] as const satisfies readonly {
   value: DatabaseEngine; label: string; category: ResourceCategory; port: number; user: string;
 }[];
@@ -28,6 +29,7 @@ export interface ConnectionFields {
   databaseName?: string;
   dbIndex?: number;
   password?: string;
+  minioTlsEnabled?: boolean;
   isProdProtect?: boolean;
   prodDatabases?: string;
   prodDbList?: string;
@@ -58,12 +60,13 @@ export function connectionDefaults(engine: string, serverId?: number): Partial<C
   return {
     category: option.category,
     engine: option.value,
-    serverId: local ? 0 : serverId,
+    serverId: local ? 0 : serverId ?? (option.value === "minio" ? 0 : undefined),
     host: local ? undefined : "127.0.0.1",
     port: option.port,
     username: option.user,
     dbIndex: 0,
-    sshTunnel: !local && option.category !== "key-value",
+    ...(option.value === "minio" ? { minioTlsEnabled: true } : {}),
+    sshTunnel: !local && option.category !== "key-value" && (option.value !== "minio" || Boolean(serverId)),
   };
 }
 
@@ -80,6 +83,7 @@ export function connectionEditFields(saved: DatabaseConnection): ConnectionField
     port: saved.port,
     username: saved.username,
     databaseName: saved.databaseName,
+    ...(option?.value === "minio" ? { minioTlsEnabled: minioUsesTls(saved.tlsConfig) } : {}),
     dbIndex: saved.dbIndex,
     isProdProtect: saved.isProdProtect,
     prodDatabases: saved.prodDatabases,
@@ -91,7 +95,7 @@ export function connectionEditFields(saved: DatabaseConnection): ConnectionField
 
 export function connectionInput(
   fields: ConnectionFields,
-  saved?: Pick<DatabaseConnection, "isProdProtect" | "prodDatabases" | "prodDbList">,
+  saved?: Pick<DatabaseConnection, "isProdProtect" | "prodDatabases" | "prodDbList" | "tlsConfig">,
 ): Omit<DatabaseConnectionInput, "connectionId"> {
   const engine = engineOption(fields.engine)?.value ?? fields.engine;
   const local = engine === "sqlite";
@@ -106,6 +110,8 @@ export function connectionInput(
     databaseName: !local && !redis ? fields.databaseName?.trim() : undefined,
     dbIndex: redis ? fields.dbIndex ?? 0 : undefined,
     password: !local ? fields.password || undefined : undefined,
+    ...(engine === "minio" && fields.minioTlsEnabled !== minioUsesTls(saved?.tlsConfig)
+      ? { minioTlsEnabled: fields.minioTlsEnabled } : {}),
     isProdProtect: fields.isProdProtect ?? saved?.isProdProtect ?? false,
     // validateFields 只返回注册字段。未显示的列表沿用旧值，显式清空仍传空串。
     prodDatabases: (!local && !redis ? fields.prodDatabases : undefined) ?? saved?.prodDatabases,
@@ -113,6 +119,14 @@ export function connectionInput(
     sshTunnel: !local && Boolean(fields.sshTunnel),
     aiTier: fields.aiTier || "default",
   };
+}
+
+function minioUsesTls(config: string | undefined): boolean {
+  try {
+    return JSON.parse(config || "{}")?.enabled !== false;
+  } catch {
+    return true;
+  }
 }
 
 export function tlsLabel(config: DatabaseConnection["tlsConfig"] | undefined) {
@@ -197,7 +211,7 @@ export function matchesSavedTarget(input: Omit<DatabaseConnectionInput, "connect
   return input.serverId === saved.serverId && input.host === saved.host && input.port === saved.port
     && Boolean(input.sshTunnel) === saved.sshTunnel
     && (input.username ?? "") === saved.username && (input.databaseName ?? "") === saved.databaseName
-    && (input.dbIndex ?? 0) === saved.dbIndex;
+    && (input.dbIndex ?? 0) === saved.dbIndex && input.minioTlsEnabled === undefined;
 }
 
 export type ConnectionFilter = "all" | "favorite" | "recent" | "production";

@@ -40,7 +40,7 @@ function editForm(saved, fields) {
 test("all existing engines have a category and the correct connection defaults", () => {
   assert.deepEqual(Object.fromEntries(CONNECTION_ENGINES.map(({ value, port }) => [value, port])), {
     mysql: 3306, mariadb: 3306, postgresql: 5432, sqlite: 0, oracle: 1521,
-    elasticsearch: 9200, opensearch: 9200,
+    elasticsearch: 9200, opensearch: 9200, minio: 9000,
     sqlserver: 1433, clickhouse: 8123, redis: 6379, mongodb: 27017,
   });
   assert.equal(connectionDefaults("mssql", 12).engine, "sqlserver");

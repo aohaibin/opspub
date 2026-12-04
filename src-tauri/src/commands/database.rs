@@ -1,4 +1,5 @@
-use tauri::Manager;
+use tauri::{Manager, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::error::CommandError;
 use crate::models::{
@@ -7,7 +8,10 @@ use crate::models::{
     MongoCollectionItem, RedisKeyDetail, RedisKeyItem, RedisKeyPage, RedisScanPosition,
     SearchIndexItem, SearchPage,
 };
-use crate::services::database_connection::DatabaseConnectionService;
+use crate::services::database_connection::{
+    DatabaseConnectionService, MinioBucket, MinioDownloadResult, MinioDownloadTarget, MinioObjectMetadata,
+    MinioObjectPage,
+};
 use crate::state::AppState;
 
 fn database_task_error(error: impl std::fmt::Display) -> CommandError {
@@ -320,6 +324,117 @@ pub async fn search_documents(
         let state = app.state::<AppState>();
         DatabaseConnectionService::search_documents(&state.db, connection_id, &index, &query, from, size)
             .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn list_minio_buckets(
+    app: tauri::AppHandle,
+    connection_id: i64,
+) -> Result<Vec<MinioBucket>, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::list_minio_buckets(&state.db, connection_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn list_minio_objects(
+    window: WebviewWindow,
+    connection_id: i64,
+    bucket: String,
+    prefix: Option<String>,
+    cursor: Option<uuid::Uuid>,
+    limit: Option<u16>,
+) -> Result<MinioObjectPage, CommandError> {
+    let owner = window.label().to_owned();
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::list_minio_objects(
+            &state.db,
+            &state.minio_browses,
+            &owner,
+            connection_id,
+            &bucket,
+            prefix.as_deref().unwrap_or_default(),
+            cursor,
+            limit.unwrap_or(100),
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn get_minio_object_metadata(
+    app: tauri::AppHandle,
+    connection_id: i64,
+    bucket: String,
+    key: String,
+) -> Result<MinioObjectMetadata, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::minio_object_metadata(&state.db, connection_id, &bucket, &key)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn download_minio_object(
+    window: WebviewWindow,
+    connection_id: i64,
+    bucket: String,
+    key: String,
+) -> Result<Option<MinioDownloadResult>, CommandError> {
+    let app = window.app_handle().clone();
+    let confirmed = DatabaseConnectionService::prepare_minio_download(
+        &app.state::<AppState>().db, connection_id, &bucket, &key,
+    )
+        .map_err(CommandError::from)?;
+
+    let (send, receive) = tokio::sync::oneshot::channel();
+    // 使用固定建议名，避免远端对象键影响本地文件路径。
+    let dialog = app.dialog().file().set_title("保存 MinIO 对象").set_file_name("minio-object.bin");
+    #[cfg(any(windows, target_os = "macos"))]
+    let dialog = dialog.set_parent(&window);
+    dialog.save_file(move |selected| {
+        let target = selected
+            .map(|selected| {
+                let path = selected.into_path().map_err(|_| {
+                    crate::error::AppError::InvalidInput("请选择本地下载文件".into())
+                })?;
+                MinioDownloadTarget::bind(&path)
+            })
+            .transpose();
+        let _ = send.send(target);
+    });
+    let Some(destination) = receive
+        .await
+        .map_err(database_task_error)?
+        .map_err(CommandError::from)?
+    else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::download_minio_object(
+            &state.db,
+            &confirmed,
+            &bucket,
+            &key,
+            &destination,
+        )
+        .map(Some)
+        .map_err(CommandError::from)
     })
     .await
     .map_err(database_task_error)?

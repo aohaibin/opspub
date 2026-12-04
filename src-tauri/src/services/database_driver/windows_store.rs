@@ -21,7 +21,7 @@ use windows::{
     },
 };
 
-pub(in super::super) struct StoreDirectory {
+pub(in crate::services) struct StoreDirectory {
     // 保留根目录及父目录的句柄，禁止重命名和删除目录。
     _ancestors: Vec<File>,
     directory: File,
@@ -29,6 +29,29 @@ pub(in super::super) struct StoreDirectory {
 }
 
 impl StoreDirectory {
+    pub(in crate::services) fn pin_existing(path: &Path) -> Result<Self, DriverError> {
+        let (directory, ancestors) = windows_impl::open_hierarchy(path, true)?;
+        require_ntfs(&directory)?;
+        let path = windows_impl::path_from_handle(&directory)?;
+        Ok(Self { _ancestors: ancestors, directory, path })
+    }
+
+    pub(in crate::services) fn publish_minio_download<T, E>(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut File) -> Result<T, E>,
+    ) -> Result<Result<T, E>, DriverError> {
+        let mut staged = self.stage()?;
+        let result = match write(&mut staged.file) {
+            Ok(result) => result,
+            Err(error) => return Ok(Err(error)),
+        };
+        // 暂存文件已在目标目录内。NT 同目录重命名使用叶文件名和空 RootDirectory。
+        staged.rename_with_root(name, false, HANDLE::default())?;
+        staged.keep();
+        Ok(Ok(result))
+    }
+
     pub(in super::super) fn open(
         app_data: &Path,
         name: &str,
@@ -127,13 +150,17 @@ pub(in super::super) struct StagedFile<'a> {
 
 impl StagedFile<'_> {
     pub(in super::super) fn rename(&self, name: &str, replace: bool) -> Result<(), DriverError> {
+        self.rename_with_root(name, replace, HANDLE(self.directory.directory.as_raw_handle()))
+    }
+
+    fn rename_with_root(&self, name: &str, replace: bool, root: HANDLE) -> Result<(), DriverError> {
         self.file.sync_all()?;
         single_link_identity(&self.file)?;
         let name: Vec<_> = std::ffi::OsStr::new(name)
             .encode_wide()
             .chain(Some(0))
             .collect();
-        // 使用目录句柄和叶文件名提交，避免重命名重新解析存储根。
+        // 使用叶文件名提交，避免重命名重新解析存储根。
         // 结构体数组保证可变长 UTF-16 文件名缓冲区的对齐。
         let name_offset = offset_of!(FILE_RENAME_INFORMATION, FileName);
         let name_bytes = name.len() * size_of::<u16>();
@@ -143,7 +170,7 @@ impl StagedFile<'_> {
             allocation.div_ceil(size_of::<FILE_RENAME_INFORMATION>())
         ];
         info[0].Anonymous.ReplaceIfExists = replace;
-        info[0].RootDirectory = HANDLE(self.directory.directory.as_raw_handle());
+        info[0].RootDirectory = root;
         info[0].FileNameLength = (name_bytes - size_of::<u16>()) as u32;
         // SAFETY: 数组起始地址对齐，可变字段尺寸在分配范围内，文件句柄在调用期间有效。
         unsafe {

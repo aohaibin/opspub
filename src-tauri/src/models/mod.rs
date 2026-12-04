@@ -859,6 +859,15 @@ impl ResourceCapabilities {
                 export: true,
                 ..Self::default()
             },
+            "minio" => Self {
+                test_connection: true,
+                list_namespaces: true,
+                list_objects: true,
+                inspect_object: true,
+                execute_read: true,
+                export: true,
+                ..Self::default()
+            },
             "mongo" | "mongodb" => Self {
                 test_connection: true,
                 list_namespaces: true,
@@ -890,6 +899,8 @@ pub struct DatabaseConnectionInput {
     pub db_index: i32,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
+    pub minio_tls_enabled: Option<bool>,
     #[serde(default)]
     pub is_prod_protect: bool,
     #[serde(default)]

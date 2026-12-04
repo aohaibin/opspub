@@ -13,6 +13,7 @@ const categories = [
   { label: "键值数据库", value: "key-value" },
   { label: "文档数据库", value: "document" },
   { label: "搜索引擎", value: "search" },
+  { label: "对象存储", value: "object-storage" },
 ];
 const aiTiers = [
   { label: "跟随服务器档位（默认）", value: "default" },
@@ -38,14 +39,17 @@ export default function ConnectionDialog({ editing, preset, defaultServerId, ser
   const engine = Form.useWatch("engine", form) ?? initial.engine;
   const local = engine === "sqlite";
   const redis = engine === "redis";
+  const minio = engine === "minio";
+  const serverId = Form.useWatch("serverId", form) ?? initial.serverId;
   const knownEngine = engineOption(engine ?? "");
   const [busy, setBusy] = useState<"test" | "save" | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; ok: boolean } | null>(null);
   const operation = useRef(false);
   const saveAttempt = useRef<{ id: string; payload: string } | null>(null);
   const serverOptions = local ? [{ label: "本机 / 本地文件", value: 0 }] : [
+    ...(minio ? [{ label: "本机 / 直连", value: 0 }] : []),
     ...servers.map(({ id, alias, hostname, port }) => ({ label: `${alias} · ${hostname}:${port}`, value: id })),
-    ...(editing && !servers.some(({ id }) => id === editing.serverId)
+    ...(editing && !(minio && editing.serverId === 0) && !servers.some(({ id }) => id === editing.serverId)
       ? [{ label: editing.serverId === 0 ? "本机" : `服务器 #${editing.serverId}（不可用）`, value: editing.serverId }]
       : []),
   ];
@@ -57,6 +61,7 @@ export default function ConnectionDialog({ editing, preset, defaultServerId, ser
       prodDatabases: undefined,
       prodDbList: undefined,
       password: undefined,
+      minioTlsEnabled: next === "minio" ? true : undefined,
       ...connectionDefaults(next, form.getFieldValue("serverId") || defaultServerId),
     });
     setFeedback(null);
@@ -149,7 +154,8 @@ export default function ConnectionDialog({ editing, preset, defaultServerId, ser
             </Form.Item>
           </div>
           <Form.Item name="serverId" label="归属" rules={local ? [] : [{ required: true, message: "请选择归属服务器" }]}>
-            <Select disabled={local || Boolean(editing)} options={serverOptions} />
+            <Select disabled={local || Boolean(editing)} options={serverOptions}
+              onChange={(id) => { if (minio && id === 0) form.setFieldValue("sshTunnel", false); }} />
           </Form.Item>
           {local ? (
             <div className="flex items-start gap-2">
@@ -175,21 +181,27 @@ export default function ConnectionDialog({ editing, preset, defaultServerId, ser
                     <InputNumber className="w-full" min={0} precision={0} />
                   </Form.Item>
                 ) : (
-                  <Form.Item name="username" label="用户名"><Input autoComplete="off" /></Form.Item>
+                  <Form.Item name="username" label={minio ? "Access Key" : "用户名"}><Input autoComplete="off" /></Form.Item>
                 )}
-                <Form.Item name="password" label="密码" extra={editing ? "留空沿用已保存的密码" : undefined}>
+                <Form.Item name="password" label={minio ? "Secret Key" : "密码"} extra={editing ? "留空沿用已保存的凭据" : undefined}>
                   <Input.Password autoComplete="new-password" />
                 </Form.Item>
               </div>
               {!redis && (
-                <Form.Item name="databaseName" label={engine === "oracle" ? "服务名" : "数据库名"}
+                <Form.Item name="databaseName" label={minio ? "S3 区域" : engine === "oracle" ? "服务名" : "数据库名"}
                   rules={engine === "oracle" ? [{ required: true, whitespace: true, message: "请输入 Oracle 服务名" }] : []}>
-                  <Input placeholder={engine === "oracle" ? "ORCLPDB1" : engine === "mongodb" ? "admin" : undefined} />
+                  <Input placeholder={minio ? "us-east-1" : engine === "oracle" ? "ORCLPDB1" : engine === "mongodb" ? "admin" : undefined} />
                 </Form.Item>
               )}
               <div className="grid grid-cols-2 gap-x-3">
-                <Form.Item name="sshTunnel" label="SSH 隧道" valuePropName="checked"><Switch /></Form.Item>
-                <Form.Item label="TLS"><span className="text-xs text-[var(--text-secondary)]">{tlsLabel(editing?.tlsConfig)}</span></Form.Item>
+                <Form.Item name="sshTunnel" label="SSH 隧道" valuePropName="checked"><Switch disabled={minio && serverId === 0} /></Form.Item>
+                {minio ? (
+                  <Form.Item name="minioTlsEnabled" label="协议">
+                    <Select options={[{ label: "HTTPS", value: true }, { label: "HTTP", value: false }]} />
+                  </Form.Item>
+                ) : (
+                  <Form.Item label="TLS"><span className="text-xs text-[var(--text-secondary)]">{tlsLabel(editing?.tlsConfig)}</span></Form.Item>
+                )}
               </div>
             </>
           )}

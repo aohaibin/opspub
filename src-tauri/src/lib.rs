@@ -324,6 +324,10 @@ pub fn run() {
             commands::database::list_search_indices,
             commands::database::get_search_mapping,
             commands::database::search_documents,
+            commands::database::list_minio_buckets,
+            commands::database::list_minio_objects,
+            commands::database::get_minio_object_metadata,
+            commands::database::download_minio_object,
             commands::database::list_mongo_collections,
             commands::database::query_mongo_collection,
             // 审核日志模块

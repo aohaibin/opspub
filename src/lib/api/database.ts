@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type DatabaseEngine = "sqlite" | "mysql" | "mariadb" | "postgresql" | "oracle" | "sqlserver" | "redis" | "mongodb" | "elasticsearch" | "opensearch" | "clickhouse";
+export type DatabaseEngine = "sqlite" | "mysql" | "mariadb" | "postgresql" | "oracle" | "sqlserver" | "redis" | "mongodb" | "elasticsearch" | "opensearch" | "clickhouse" | "minio";
 
 export type ResourceCategory = "sql" | "key-value" | "document" | "search" | "message-queue" | "object-storage";
 export type ConnectionMode = "native" | "remote-cli" | "agent";
@@ -53,6 +53,7 @@ export interface DatabaseConnectionInput {
   databaseName?: string;
   dbIndex?: number;
   password?: string;
+  minioTlsEnabled?: boolean;
   isProdProtect?: boolean;
   prodDatabases?: string;
   prodDbList?: string;
@@ -120,6 +121,38 @@ export interface SearchPage {
   from: number;
   size: number;
   hasMore: boolean;
+}
+
+export interface MinioBucket {
+  name: string;
+  creationDate: string | null;
+}
+
+export interface MinioObject {
+  key: string;
+  lastModified: string | null;
+  etag: string | null;
+  size: number;
+}
+
+export interface MinioObjectPage {
+  bucket: string;
+  items: MinioObject[];
+  nextCursor: string | null;
+  truncated: boolean;
+}
+
+export interface MinioObjectMetadata {
+  bucket: string;
+  key: string;
+  contentLength: number;
+  contentType: string | null;
+  etag: string | null;
+  lastModified: string | null;
+}
+
+export interface MinioDownloadResult {
+  bytesWritten: number;
 }
 
 export interface DatabaseTableItem {
@@ -207,4 +240,12 @@ export const databaseApi = {
     invoke<Record<string, unknown>>("get_search_mapping", { connectionId, index }),
   searchDocuments: (connectionId: number, index: string, query: string, from: number, size: number) =>
     invoke<SearchPage>("search_documents", { connectionId, index, query, from, size }),
+  minioBuckets: (connectionId: number) =>
+    invoke<MinioBucket[]>("list_minio_buckets", { connectionId }),
+  minioObjects: (connectionId: number, bucket: string, cursor: string | null, limit = 100, prefix = "") =>
+    invoke<MinioObjectPage>("list_minio_objects", { connectionId, bucket, cursor, limit, prefix }),
+  minioObjectMetadata: (connectionId: number, bucket: string, key: string) =>
+    invoke<MinioObjectMetadata>("get_minio_object_metadata", { connectionId, bucket, key }),
+  downloadMinioObject: (connectionId: number, bucket: string, key: string) =>
+    invoke<MinioDownloadResult | null>("download_minio_object", { connectionId, bucket, key }),
 };

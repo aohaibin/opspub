@@ -88,7 +88,7 @@ fn open_at(directory: &rustix::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<Fi
 }
 
 #[cfg(unix)]
-fn open_directory(path: &Path) -> Result<rustix::fd::OwnedFd, DriverError> {
+pub(in crate::services) fn open_directory(path: &Path) -> Result<rustix::fd::OwnedFd, DriverError> {
     use rustix::fs::{open, openat, Mode, OFlags};
     use std::path::Component;
 
@@ -121,7 +121,7 @@ fn unix_open_error(error: rustix::io::Errno) -> DriverError {
 #[path = "windows_store.rs"]
 mod windows_store;
 #[cfg(windows)]
-pub(super) use windows_store::StoreDirectory;
+pub(in crate::services) use windows_store::StoreDirectory;
 
 #[cfg(windows)]
 pub(super) use windows_impl::{normalized_directory, single_link_identity};

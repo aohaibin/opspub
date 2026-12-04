@@ -28,9 +28,14 @@ use crate::services::resource_connection::{
 };
 use crate::services::server::ServerService;
 
+mod minio_browser;
 mod redis_browser;
 mod search_browser;
 
+pub use minio_browser::{
+    MinioBrowses, MinioBucket, MinioDownloadResult, MinioDownloadTarget, MinioObjectMetadata,
+    MinioObjectPage,
+};
 pub use crate::models::{SearchIndexItem, SearchPage};
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -108,7 +113,7 @@ impl DatabaseConnectionService {
             &capabilities_json,
             &record.driver,
             &record.namespace,
-            "{}",
+            &record.tls_config,
             request_id,
             |id| {
                 if password.is_some() {
@@ -152,7 +157,9 @@ impl DatabaseConnectionService {
             .map_err(|_| AppError::Custom("数据库连接写入锁不可用".into()))?;
         let mut record = input_to_record(&input)?;
         let current = lookup_connection(db, id)?;
-        record.tls_config.clone_from(&current.tls_config);
+        if record.engine != "minio" || input.minio_tls_enabled.is_none() {
+            record.tls_config.clone_from(&current.tls_config);
+        }
         ResourceParams::from_connection(&record).map_err(legacy_config_error)?;
         if normalize_engine(&current.engine) == record.engine {
             record.capabilities = effective_capabilities(&current)?;
@@ -197,7 +204,7 @@ impl DatabaseConnectionService {
             &record.driver,
             &record.namespace,
             new_account.as_deref().unwrap_or(&reference.account),
-            &current.tls_config,
+            &record.tls_config,
         );
         let result = updated.and_then(|record| {
             record.ok_or_else(|| {
@@ -244,7 +251,16 @@ impl DatabaseConnectionService {
             .map(|id| lookup_connection(db, id))
             .transpose()?;
         if let Some(saved) = &saved {
-            record.tls_config.clone_from(&saved.tls_config);
+            if record.engine != "minio" || input.minio_tls_enabled.is_none() {
+                record.tls_config.clone_from(&saved.tls_config);
+            }
+            if (record.engine == "minio" || normalize_engine(&saved.engine) == "minio")
+                && input.password.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(AppError::ResourceInvalidConfig(
+                    "请使用已保存连接测试 MinIO，或为草稿输入独立凭据".into(),
+                ));
+            }
             ResourceParams::from_connection(&record).map_err(legacy_config_error)?;
         }
         let password = match input.password.filter(|value| !value.is_empty()) {
@@ -932,6 +948,68 @@ impl DatabaseConnectionService {
         search_browser::search(&connection, password.as_deref(), db, index, query, from, size)
     }
 
+    pub fn list_minio_buckets(db: &Database, id: i64) -> Result<Vec<MinioBucket>, AppError> {
+        let connection = minio_connection(db, id, "列出 Bucket", |capabilities| capabilities.list_namespaces)?;
+        let secret = get_password(db, &connection)?;
+        minio_browser::list_buckets(&connection, secret.as_deref(), db)
+    }
+
+    pub fn list_minio_objects(
+        db: &Database,
+        browses: &MinioBrowses,
+        owner: &str,
+        id: i64,
+        bucket: &str,
+        prefix: &str,
+        cursor: Option<uuid::Uuid>,
+        limit: u16,
+    ) -> Result<MinioObjectPage, AppError> {
+        let connection = minio_connection(db, id, "列出对象", |capabilities| capabilities.list_objects)?;
+        let secret = get_password(db, &connection)?;
+        minio_browser::list_objects(
+            &connection, secret.as_deref(), db, browses, owner, bucket, prefix, cursor, limit,
+        )
+    }
+
+    pub fn minio_object_metadata(
+        db: &Database,
+        id: i64,
+        bucket: &str,
+        key: &str,
+    ) -> Result<MinioObjectMetadata, AppError> {
+        let connection = minio_connection(db, id, "查看对象元数据", |capabilities| capabilities.inspect_object)?;
+        let secret = get_password(db, &connection)?;
+        minio_browser::object_metadata(&connection, secret.as_deref(), db, bucket, key)
+    }
+
+    pub fn download_minio_object(
+        db: &Database,
+        confirmed: &DatabaseConnection,
+        bucket: &str,
+        key: &str,
+        destination: &MinioDownloadTarget,
+    ) -> Result<MinioDownloadResult, AppError> {
+        let connection = minio_connection(db, confirmed.id, "下载对象", |capabilities| capabilities.export)?;
+        if connection.server_id != confirmed.server_id
+            || connection.host != confirmed.host
+            || connection.port != confirmed.port
+            || connection.ssh_tunnel != confirmed.ssh_tunnel
+            || connection.tls_config != confirmed.tls_config
+            || connection.namespace != confirmed.namespace
+            || connection.username != confirmed.username
+            || connection.credentials_ref != confirmed.credentials_ref
+        {
+            return Err(AppError::ResourceInvalidConfig("MinIO 连接已修改，请重新发起下载".into()));
+        }
+        let secret = get_password(db, &connection)?;
+        minio_browser::download_object(&connection, secret.as_deref(), db, bucket, key, destination)
+    }
+
+    pub fn prepare_minio_download(db: &Database, id: i64, bucket: &str, key: &str) -> Result<DatabaseConnection, AppError> {
+        minio_browser::validate_object(bucket, key)?;
+        minio_connection(db, id, "下载对象", |capabilities| capabilities.export)
+    }
+
     pub fn list_mongo_collections(
         db: &Database,
         id: i64,
@@ -1007,6 +1085,23 @@ fn search_connection(db: &Database, id: i64) -> Result<DatabaseConnection, AppEr
     Ok(connection)
 }
 
+fn minio_connection(
+    db: &Database,
+    id: i64,
+    operation: &str,
+    supported: impl FnOnce(&crate::models::ResourceCapabilities) -> bool,
+) -> Result<DatabaseConnection, AppError> {
+    let connection = get_connection(db, id)?;
+    if normalize_engine(&connection.engine) != "minio" {
+        return Err(AppError::InvalidInput("当前连接不是 MinIO".into()));
+    }
+    if !supported(&connection.capabilities) {
+        return Err(AppError::ResourceUnsupported(format!("当前 MinIO 连接未启用{operation}能力")));
+    }
+    require_capability(connection.capabilities.execute_read, "MinIO 只读操作")?;
+    Ok(connection)
+}
+
 fn is_sqlite_engine(engine: &str) -> bool {
     normalize_engine(engine) == "sqlite"
 }
@@ -1068,6 +1163,9 @@ fn input_to_record(input: &DatabaseConnectionInput) -> Result<DatabaseConnection
         credentials_ref: String::new(),
         tls_config: "{}".into(),
     };
+    if let Some(enabled) = input.minio_tls_enabled.filter(|_| record.engine == "minio") {
+        record.tls_config = serde_json::json!({ "enabled": enabled }).to_string();
+    }
     apply_connection_params(&mut record).map_err(legacy_config_error)?;
     Ok(record)
 }
@@ -1316,6 +1414,10 @@ fn run_probe(
     if matches!(normalize_engine(&connection.engine).as_str(), "elasticsearch" | "opensearch") {
         search_browser::cluster_health(connection, password, db)?;
         return Ok(format!("{} 连接成功", display_database_engine(&connection.engine)));
+    }
+    if normalize_engine(&connection.engine) == "minio" {
+        minio_browser::test_connection(connection, password, db)?;
+        return Ok("MinIO 连接成功".to_string());
     }
     match normalize_engine(&connection.engine).as_str() {
         "redis" => {
@@ -2008,6 +2110,14 @@ fn native_endpoint<'a>(
 }
 
 fn open_database_tunnel(db: &Database, target: SshTarget<'_>) -> Result<MysqlTunnel, AppError> {
+    open_database_tunnel_with_protocol(db, target, false)
+}
+
+fn open_database_tunnel_with_protocol(
+    db: &Database,
+    target: SshTarget<'_>,
+    minio_socks: bool,
+) -> Result<MysqlTunnel, AppError> {
     let (_, session) = ServerService::connect_terminal(
         db,
         &TerminalOpenRequest {
@@ -2047,9 +2157,17 @@ fn open_database_tunnel(db: &Database, target: SshTarget<'_>) -> Result<MysqlTun
                         Err(error) => return Err(error.to_string()),
                     }
                 };
+                if minio_socks {
+                    minio_browser::accept_fixed_socks_request(&mut client)
+                        .map_err(|error| error.to_string())?;
+                }
                 let mut channel = session
                     .channel_direct_tcpip(&target_host, target_port, None)
                     .map_err(|error| error.to_string())?;
+                if minio_socks {
+                    minio_browser::acknowledge_socks_request(&mut client)
+                        .map_err(|error| error.to_string())?;
+                }
                 session.set_blocking(false);
                 client
                     .set_nonblocking(true)

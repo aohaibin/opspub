@@ -60,9 +60,32 @@ impl DatabaseConnectionService {
         db: &Database,
         input: DatabaseConnectionInput,
     ) -> Result<DatabaseConnection, AppError> {
+        Self::create_with_request_id(db, input, None)
+    }
+
+    pub fn create_with_request_id(
+        db: &Database,
+        input: DatabaseConnectionInput,
+        request_id: Option<uuid::Uuid>,
+    ) -> Result<DatabaseConnection, AppError> {
+        Self::create_with_credential_store(db, input, request_id, save_password, delete_password)
+    }
+
+    fn create_with_credential_store(
+        db: &Database,
+        input: DatabaseConnectionInput,
+        request_id: Option<uuid::Uuid>,
+        save: impl FnOnce(&str, &str) -> Result<(), AppError>,
+        remove: impl Fn(&str) -> Result<(), AppError>,
+    ) -> Result<DatabaseConnection, AppError> {
+        let _write = DATABASE_CONNECTION_WRITES
+            .lock()
+            .map_err(|_| AppError::Custom("数据库连接写入锁不可用".into()))?;
         let record = input_to_record(&input)?;
         let capabilities_json = serde_json::to_string(&record.capabilities)?;
-        let id = db.add_database_connection(
+        let password = input.password.as_deref().filter(|value| !value.is_empty());
+        let mut staged_account = None;
+        let result = db.add_database_connection(
             record.name.trim(),
             record.server_id,
             &record.engine,
@@ -81,19 +104,28 @@ impl DatabaseConnectionService {
             &capabilities_json,
             &record.driver,
             &record.namespace,
-            "",
             "{}",
-        )?;
-
-        if let Some(password) = input.password.as_deref().filter(|value| !value.is_empty()) {
-            if let Err(error) = save_password(&owned_credential_account(id), password) {
-                let _ = db.delete_database_connection(id);
-                return Err(error);
-            }
+            request_id,
+            |id| {
+                if password.is_some() {
+                    // 事务回滚后 SQLite 可重用 ID，独立条目避免重试读到清理失败的凭据。
+                    versioned_credential_account(id)
+                } else {
+                    owned_credential_account(id)
+                }
+            },
+            |account| {
+                if let Some(password) = password {
+                    staged_account = Some(account.to_owned());
+                    save(account, password)?;
+                }
+                Ok(())
+            },
+        );
+        if let (Err(_), Some(account)) = (&result, staged_account) {
+            cleanup_credential(&account, &remove);
         }
-
-        db.get_database_connection(id)?
-            .ok_or_else(|| AppError::NotFound(format!("数据库连接 {} 创建后不存在", id)))
+        result
     }
 
     pub fn update(
@@ -131,7 +163,7 @@ impl DatabaseConnectionService {
                     ));
                 }
                 // 写入独立条目后才提交 SQLite 引用。中途失败时，旧引用始终指向旧凭据。
-                let account = format!("{}-{}", owned_credential_account(id), uuid::Uuid::new_v4());
+                let account = versioned_credential_account(id);
                 if let Err(error) = save(&account, password) {
                     cleanup_credential(&account, &remove);
                     return Err(error);
@@ -163,14 +195,10 @@ impl DatabaseConnectionService {
             new_account.as_deref().unwrap_or(&reference.account),
             &current.tls_config,
         );
-        let result = updated.and_then(|updated| {
-            if updated {
-                Ok(())
-            } else {
-                Err(AppError::NotFound(format!(
-                    "database connection {id} does not exist"
-                )))
-            }
+        let result = updated.and_then(|record| {
+            record.ok_or_else(|| {
+                AppError::NotFound(format!("database connection {id} does not exist"))
+            })
         });
         if let Some(account) = &new_account {
             if result.is_ok() {
@@ -179,10 +207,7 @@ impl DatabaseConnectionService {
                 cleanup_credential(account, &remove);
             }
         }
-        result?;
-        db.get_database_connection(id)?.ok_or_else(|| {
-            AppError::NotFound(format!("database connection {id} disappeared after update"))
-        })
+        result
     }
 
     pub fn delete(db: &Database, id: i64) -> Result<bool, AppError> {
@@ -1077,6 +1102,10 @@ fn apply_connection_params(connection: &mut DatabaseConnection) -> Result<(), Ap
 
 fn owned_credential_account(id: i64) -> String {
     format!("database-{id}")
+}
+
+fn versioned_credential_account(id: i64) -> String {
+    format!("{}-{}", owned_credential_account(id), uuid::Uuid::new_v4())
 }
 
 struct DatabaseCredentialRef {
@@ -2189,11 +2218,11 @@ fn cli_output(
 #[cfg(test)]
 mod tests {
     use super::{
-        entry_for, execute_sqlite_query, input_to_record, mysql_tls_options, normalize_engine,
-        read_draft_password, read_password, remove_password, write_password, AppError,
-        ConnectionMode, Database, DatabaseConnection, DatabaseConnectionInput,
-        DatabaseConnectionService, DatabaseCredentialRef, ResourceAdapter, ResourceCategory,
-        ResourceParams, ResourceRoute, SshTarget, TlsMode,
+        entry_for, execute_sqlite_query, input_to_record, lookup_connection, mysql_tls_options,
+        normalize_engine, owned_credential_account, read_draft_password, read_password,
+        remove_password, write_password, AppError, ConnectionMode, Database, DatabaseConnection,
+        DatabaseConnectionInput, DatabaseConnectionService, DatabaseCredentialRef, ResourceAdapter,
+        ResourceCategory, ResourceParams, ResourceRoute, SshTarget, TlsMode,
     };
     use crate::error::CommandError;
     use crate::models::ResourceCapabilities;
@@ -2341,8 +2370,10 @@ mod tests {
             r#"{"executeWrite":true}"#,
             "unavailable",
             "",
-            "",
             "{}",
+            None,
+            super::owned_credential_account,
+            |_| Ok(()),
         )
         .expect("store unknown engine with stale snapshot");
         let records = DatabaseConnectionService::list(&db).expect("list future engine");
@@ -2679,10 +2710,372 @@ mod tests {
             capabilities,
             "",
             "",
-            "",
             "{}",
+            None,
+            super::owned_credential_account,
+            |_| Ok(()),
         )
         .expect("save connection")
+        .id
+    }
+
+    fn connection_write_fixture() -> (Database, Connection, DatabaseConnectionInput) {
+        let uri = format!("file:{}?mode=memory&cache=shared", uuid::Uuid::new_v4());
+        let db = Database::init(&uri).expect("init memory database");
+        let sqlite = Connection::open(&uri).expect("open shared memory database");
+        sqlite
+            .execute_batch(
+                "CREATE TABLE commit_check (
+                    connection_id INTEGER REFERENCES database_connections(id)
+                        DEFERRABLE INITIALLY DEFERRED
+                );",
+            )
+            .expect("install deferred constraint");
+        let input = serde_json::from_value(json!({
+            "name": "After", "engine": "mysql", "serverId": 1,
+            "host": "synthetic.invalid", "port": 3307, "password": "fixture value"
+        }))
+        .expect("decode connection input");
+        (db, sqlite, input)
+    }
+
+    #[test]
+    fn create_rolls_back_insert_reference_readback_and_commit_failures() {
+        use std::{cell::RefCell, collections::HashMap};
+
+        let (db, sqlite, input) = connection_write_fixture();
+        let request_id = Some(uuid::Uuid::new_v4());
+        let old_id = store_connection(&db, "mysql", "old.invalid", "{}");
+        let original =
+            serde_json::to_value(lookup_connection(&db, old_id).expect("old connection"))
+                .expect("serialize old connection");
+        let entries = RefCell::new(HashMap::new());
+        let attempts = std::cell::Cell::new(0);
+        let save = |account: &str, password: &str| {
+            attempts.set(attempts.get() + 1);
+            entries
+                .borrow_mut()
+                .insert(account.to_owned(), password.to_owned());
+            Ok(())
+        };
+        let remove = |account: &str| {
+            entries.borrow_mut().remove(account);
+            Ok(())
+        };
+        for (trigger, expected_writes) in [
+            (
+                "BEFORE INSERT ON database_connections
+              BEGIN SELECT RAISE(ABORT, 'insert failed'); END;",
+                0,
+            ),
+            (
+                "BEFORE UPDATE OF credentials_ref ON database_connections
+              BEGIN SELECT RAISE(ABORT, 'reference write failed'); END;",
+                0,
+            ),
+            (
+                "AFTER UPDATE OF credentials_ref ON database_connections
+              BEGIN UPDATE database_connections SET category='invalid' WHERE id=NEW.id; END;",
+                0,
+            ),
+            (
+                "BEFORE INSERT ON resource_connection_save_requests
+              BEGIN SELECT RAISE(ABORT, 'request record insert failed'); END;",
+                0,
+            ),
+            (
+                "AFTER UPDATE OF credentials_ref ON database_connections
+              BEGIN INSERT INTO commit_check VALUES(-1); END;",
+                2,
+            ),
+        ] {
+            sqlite
+                .execute_batch(&format!("CREATE TRIGGER fail_write {trigger}"))
+                .expect("inject failure");
+            attempts.set(0);
+            for _ in 0..2 {
+                let error = DatabaseConnectionService::create_with_credential_store(
+                    &db,
+                    input.clone(),
+                    request_id,
+                    save,
+                    remove,
+                )
+                .expect_err("reject the save");
+                assert!(matches!(error, AppError::Database(_)), "{error}");
+                let rows = db
+                    .get_all_database_connections()
+                    .expect("list after failure");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    serde_json::to_value(&rows[0]).expect("serialize row"),
+                    original
+                );
+                assert!(entries.borrow().is_empty());
+                let requests: i64 = sqlite
+                    .query_row(
+                        "SELECT COUNT(*) FROM resource_connection_save_requests",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("count rolled back requests");
+                assert_eq!(requests, 0);
+            }
+            assert_eq!(attempts.get(), expected_writes);
+            sqlite
+                .execute_batch("DROP TRIGGER fail_write")
+                .expect("remove injection");
+        }
+
+        let created = DatabaseConnectionService::create_with_credential_store(
+            &db, input, request_id, save, remove,
+        )
+        .expect("retry save");
+        assert_eq!(db.get_all_database_connections().expect("list").len(), 2);
+        assert_eq!(created.name, "After");
+        assert!(
+            DatabaseCredentialRef::from_connection(&created)
+                .expect("reference")
+                .owned
+        );
+        assert_eq!(
+            *entries.borrow(),
+            HashMap::from([(created.credentials_ref, "fixture value".into())])
+        );
+    }
+
+    #[test]
+    fn create_credential_failure_leaves_no_row_even_when_cleanup_fails() {
+        use std::{cell::RefCell, collections::HashMap};
+
+        let (db, sqlite, input) = connection_write_fixture();
+        let request_id = Some(uuid::Uuid::new_v4());
+        sqlite
+            .execute_batch(
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON database_connections
+             BEGIN SELECT RAISE(ABORT, 'compensating delete disabled'); END;",
+            )
+            .expect("disable compensating delete");
+        let entries = RefCell::new(HashMap::new());
+        let error = DatabaseConnectionService::create_with_credential_store(
+            &db,
+            input.clone(),
+            request_id,
+            |account, password| {
+                entries
+                    .borrow_mut()
+                    .insert(account.to_owned(), password.to_owned());
+                Err(AppError::Custom("simulated partial write".into()))
+            },
+            |_| Err(AppError::Custom("simulated cleanup failure".into())),
+        )
+        .expect_err("report credential failure");
+        assert!(matches!(error, AppError::Custom(message) if message == "simulated partial write"));
+        assert!(db.get_all_database_connections().expect("list").is_empty());
+        assert_eq!(entries.borrow().len(), 1);
+
+        let clean_retry = DatabaseConnectionService::create_with_credential_store(
+            &db,
+            DatabaseConnectionInput {
+                password: None,
+                ..input.clone()
+            },
+            request_id,
+            |_, _| panic!("password-free retry must not write credentials"),
+            |_| panic!("password-free retry must not remove credentials"),
+        )
+        .expect("retry without password");
+        assert_eq!(db.get_all_database_connections().expect("list").len(), 1);
+        assert_eq!(
+            clean_retry.credentials_ref,
+            owned_credential_account(clean_retry.id)
+        );
+        assert!(!entries.borrow().contains_key(&clean_retry.credentials_ref));
+        // 失败事务的 ID 可重用，但失败时准备的条目不会成为重试连接的回退凭据。
+        assert!(entries
+            .borrow()
+            .keys()
+            .all(|account| account.starts_with(&format!("{}-", clean_retry.credentials_ref))));
+    }
+
+    #[test]
+    fn save_replay_after_lost_ipc_response_returns_the_same_connection_and_credential() {
+        use std::{cell::RefCell, collections::HashMap};
+
+        let uri = format!("file:{}?mode=memory&cache=shared", uuid::Uuid::new_v4());
+        let db = Database::init(&uri).expect("init memory database");
+        let sqlite = Connection::open(&uri).expect("keep memory database alive");
+        let request_id = Some(uuid::Uuid::new_v4());
+        let input: DatabaseConnectionInput = serde_json::from_value(json!({
+            "name": "Retry", "engine": "mysql", "serverId": 1,
+            "host": "synthetic.invalid", "port": 3306, "password": "fixture value"
+        }))
+        .expect("decode request");
+        let entries = RefCell::new(HashMap::new());
+        let writes = std::cell::Cell::new(0);
+        let invoke = |db: &Database, input, id, drop_response| {
+            let response = DatabaseConnectionService::create_with_credential_store(
+                db,
+                input,
+                id,
+                |account, password| {
+                    writes.set(writes.get() + 1);
+                    entries
+                        .borrow_mut()
+                        .insert(account.to_owned(), password.to_owned());
+                    Ok(())
+                },
+                |_| panic!("successful save and replay require no credential cleanup"),
+            )?;
+            if drop_response {
+                return Err(AppError::Custom("simulated lost IPC response".into()));
+            }
+            Ok(response)
+        };
+        assert!(matches!(
+            invoke(&db, input.clone(), request_id, true),
+            Err(AppError::Custom(message)) if message == "simulated lost IPC response"
+        ));
+        let committed = db
+            .get_all_database_connections()
+            .expect("first save committed");
+        assert_eq!(committed.len(), 1);
+        drop(db);
+
+        let db = Database::init(&uri).expect("reopen memory database on another handle");
+        let replay = invoke(&db, input.clone(), request_id, false).expect("replay request");
+        assert_eq!(replay.id, committed[0].id);
+        assert_eq!(replay.credentials_ref, committed[0].credentials_ref);
+        assert_eq!(
+            db.get_all_database_connections()
+                .expect("list after replay")
+                .len(),
+            1
+        );
+        assert_eq!(writes.get(), 1);
+        assert_eq!(
+            *entries.borrow(),
+            HashMap::from([(replay.credentials_ref.clone(), "fixture value".into())])
+        );
+        let ledger: (String, i64) = sqlite
+            .query_row(
+                "SELECT request_id, connection_id FROM resource_connection_save_requests",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read request record");
+        assert_eq!(
+            ledger,
+            (request_id.expect("request id").to_string(), replay.id)
+        );
+
+        let new_request = invoke(&db, input.clone(), Some(uuid::Uuid::new_v4()), false)
+            .expect("same configuration can be saved with a new request");
+        assert_ne!(new_request.id, replay.id);
+        assert_ne!(new_request.credentials_ref, replay.credentials_ref);
+        let legacy = invoke(&db, input.clone(), None, false).expect("save without a request id");
+        assert_ne!(legacy.id, new_request.id);
+        assert_eq!(writes.get(), 3);
+
+        assert!(db
+            .delete_database_connection(replay.id)
+            .expect("delete original row"));
+        assert!(matches!(
+            invoke(&db, input, request_id, false),
+            Err(AppError::NotFound(_))
+        ));
+        assert_eq!(writes.get(), 3);
+        assert_eq!(
+            db.get_all_database_connections()
+                .expect("list after stale replay")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn update_rolls_back_readback_and_commit_failures_before_cleaning_old_credentials() {
+        use std::{cell::RefCell, collections::HashMap};
+
+        let (db, sqlite, input) = connection_write_fixture();
+        let id = store_connection(&db, "mysql", "old.invalid", "{}");
+        let before = lookup_connection(&db, id).expect("old connection");
+        let old_account = before.credentials_ref.clone();
+        let original = serde_json::to_value(&before).expect("serialize old connection");
+        let old_entry = HashMap::from([(old_account.clone(), "old fixture value".to_string())]);
+        let entries = RefCell::new(old_entry.clone());
+        let save = |account: &str, password: &str| {
+            entries
+                .borrow_mut()
+                .insert(account.to_owned(), password.to_owned());
+            Ok(())
+        };
+        let remove = |account: &str| {
+            assert_ne!(account, old_account, "old credential was still referenced");
+            entries.borrow_mut().remove(account);
+            Ok(())
+        };
+        for trigger in [
+            "BEFORE UPDATE ON database_connections
+             BEGIN SELECT RAISE(ABORT, 'update failed'); END;",
+            "AFTER UPDATE OF name ON database_connections
+             BEGIN UPDATE database_connections SET category='invalid' WHERE id=NEW.id; END;",
+            "AFTER UPDATE OF name ON database_connections
+             BEGIN UPDATE database_connections SET credentials_ref='' WHERE id=NEW.id; END;",
+            "AFTER UPDATE OF name ON database_connections
+             BEGIN INSERT INTO commit_check VALUES(-1); END;",
+        ] {
+            sqlite
+                .execute_batch(&format!("CREATE TRIGGER fail_write {trigger}"))
+                .expect("inject failure");
+            for _ in 0..2 {
+                let error = DatabaseConnectionService::update_with_credential_store(
+                    &db,
+                    id,
+                    input.clone(),
+                    save,
+                    remove,
+                )
+                .expect_err("reject the update");
+                assert!(matches!(error, AppError::Database(_)), "{error}");
+                let current = lookup_connection(&db, id).expect("preserved row");
+                assert_eq!(
+                    serde_json::to_value(current).expect("serialize row"),
+                    original
+                );
+                assert_eq!(*entries.borrow(), old_entry);
+            }
+            sqlite
+                .execute_batch("DROP TRIGGER fail_write")
+                .expect("remove injection");
+        }
+        let updated = DatabaseConnectionService::update_with_credential_store(
+            &db,
+            id,
+            input,
+            save,
+            |account| {
+                assert_eq!(account, old_account);
+                Err(AppError::Custom(
+                    "simulated old credential cleanup failure".into(),
+                ))
+            },
+        )
+        .expect("committed update stays successful after cleanup failure");
+        let written = lookup_connection(&db, id).expect("committed row");
+        assert_eq!(
+            serde_json::to_value(&updated).expect("response"),
+            serde_json::to_value(written).expect("stored")
+        );
+        assert_eq!(updated.name, "After");
+        assert_ne!(updated.credentials_ref, old_account);
+        assert_eq!(
+            entries
+                .borrow()
+                .get(&updated.credentials_ref)
+                .map(String::as_str),
+            Some("fixture value")
+        );
     }
 
     #[test]

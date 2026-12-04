@@ -154,6 +154,38 @@ fn map_database_connection_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Data
     })
 }
 
+fn load_database_connection(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<DatabaseConnection>, AppError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {} FROM database_connections WHERE id=?1",
+                DATABASE_CONNECTION_COLUMNS
+            ),
+            [id],
+            map_database_connection_row,
+        )
+        .optional()?)
+}
+
+fn read_written_database_connection(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    credentials_ref: &str,
+) -> Result<DatabaseConnection, AppError> {
+    // 直接比对落盘的引用，避免旧数据的空值回退掩盖未写入的引用。
+    Ok(tx.query_row(
+        &format!(
+            "SELECT {} FROM database_connections WHERE id=?1 AND credentials_ref=?2",
+            DATABASE_CONNECTION_COLUMNS
+        ),
+        rusqlite::params![id, credentials_ref],
+        map_database_connection_row,
+    )?)
+}
+
 fn map_mcp_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpToken> {
     Ok(McpToken {
         id: row.get(0)?,
@@ -715,6 +747,27 @@ impl Database {
         result
     }
 
+    pub fn list_database_connections_page(
+        &self,
+        before_id: Option<i64>,
+        limit: u16,
+    ) -> Result<Vec<DatabaseConnection>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        // 主键游标在连接改名后仍然有效，LIMIT 包含用于判断是否有下一页的一行。
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM database_connections WHERE id <= ?1 ORDER BY id DESC LIMIT ?2",
+            DATABASE_CONNECTION_COLUMNS
+        ))?;
+        let last_id = before_id.map_or(i64::MAX, |id| id.saturating_sub(1));
+        let result = stmt
+            .query_map([last_id, i64::from(limit)], map_database_connection_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(result)
+    }
+
     // ─── MCP Token DAO ───────────────────────────────────────────────
 
     pub fn get_all_mcp_tokens(&self) -> Result<Vec<McpToken>, AppError> {
@@ -791,13 +844,7 @@ impl Database {
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {} FROM database_connections WHERE id = ?1",
-            DATABASE_CONNECTION_COLUMNS
-        ))?;
-        stmt.query_row([id], map_database_connection_row)
-            .optional()
-            .map_err(AppError::from)
+        load_database_connection(&conn, id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -821,33 +868,68 @@ impl Database {
         capabilities_json: &str,
         driver: &str,
         namespace: &str,
-        credentials_ref: &str,
         tls_config: &str,
-    ) -> Result<i64, AppError> {
-        let conn = self
+        request_id: Option<uuid::Uuid>,
+        credential_account: impl FnOnce(i64) -> String,
+        prepare_credential: impl FnOnce(&str) -> Result<(), AppError>,
+    ) -> Result<DatabaseConnection, AppError> {
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
+        // 先获取写事务，两个连接或进程不会同时把同一个请求判定为首次保存。
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let request_id = request_id.map(|id| id.to_string());
+        if let Some(request_id) = &request_id {
+            let existing = tx
+                .query_row(
+                    "SELECT connection_id FROM resource_connection_save_requests WHERE request_id=?1",
+                    [request_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?;
+            if let Some(connection_id) = existing {
+                let missing = || AppError::NotFound("此保存请求对应的资源连接已删除".into());
+                let id = connection_id.ok_or_else(missing)?;
+                let connection = load_database_connection(&tx, id)?.ok_or_else(missing)?;
+                tx.commit()?;
+                return Ok(connection);
+            }
+        }
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        conn.execute(
+        let inserted = tx.execute(
             "INSERT INTO database_connections
              (name, server_id, engine, host, port, username, database_name, db_index,
               is_prod_protect, prod_databases, prod_db_list, ssh_tunnel, ai_tier, created_at, updated_at,
               category, connection_mode, capabilities_json, driver, namespace, credentials_ref, tls_config)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15, ?16, ?17, ?18, ?19, '', ?20)",
             rusqlite::params![
                 name, server_id, engine, host, port, username, database_name, db_index,
                 is_prod_protect as i32, prod_databases, prod_db_list, ssh_tunnel as i32,
                 ai_tier, now, category, connection_mode, capabilities_json, driver, namespace,
-                credentials_ref, tls_config
+                tls_config
             ],
         )?;
-        let id = conn.last_insert_rowid();
-        conn.execute(
+        if inserted != 1 {
+            return Err(AppError::Custom("数据库连接未插入".into()));
+        }
+        let id = tx.last_insert_rowid();
+        let credentials_ref = credential_account(id);
+        tx.execute(
             "UPDATE database_connections SET credentials_ref=?1 WHERE id=?2",
-            rusqlite::params![format!("database-{id}"), id],
+            rusqlite::params![credentials_ref, id],
         )?;
-        Ok(id)
+        // 在提交前解码响应并准备凭据，任一步失败均由事务回滚连接行。
+        let connection = read_written_database_connection(&tx, id, &credentials_ref)?;
+        if let Some(request_id) = request_id {
+            tx.execute(
+                "INSERT INTO resource_connection_save_requests (request_id, connection_id) VALUES (?1, ?2)",
+                rusqlite::params![request_id, id],
+            )?;
+        }
+        prepare_credential(&credentials_ref)?;
+        tx.commit()?;
+        Ok(connection)
     }
 
     pub fn delete_database_connection(&self, id: i64) -> Result<bool, AppError> {
@@ -882,7 +964,7 @@ impl Database {
         namespace: &str,
         credentials_ref: &str,
         tls_config: &str,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Option<DatabaseConnection>, AppError> {
         let mut conn = self
             .conn
             .lock()
@@ -921,8 +1003,12 @@ impl Database {
                 id
             ],
         )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        let connection = read_written_database_connection(&tx, id, credentials_ref)?;
         tx.commit()?;
-        Ok(affected > 0)
+        Ok(Some(connection))
     }
 
     // ─── 审核日志 DAO ────────────────────────────────

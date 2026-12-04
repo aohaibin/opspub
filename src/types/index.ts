@@ -71,3 +71,15 @@ export type {
   SensitiveScanResult,
   SensitiveStatus,
 } from "./sensitive";
+export type {
+  ConnectionMode,
+  ResourceCapabilities,
+  ResourceCategory,
+  ResourceConnection,
+  ResourceConnectionCapabilityRequest,
+  ResourceConnectionInput,
+  ResourceConnectionListOptions,
+  ResourceConnectionPage,
+  ResourceConnectionProbeResult,
+  ResourceConnectionTestRequest,
+} from "@/types/resource-connection";

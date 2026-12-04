@@ -292,6 +292,12 @@ pub fn run() {
             commands::deployment::deploy_group,
             // 数据库连接与查询
             commands::database::list_database_connections,
+            commands::resource_connection::list_resource_connections,
+            commands::resource_connection::test_resource_connection,
+            commands::resource_connection::save_resource_connection,
+            commands::resource_connection::update_resource_connection,
+            commands::resource_connection::delete_resource_connection,
+            commands::resource_connection::get_resource_connection_capabilities,
             commands::database_driver::choose_database_driver_file,
             commands::database_driver::clear_database_driver_file,
             commands::database_driver::list_database_driver_versions,

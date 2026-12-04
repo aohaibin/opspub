@@ -4,7 +4,7 @@ use super::server_identity::{is_asset_instance_id, new_asset_instance_id};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 27;
+pub const SCHEMA_VERSION: i32 = 28;
 
 const MCP_ASSET_SCOPE_SCHEMA: &str = "
     CREATE TABLE mcp_asset_identities (
@@ -97,6 +97,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             24 => migrate_v24_to_v25(conn)?,
             25 => migrate_v25_to_v26(conn)?,
             26 => migrate_v26_to_v27(conn)?,
+            27 => migrate_v27_to_v28(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -105,6 +106,23 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
     }
 
     log::info!("数据库迁移完成, 当前版本: {}", version);
+    Ok(())
+}
+
+/// v27 -> v28：保存统一连接请求的结果标识，删除连接时仍保留已使用的请求 ID。
+fn migrate_v27_to_v28(conn: &Connection) -> Result<(), AppError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if get_version(&tx)? != 27 {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "CREATE TABLE resource_connection_save_requests (
+            request_id TEXT NOT NULL PRIMARY KEY,
+            connection_id INTEGER UNIQUE REFERENCES database_connections(id) ON DELETE SET NULL
+        );",
+    )?;
+    set_version(&tx, 28)?;
+    tx.commit()?;
     Ok(())
 }
 

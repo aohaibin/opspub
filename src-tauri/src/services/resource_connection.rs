@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::ops::ControlFlow;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlparser::ast::{Expr, Query, Select, SetExpr, Statement, TableFactor, Visit, Visitor};
 use sqlparser::dialect::{
     ClickHouseDialect, Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
@@ -9,6 +9,7 @@ use sqlparser::dialect::{
 };
 use sqlparser::parser::Parser;
 
+use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{ConnectionMode, DatabaseConnection, ResourceCapabilities, ResourceCategory};
 
@@ -89,6 +90,41 @@ pub(super) fn effective_capabilities(
         export: registered.export && saved.export,
         schema_mutation: registered.schema_mutation && saved.schema_mutation,
     })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceConnectionPage {
+    pub items: Vec<DatabaseConnection>,
+    pub next_cursor: Option<i64>,
+}
+
+pub fn list_connections(
+    db: &Database,
+    limit: Option<u16>,
+    cursor: Option<i64>,
+) -> Result<ResourceConnectionPage, AppError> {
+    const MAX_PAGE_SIZE: u16 = 200;
+    let limit = limit.unwrap_or(MAX_PAGE_SIZE);
+    if limit == 0 || limit > MAX_PAGE_SIZE || cursor.is_some_and(|id| id <= 0) {
+        return Err(invalid("资源连接分页参数无效"));
+    }
+    let mut items = db.list_database_connections_page(cursor, limit + 1)?;
+    let has_more = items.len() > usize::from(limit);
+    items.truncate(usize::from(limit));
+    for connection in &mut items {
+        // 允许展示旧版或当前未接入的连接，同时禁用其操作。
+        connection.capabilities = effective_capabilities(connection).unwrap_or_default();
+    }
+    let next_cursor = items.last().filter(|_| has_more).map(|item| item.id);
+    Ok(ResourceConnectionPage { items, next_cursor })
+}
+
+pub fn connection_capabilities(db: &Database, id: i64) -> Result<ResourceCapabilities, AppError> {
+    let connection = db
+        .get_database_connection(id)?
+        .ok_or_else(|| AppError::NotFound("资源连接不存在".into()))?;
+    effective_capabilities(&connection)
 }
 
 pub(super) fn require_capability(supported: bool, operation: &str) -> Result<(), AppError> {

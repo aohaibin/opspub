@@ -23,6 +23,7 @@ export {
 export { sftpApi } from "./sftp";
 export { workbenchApi } from "./workbench";
 export { databaseApi } from "./database";
+export { resourceConnectionApi } from "./resource-connection";
 export { deploymentApi } from "./deployment";
 export { copilotApi } from "./copilot";
 export { policyApi } from "./policy";

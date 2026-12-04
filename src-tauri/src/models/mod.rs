@@ -971,6 +971,33 @@ pub struct RedisKeyItem {
     pub key_type: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisScanPosition {
+    pub cursor: String,
+    pub offset: usize,
+    pub pages_scanned: u16,
+    pub signature: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisKeyPage {
+    pub keys: Vec<String>,
+    pub next_position: Option<RedisScanPosition>,
+    pub omitted_keys: usize,
+    pub budget_exhausted: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisKeyDetail {
+    pub key_type: String,
+    pub ttl_seconds: i64,
+    pub value: Option<String>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MongoCollectionItem {

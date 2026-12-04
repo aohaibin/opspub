@@ -37,7 +37,7 @@ import {
   Star,
 } from "lucide-react";
 import { getErrorMessage } from "@/lib/api/client";
-import { databaseApi, type DatabaseColumnItem, type DatabaseConnection, type DatabaseQueryResult, type DatabaseTableItem, type MongoCollectionItem, type RedisKeyItem } from "@/lib/api/database";
+import { databaseApi, type DatabaseColumnItem, type DatabaseConnection, type DatabaseQueryResult, type DatabaseTableItem, type MongoCollectionItem, type RedisKeyDetail, type RedisKeyPage, type RedisScanPosition } from "@/lib/api/database";
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
 import DatabaseDriverPackages from "@/pages/database/DatabaseDriverPackages";
 import ConnectionDialog from "@/pages/database/ConnectionDialog";
@@ -320,9 +320,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     return () => requests.clear();
   }, []);
 
-  const [redisKeys, setRedisKeys] = useState<RedisKeyItem[]>([]);
+  const [redisPage, setRedisPage] = useState<RedisKeyPage | null>(null);
   const [redisPattern, setRedisPattern] = useState("*");
-  const [redisValue, setRedisValue] = useState<string | null>(null);
+  const [redisDetail, setRedisDetail] = useState<{ key: string; detail: RedisKeyDetail } | null>(null);
   const [mongoCollections, setMongoCollections] = useState<MongoCollectionItem[]>([]);
   const [mongoDocuments, setMongoDocuments] = useState<QueryRow[]>([]);
   const [browserError, setBrowserError] = useState<{ label: string; issue: ConnectionIssue; retry: () => void } | null>(null);
@@ -511,8 +511,8 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     setStructureTables([]);
     setStructureError(null);
     setSqlSuggestions([]);
-    setRedisKeys([]);
-    setRedisValue(null);
+    setRedisPage(null);
+    setRedisDetail(null);
     setMongoCollections([]);
     setMongoDocuments([]);
     setBrowserError(null);
@@ -1230,23 +1230,28 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     }
   };
 
-  const handleLoadRedisKeys = async () => {
+  const handleLoadRedisKeys = async (position: RedisScanPosition | null = null) => {
     if (!selectedConnection || selectedConnection.type !== "Redis") return;
+    const capabilities = selectedConnection.record.capabilities;
+    if (capabilities?.executeRead === false || capabilities?.listObjects === false) return;
+    const pattern = redisPattern || "*";
     await loadBrowserData("无法加载 Redis 键", async (apply) => {
-      const keys = await databaseApi.redisKeys(Number(selectedConnection.id), redisPattern);
+      const page = await databaseApi.redisScan(Number(selectedConnection.id), pattern, position);
       apply(() => {
-        setRedisKeys(keys);
-        setRedisValue(null);
+        setRedisPage(page);
+        setRedisDetail(null);
       });
     });
   };
 
   const handleReadRedisValue = async (key: string) => {
     if (!selectedConnection || selectedConnection.type !== "Redis") return;
-    setRedisValue(null);
+    const capabilities = selectedConnection.record.capabilities;
+    if (capabilities?.executeRead === false || capabilities?.inspectObject === false) return;
+    setRedisDetail(null);
     await loadBrowserData("无法读取 Redis 键值", async (apply) => {
-      const value = await databaseApi.redisValue(Number(selectedConnection.id), key);
-      apply(() => setRedisValue(value));
+      const detail = await databaseApi.redisInspect(Number(selectedConnection.id), key);
+      apply(() => setRedisDetail({ key, detail }));
     });
   };
 
@@ -1388,6 +1393,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     <div className="p-2"><DatabaseError label={browserError.label} error={browserError.issue} retry={browserError.retry}
       edit={editSelectedConnection} create={createSupportedConnection} /></div>
   );
+  const redisCanRead = selectedConnection?.type === "Redis" && selectedConnection.record.capabilities?.executeRead !== false;
+  const redisCanScan = redisCanRead && selectedConnection?.record.capabilities?.listObjects !== false;
+  const redisCanInspect = redisCanRead && selectedConnection?.record.capabilities?.inspectObject !== false;
 
   const diagnosticLabel = (id: string) => {
     const result = diagnosis[id];
@@ -2174,23 +2182,76 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
         <div className="flex-1 min-h-0 grid grid-cols-[minmax(230px,27%)_minmax(0,1fr)] gap-3 overflow-hidden">
           {simpleConnectionTree("Redis", Key)}
           <div className="glass-card rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden">
-            <div className="px-3 py-2 border-b border-slate-800 bg-surface-900/80 flex items-center gap-2 text-xs">
+            <div className="px-3 py-2 border-b border-slate-800 bg-surface-900/80 flex flex-wrap items-center gap-2 text-xs">
               <span className="text-slate-300 mr-auto">Redis 浏览器</span>
-              <Input size="small" value={redisPattern} onChange={(event) => setRedisPattern(event.target.value)} placeholder="键匹配，如 user:*" className="w-40 bg-surface-950" />
-              <Button size="small" loading={selectedDiagnosis?.status === "running"} disabled={!selectedConnection || selectedConnection.record.capabilities?.testConnection === false} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
-              <Button size="small" loading={executing} disabled={!selectedConnection || selectedConnection.record.capabilities?.listObjects === false} onClick={() => void handleLoadRedisKeys()}>刷新键</Button>
+              <span className="text-slate-400">只读</span>
+              <Input
+                aria-label="Redis 键匹配模式"
+                size="small"
+                value={redisPattern}
+                maxLength={1024}
+                disabled={!redisCanScan || executing || selectedDiagnosis?.status === "running"}
+                onChange={(event) => {
+                  setRedisPattern(event.target.value);
+                  setRedisPage(null);
+                  setRedisDetail(null);
+                  setBrowserError(null);
+                }}
+                onPressEnter={() => void handleLoadRedisKeys()}
+                placeholder="键匹配，如 user:*"
+                className="w-40 bg-surface-950"
+              />
+              <Button size="small" loading={selectedDiagnosis?.status === "running"} disabled={executing || !selectedConnection || selectedConnection.record.capabilities?.testConnection === false} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
+              <Button size="small" disabled={!redisCanScan || executing || selectedDiagnosis?.status === "running"} onClick={() => void handleLoadRedisKeys()}>搜索</Button>
             </div>
             {browserIssue}
             {!selectedConnection ? (
               <div className="flex-1 flex items-center justify-center text-center text-xs text-slate-500"><Inbox className="w-8 h-8 mr-2" />请先选择 Redis 连接</div>
             ) : (
-              <div className="flex-1 min-h-0 grid grid-cols-2 divide-x divide-slate-800">
-                <div className="overflow-y-auto custom-scrollbar p-2 space-y-1">
-                  {redisKeys.length === 0 ? <div className="p-6 text-center text-xs text-slate-500">暂无键，点击“刷新键”加载</div> : redisKeys.map((item) => (
-                    <button key={item.key} type="button" onClick={() => void handleReadRedisValue(item.key)} className="w-full text-left px-2 py-1.5 rounded hover:bg-surface-800 text-xs text-slate-300 font-mono truncate">{item.key}</button>
-                  ))}
+              <div aria-busy={executing} className="flex-1 min-h-0 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] divide-x divide-slate-800">
+                <div className="flex min-h-0 flex-col">
+                  <div className="flex-1 overflow-y-auto custom-scrollbar p-2 space-y-1">
+                    {!redisPage?.keys.length && (
+                      <div className="p-4 text-center text-xs text-slate-500">
+                        {executing ? "正在读取…" : !redisCanScan ? "当前连接不支持扫描键" : !redisPage ? "尚未搜索" : "本页没有匹配的键"}
+                      </div>
+                    )}
+                    {redisPage?.keys.map((key) => (
+                      <button key={key} type="button" title={key || "空键名"} aria-pressed={redisDetail?.key === key}
+                        disabled={executing || !redisCanInspect}
+                        onClick={() => void handleReadRedisValue(key)}
+                        className={"w-full text-left px-2 py-1.5 rounded text-xs text-slate-300 font-mono truncate disabled:opacity-60 " + (redisDetail?.key === key ? "bg-surface-800" : "hover:bg-surface-800")}>
+                        {key || "空键名"}
+                      </button>
+                    ))}
+                  </div>
+                  {redisPage && (
+                    <div className="px-2 py-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                      <span role={redisPage.budgetExhausted ? "status" : undefined}>
+                        {redisPage.budgetExhausted ? "已达本次扫描上限，请缩小匹配范围后重新搜索" : redisPage.omittedKeys > 0 ? "部分键无法显示" : "本页 " + redisPage.keys.length + " 个键"}
+                      </span>
+                      <Button size="small" disabled={!redisCanScan || !redisPage.nextPosition || executing || selectedDiagnosis?.status === "running"} onClick={() => void handleLoadRedisKeys(redisPage.nextPosition)}>下一页</Button>
+                    </div>
+                  )}
                 </div>
-                <pre className="m-0 p-3 overflow-auto whitespace-pre-wrap text-xs text-slate-300">{redisValue ?? "选择一个键查看值"}</pre>
+                <div className="overflow-auto p-3 text-xs text-slate-300">
+                  {redisDetail ? (
+                    <>
+                      <div title={redisDetail.key || "空键名"} className="font-mono truncate">{redisDetail.key || "空键名"}</div>
+                      <dl className="mt-2 flex flex-wrap gap-x-2 gap-y-1 text-slate-400">
+                        <dt>类型</dt><dd className="m-0 font-mono">{redisDetail.detail.keyType}</dd>
+                        <dt>TTL</dt>
+                        <dd className="m-0">{redisDetail.detail.ttlSeconds === -2 ? "键已不存在" : redisDetail.detail.ttlSeconds === -1 ? "永久" : redisDetail.detail.ttlSeconds + " 秒"}</dd>
+                      </dl>
+                      {redisDetail.detail.value !== null ? (
+                        <pre className="mt-3 mb-0 whitespace-pre-wrap break-all">{redisDetail.detail.value || "空字符串"}</pre>
+                      ) : redisDetail.detail.ttlSeconds !== -2 && (
+                        <div className="mt-3 text-slate-400">{redisDetail.detail.keyType === "string" ? "当前值无法作为 UTF-8 文本预览" : "当前类型仅显示元数据"}</div>
+                      )}
+                      {redisDetail.detail.truncated && <div className="mt-2 text-slate-400">预览已截断（最多 4 KiB）</div>}
+                    </>
+                  ) : <span className="text-slate-500">{redisCanInspect ? "选择一个键查看详情" : "当前连接不支持查看键详情"}</span>}
+                </div>
               </div>
             )}
           </div>

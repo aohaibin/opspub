@@ -79,6 +79,27 @@ export interface RedisKeyItem {
   keyType: string;
 }
 
+export interface RedisScanPosition {
+  cursor: string;
+  offset: number;
+  pagesScanned: number;
+  signature: string;
+}
+
+export interface RedisKeyPage {
+  keys: string[];
+  nextPosition: RedisScanPosition | null;
+  omittedKeys: number;
+  budgetExhausted: boolean;
+}
+
+export interface RedisKeyDetail {
+  keyType: string;
+  ttlSeconds: number;
+  value: string | null;
+  truncated: boolean;
+}
+
 export interface MongoCollectionItem {
   name: string;
   documentCount: number | null;
@@ -153,6 +174,10 @@ export const databaseApi = {
     invoke<RedisKeyItem[]>("list_redis_keys", { connectionId, pattern, limit }),
   redisValue: (connectionId: number, key: string) =>
     invoke<string>("get_redis_value", { connectionId, key }),
+  redisScan: (connectionId: number, pattern: string, position: RedisScanPosition | null) =>
+    invoke<RedisKeyPage>("scan_redis_keys", { connectionId, pattern, position }),
+  redisInspect: (connectionId: number, key: string) =>
+    invoke<RedisKeyDetail>("inspect_redis_key", { connectionId, key }),
   mongoCollections: (connectionId: number) =>
     invoke<MongoCollectionItem[]>("list_mongo_collections", { connectionId }),
   mongoQuery: (connectionId: number, collection: string, limit = 100) =>

@@ -4,7 +4,7 @@ use crate::error::CommandError;
 use crate::models::{
     DatabaseColumnInput, DatabaseColumnItem, DatabaseConnection, DatabaseConnectionInput,
     DatabaseProbeResult, DatabaseQueryRequest, DatabaseQueryResult, DatabaseTableItem,
-    MongoCollectionItem, RedisKeyItem,
+    MongoCollectionItem, RedisKeyDetail, RedisKeyItem, RedisKeyPage, RedisScanPosition,
 };
 use crate::services::database_connection::DatabaseConnectionService;
 use crate::state::AppState;
@@ -227,6 +227,37 @@ pub async fn get_table_ddl(
             &table_name,
         )
         .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn scan_redis_keys(
+    app: tauri::AppHandle,
+    connection_id: i64,
+    pattern: String,
+    position: Option<RedisScanPosition>,
+) -> Result<RedisKeyPage, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::scan_redis_keys(&state.db, connection_id, &pattern, position)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn inspect_redis_key(
+    app: tauri::AppHandle,
+    connection_id: i64,
+    key: String,
+) -> Result<RedisKeyDetail, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::inspect_redis_key(&state.db, connection_id, &key)
+            .map_err(CommandError::from)
     })
     .await
     .map_err(database_task_error)?

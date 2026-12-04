@@ -318,6 +318,8 @@ pub fn run() {
             commands::database::get_table_ddl,
             commands::database::list_redis_keys,
             commands::database::get_redis_value,
+            commands::database::scan_redis_keys,
+            commands::database::inspect_redis_key,
             commands::database::list_mongo_collections,
             commands::database::query_mongo_collection,
             // 审核日志模块

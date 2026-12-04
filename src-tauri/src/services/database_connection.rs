@@ -19,7 +19,7 @@ use crate::models::{ConnectionMode, ResourceCategory};
 use crate::models::{
     DatabaseColumnInput, DatabaseColumnItem, DatabaseConnection, DatabaseConnectionInput,
     DatabaseProbeResult, DatabaseQueryRequest, DatabaseQueryResult, DatabaseTableItem,
-    MongoCollectionItem, RedisKeyItem,
+    MongoCollectionItem, RedisKeyDetail, RedisKeyItem, RedisKeyPage, RedisScanPosition,
 };
 use crate::models::TerminalOpenRequest;
 use crate::services::resource_connection::{
@@ -27,6 +27,8 @@ use crate::services::resource_connection::{
     ResourceAdapter, ResourceParams, ResourceRoute, SshTarget, TlsMode,
 };
 use crate::services::server::ServerService;
+
+mod redis_browser;
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 const DATABASE_CREDENTIAL_SERVICE: &str = "com.opsentr.yunwei.database";
@@ -818,27 +820,57 @@ impl DatabaseConnectionService {
         Ok(result.affected_rows > 0 || result.columns.is_empty())
     }
 
+    pub fn scan_redis_keys(
+        db: &Database,
+        id: i64,
+        pattern: &str,
+        position: Option<RedisScanPosition>,
+    ) -> Result<RedisKeyPage, AppError> {
+        let connection = redis_connection(db, id, false)?;
+        let password = get_password(db, &connection)?;
+        redis_browser::scan_page(id, pattern, position, password.as_deref(), |args, limit| {
+            run_redis_read(db, &connection, password.as_deref(), args, limit)
+        })
+    }
+
+    pub fn inspect_redis_key(
+        db: &Database,
+        id: i64,
+        key: &str,
+    ) -> Result<RedisKeyDetail, AppError> {
+        let connection = redis_connection(db, id, true)?;
+        let password = get_password(db, &connection)?;
+        redis_browser::inspect_key(key, password.as_deref(), |args, limit| {
+            run_redis_read(db, &connection, password.as_deref(), args, limit)
+        })
+    }
+
     pub fn list_redis_keys(
         db: &Database,
         id: i64,
         pattern: Option<&str>,
         limit: u32,
     ) -> Result<Vec<RedisKeyItem>, AppError> {
-        let connection = get_connection(db, id)?;
-        require_capability(connection.capabilities.execute_read, "查询")?;
-        require_capability(connection.capabilities.list_objects, "列出对象")?;
-        if normalize_engine(&connection.engine) != "redis" {
-            return Err(AppError::InvalidInput("当前连接不是 Redis".into()));
-        }
+        let connection = redis_connection(db, id, false)?;
         let limit = limit.clamp(1, 500);
         let pattern = pattern.unwrap_or("*").trim();
+        redis_browser::validate_text(pattern)?;
         let password = get_password(db, &connection)?;
         let args = format!("--scan --pattern {}", shell_quote(pattern));
         let command = redis_command(&connection, password.is_some(), &args, Some(limit));
-        let output = execute_remote(db, &connection, &command, password.as_deref())?;
+        let output = bounded_redis_output(
+            db,
+            &connection,
+            password.as_deref(),
+            &command,
+            redis_browser::SCAN_OUTPUT_LIMIT,
+            false,
+        )?;
+        let output = checked_cli_output("redis", output, &[], 0, password.as_deref())?;
         Ok(output
             .lines()
             .filter(|key| !key.trim().is_empty())
+            .take(limit as usize)
             .map(|key| RedisKeyItem {
                 key: key.to_string(),
                 key_type: "unknown".to_string(),
@@ -857,9 +889,9 @@ impl DatabaseConnectionService {
             return Err(AppError::InvalidInput("当前连接不是 Redis".into()));
         }
         let password = get_password(db, &connection)?;
-        let args = format!("--raw GET {}", shell_quote(key));
-        let command = redis_command(&connection, password.is_some(), &args, None);
-        execute_remote(db, &connection, &command, password.as_deref())
+        read_legacy_redis_value(&connection, password.as_deref(), key, |command| {
+            execute_remote(db, &connection, command, password.as_deref())
+        })
     }
 
     pub fn list_mongo_collections(
@@ -1363,6 +1395,75 @@ fn redis_command(
         command = format!("bash -c {}", shell_quote(&pipeline));
     }
     command
+}
+
+fn redis_connection(db: &Database, id: i64, inspect: bool) -> Result<DatabaseConnection, AppError> {
+    let connection = get_connection(db, id)?;
+    if normalize_engine(&connection.engine) != "redis" {
+        return Err(AppError::InvalidInput("当前连接不是 Redis".into()));
+    }
+    require_capability(connection.capabilities.execute_read, "查询")?;
+    if inspect {
+        require_capability(connection.capabilities.inspect_object, "查看对象")?;
+    } else {
+        require_capability(connection.capabilities.list_objects, "列出对象")?;
+    }
+    Ok(connection)
+}
+
+fn run_redis_read(
+    db: &Database,
+    connection: &DatabaseConnection,
+    password: Option<&str>,
+    args: &str,
+    output_limit: usize,
+) -> Result<Vec<u8>, AppError> {
+    let command = redis_command(connection, password.is_some(), args, None);
+    bounded_redis_output(
+        db,
+        connection,
+        password,
+        &command,
+        output_limit,
+        args.starts_with("--json SCAN "),
+    )
+}
+
+fn read_legacy_redis_value(
+    connection: &DatabaseConnection,
+    password: Option<&str>,
+    key: &str,
+    run: impl FnOnce(&str) -> Result<String, AppError>,
+) -> Result<String, AppError> {
+    let args = format!("--raw GET {}", shell_quote(key));
+    let command = redis_command(connection, password.is_some(), &args, None);
+    run(&command)
+}
+
+fn bounded_redis_output(
+    db: &Database,
+    connection: &DatabaseConnection,
+    password: Option<&str>,
+    command: &str,
+    output_limit: usize,
+    json_scan: bool,
+) -> Result<Vec<u8>, AppError> {
+    let (stdout, stderr, status) =
+        execute_remote_output(db, connection, command, password, Some(output_limit))?;
+    check_redis_cli_status(&stderr, status, json_scan)?;
+    Ok(stdout)
+}
+
+fn check_redis_cli_status(stderr: &[u8], status: i32, json_scan: bool) -> Result<(), AppError> {
+    // 仅识别扫描实际使用的选项，认证失败保持既有错误优先级。
+    match checked_cli_output("redis", Vec::new(), stderr, status, None) {
+        Err(RemoteDatabaseFailure::UnknownCliExit)
+            if json_scan && redis_browser::rejects_json_option(stderr) =>
+        {
+            Err(RemoteDatabaseFailure::RedisJsonUnsupported.into())
+        }
+        result => result.map(|_| ()).map_err(AppError::from),
+    }
 }
 
 fn shell_quote(value: &str) -> String {
@@ -2205,6 +2306,24 @@ fn execute_remote(
     command: &str,
     password: Option<&str>,
 ) -> Result<String, AppError> {
+    let (stdout, stderr, status) = execute_remote_output(db, connection, command, password, None)?;
+    checked_cli_output(
+        &normalize_engine(&connection.engine),
+        stdout,
+        &stderr,
+        status,
+        password,
+    )
+    .map_err(AppError::from)
+}
+
+fn execute_remote_output(
+    db: &Database,
+    connection: &DatabaseConnection,
+    command: &str,
+    password: Option<&str>,
+    redis_output_limit: Option<usize>,
+) -> Result<(Vec<u8>, Vec<u8>, i32), AppError> {
     validate_cli_password(password)?;
     let (_, session) = ServerService::connect_terminal(
         db,
@@ -2241,15 +2360,34 @@ fn execute_remote(
     // 无 PTY。stderr 仅在 Rust 进程内用于固定分类，输出、错误和日志均不返回诊断原文。
     let idle_timeout = Duration::from_millis(u64::from(session.timeout().max(1)));
     session.set_blocking(false);
+    let mut redis_limit = redis_output_limit.map(redis_browser::ReadLimit::new);
+    let mut redis_error = None;
     let output = read_cli_streams(
-        |stream, buffer| match stream {
-            CliStream::Stdout => read_cli_stream(&mut stdout, buffer, last_error),
-            CliStream::Stderr => read_cli_stream(&mut stderr, buffer, last_error),
+        |stream, buffer| {
+            if redis_limit.as_ref().is_some_and(redis_browser::ReadLimit::expired) {
+                return Err(RemoteDatabaseFailure::Timeout);
+            }
+            match stream {
+                CliStream::Stdout => {
+                    let count = read_cli_stream(&mut stdout, buffer, last_error)?;
+                    if let Some(limit) = &mut redis_limit {
+                        if let Err(error) = limit.accept(count) {
+                            redis_error = Some(error);
+                            return Err(RemoteDatabaseFailure::UnknownTransport);
+                        }
+                    }
+                    Ok(count)
+                }
+                CliStream::Stderr => read_cli_stream(&mut stderr, buffer, last_error),
+            }
         },
         || channel.eof(),
         idle_timeout,
     );
     session.set_blocking(true);
+    if let Some(error) = redis_error {
+        return Err(error);
+    }
     let (stdout, stderr) = output?;
     channel
         .wait_close()
@@ -2265,14 +2403,7 @@ fn execute_remote(
     {
         return Err(RemoteDatabaseFailure::UnknownCliExit.into());
     }
-    checked_cli_output(
-        &normalize_engine(&connection.engine),
-        stdout,
-        &stderr,
-        status,
-        password,
-    )
-    .map_err(AppError::from)
+    Ok((stdout, stderr, status))
 }
 
 fn validate_cli_password(password: Option<&str>) -> Result<(), AppError> {
@@ -2765,6 +2896,54 @@ mod tests {
         )
         .expect("successful CLI stdout");
         assert_eq!(ok, "column\n[REDACTED]");
+    }
+
+    #[test]
+    fn redis_browser_reports_rejected_json_without_masking_other_cli_errors() {
+        use super::{check_redis_cli_status, RemoteDatabaseFailure};
+        use crate::error::CommandError;
+
+        let diagnostic = "fixture-private-diagnostic\nUnrecognized option or bad number of args for: '--json'\n";
+        let error = check_redis_cli_status(diagnostic.as_bytes(), 1, true).unwrap_err();
+        let error = CommandError::from(error);
+        assert_eq!(error.code, "DRIVER_MISSING");
+        assert!(error.message.contains("redis-cli 不支持 --json"));
+        assert!(!error.message.contains("fixture-private-diagnostic"));
+
+        let auth = format!("AUTH failed: WRONGPASS fixture-value\n{diagnostic}");
+        for (stderr, scan, expected) in [
+            (auth.as_bytes(), true, RemoteDatabaseFailure::Authentication),
+            (diagnostic.as_bytes(), false, RemoteDatabaseFailure::UnknownCliExit),
+            (b"NOPERM cannot use --json here\n".as_slice(), true, RemoteDatabaseFailure::UnknownCliExit),
+            (b"Unrecognized option or bad number of args for: '--raw'\n".as_slice(), true, RemoteDatabaseFailure::UnknownCliExit),
+        ] {
+            assert!(matches!(
+                check_redis_cli_status(stderr, 1, scan),
+                Err(AppError::RemoteDatabase(error)) if error == expected
+            ));
+        }
+        assert!(check_redis_cli_status(diagnostic.as_bytes(), 0, true).is_ok());
+    }
+
+    #[test]
+    fn redis_browser_legacy_get_accepts_get_only_acl_and_returns_the_full_value() {
+        use super::{checked_cli_output, read_legacy_redis_value};
+
+        let mut connection = mysql_record();
+        connection.host = "fixture.invalid".into();
+        connection.port = 6379;
+        connection.db_index = 2;
+        let key = "line\nquote'; $marker *";
+        let value = "x".repeat(8192) + "\n";
+        let output = read_legacy_redis_value(&connection, Some("fixture-pass"), key, |command| {
+            assert_eq!(
+                command,
+                "redis-cli --askpass -e -h 'fixture.invalid' -p 6379 -n 2 --raw GET 'line\nquote'\\''; $marker *'"
+            );
+            checked_cli_output("redis", value.as_bytes().to_vec(), &[], 0, Some("fixture-pass"))
+                .map_err(AppError::from)
+        }).unwrap();
+        assert_eq!(output, value);
     }
 
     #[test]

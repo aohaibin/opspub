@@ -11,6 +11,8 @@ pub enum RemoteDatabaseFailure {
     Timeout,
     #[error("远程数据库客户端执行失败，原因未确定")]
     UnknownCliExit,
+    #[error("远端 redis-cli 不支持 --json。请升级到支持该选项的版本后重新搜索。")]
+    RedisJsonUnsupported,
     #[error("远程数据库 SSH 通道操作失败，原因未确定")]
     UnknownTransport,
 }
@@ -22,6 +24,7 @@ impl RemoteDatabaseFailure {
             Self::Interrupted => "RESOURCE_CONNECTION_INTERRUPTED",
             Self::Timeout => "RESOURCE_CONNECT_TIMEOUT",
             Self::UnknownCliExit => "RESOURCE_CLI_UNKNOWN",
+            Self::RedisJsonUnsupported => "DRIVER_MISSING",
             Self::UnknownTransport => "RESOURCE_SSH_UNKNOWN",
         }
     }

@@ -155,6 +155,8 @@ export function connectionIssue(error: unknown, fallback: string, agent = false)
     return { kind: "ssh-auth", text: "SSH 凭据不可用。请在服务器菜单完成验证或重新绑定，再重试。" };
   if (code === "RESOURCE_AUTH_REQUIRED")
     return { kind: "auth", text: "数据库凭据缺失或无效。请编辑连接并保存有效密码，再重试。" };
+  if (code === "DRIVER_MISSING")
+    return { kind: "unsupported", text: "远端 redis-cli 不支持 --json。请升级到支持该选项的版本后重新搜索。" };
   if (code === "RESOURCE_AGENT_UNAVAILABLE" || (agent && code === "RESOURCE_UNSUPPORTED")) return agentUnavailable;
   if (code === "RESOURCE_CONNECT_TIMEOUT")
     return { kind: "timeout", text: "连接超时。请检查目标地址、端口及 SSH 隧道，再重试。" };

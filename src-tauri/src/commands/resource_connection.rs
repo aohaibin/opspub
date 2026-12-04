@@ -161,7 +161,10 @@ fn probe_response(
             ..result
         })
     } else {
-        Err(command_error("RESOURCE_REMOTE_FAILURE", "资源连接测试失败"))
+        Err(command_error(
+            result.error_code.unwrap_or("RESOURCE_REMOTE_FAILURE"),
+            "资源连接测试失败",
+        ))
     }
 }
 
@@ -173,6 +176,7 @@ fn resource_error(error: AppError) -> CommandError {
             ("RESOURCE_INVALID_CONFIG", "请检查资源连接或分页配置")
         }
         AppError::ResourceAuthRequired(_) => ("RESOURCE_AUTH_REQUIRED", "请检查资源凭据配置"),
+        remote @ AppError::RemoteDatabase(_) => return remote.into(),
         AppError::SshCredentialRebindRequired => {
             ("SSH_CREDENTIAL_REBIND_REQUIRED", "SSH 凭据需重新绑定")
         }
@@ -307,6 +311,7 @@ mod tests {
                 ok,
                 message: PROVIDER_TEXT.into(),
                 latency_ms: Some(4),
+                error_code: None,
             }));
             if ok {
                 let response = result.expect("successful probe");
@@ -338,6 +343,25 @@ mod tests {
             assert!(payload["message"]
                 .as_str()
                 .is_some_and(|text| !text.contains("fixture-")));
+        }
+    }
+
+    #[test]
+    fn database_remote_failure_preserves_codes_at_resource_ipc_boundary() {
+        use crate::error::RemoteDatabaseFailure::*;
+        for failure in [Authentication, Interrupted, Timeout, UnknownCliExit, UnknownTransport] {
+            let result = DatabaseProbeResult {
+                ok: false,
+                message: "fixture-password fixture-private-key fixture-token".into(),
+                latency_ms: Some(1),
+                error_code: Some(failure.code()),
+            };
+            let probe = probe_response(Ok(result)).expect_err("failed probe");
+            let before_probe = resource_error(failure.into());
+            assert_eq!(probe.code, failure.code());
+            assert_eq!(before_probe.code, failure.code());
+            assert!(!probe.message.contains("fixture"));
+            assert!(!before_probe.message.contains("fixture"));
         }
     }
 

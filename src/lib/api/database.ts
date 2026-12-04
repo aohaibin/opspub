@@ -64,6 +64,7 @@ export interface DatabaseProbeResult {
   ok: boolean;
   message: string;
   latencyMs: number | null;
+  errorCode?: string;
 }
 
 export interface DatabaseQueryResult {

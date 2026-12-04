@@ -1,28 +1,27 @@
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use keyring::{Entry, Error as KeyringError};
 use mysql::prelude::Queryable;
 use mysql::{OptsBuilder, SslOpts, Value as MysqlValue};
 use rusqlite::{types::ValueRef, Connection as SqliteConnection};
 use ssh2::ErrorCode as SshErrorCode;
-use ssh2::Session;
 use tiberius::{AuthMethod, Client as SqlServerClient, Config as SqlServerConfig, EncryptionLevel};
 use tokio::net::TcpStream as TokioTcpStream;
 use tokio_util::compat::TokioAsyncWriteCompatExt;
 
 use crate::database::Database;
-use crate::error::AppError;
+use crate::error::{AppError, RemoteDatabaseFailure};
 use crate::models::{ConnectionMode, ResourceCategory};
 use crate::models::{
     DatabaseColumnInput, DatabaseColumnItem, DatabaseConnection, DatabaseConnectionInput,
     DatabaseProbeResult, DatabaseQueryRequest, DatabaseQueryResult, DatabaseTableItem,
     MongoCollectionItem, RedisKeyItem,
 };
-use crate::models::{TerminalOpenRequest, WorkbenchCommandResult};
+use crate::models::TerminalOpenRequest;
 use crate::services::resource_connection::{
     effective_capabilities, normalize_engine, require_capability, sql_requirements,
     ResourceAdapter, ResourceParams, ResourceRoute, SshTarget, TlsMode,
@@ -255,13 +254,7 @@ impl DatabaseConnectionService {
             },
         };
         let result = run_probe(db, &record, password.as_deref());
-        Ok(DatabaseProbeResult {
-            ok: result.is_ok(),
-            message: result
-                .map(|output| output.trim().to_string())
-                .unwrap_or_else(|error| error.to_string()),
-            latency_ms: Some(started.elapsed().as_millis() as u64),
-        })
+        Ok(probe_result(result, started.elapsed()))
     }
 
     pub fn test_saved(db: &Database, id: i64) -> Result<DatabaseProbeResult, AppError> {
@@ -269,13 +262,7 @@ impl DatabaseConnectionService {
         require_capability(connection.capabilities.test_connection, "测试连接")?;
         let started = Instant::now();
         let result = run_probe(db, &connection, get_password(db, &connection)?.as_deref());
-        Ok(DatabaseProbeResult {
-            ok: result.is_ok(),
-            message: result
-                .map(|output| output.trim().to_string())
-                .unwrap_or_else(|error| error.to_string()),
-            latency_ms: Some(started.elapsed().as_millis() as u64),
-        })
+        Ok(probe_result(result, started.elapsed()))
     }
 
     pub fn execute_query(
@@ -390,14 +377,7 @@ impl DatabaseConnectionService {
         }
         let started = Instant::now();
         let output = execute_remote_sql(db, connection, password, sql, database_name)?;
-        if output.exit_code != 0 {
-            return Err(AppError::Custom(if output.stderr.trim().is_empty() {
-                format!("数据库查询失败（退出码 {}）", output.exit_code)
-            } else {
-                output.stderr.trim().to_string()
-            }));
-        }
-        let (columns, rows) = parse_tabular_output(&output.stdout, sql);
+        let (columns, rows) = parse_tabular_output(&output, sql);
         Ok(DatabaseQueryResult {
             affected_rows: rows.len(),
             columns,
@@ -464,13 +444,7 @@ impl DatabaseConnectionService {
             sql,
             None,
         )?;
-        if output.exit_code != 0 {
-            return Err(AppError::Custom(database_command_error(
-                &output.stderr,
-                output.exit_code,
-            )));
-        }
-        Ok(parse_single_column_output(&output.stdout))
+        Ok(parse_single_column_output(&output))
     }
 
     /// 获取当前数据库的表/视图列表，供结构面板展示。
@@ -562,13 +536,7 @@ impl DatabaseConnectionService {
             sql,
             database_name,
         )?;
-        if output.exit_code != 0 {
-            return Err(AppError::Custom(database_command_error(
-                &output.stderr,
-                output.exit_code,
-            )));
-        }
-        let (columns, rows) = parse_tabular_output(&output.stdout, sql);
+        let (columns, rows) = parse_tabular_output(&output, sql);
         let name_index = columns
             .iter()
             .position(|column| {
@@ -661,13 +629,7 @@ impl DatabaseConnectionService {
                 &query,
                 database,
             )?;
-            if output.exit_code != 0 {
-                return Err(AppError::Custom(database_command_error(
-                    &output.stderr,
-                    output.exit_code,
-                )));
-            }
-            let (columns, rows) = parse_tabular_output(&output.stdout, &query);
+            let (columns, rows) = parse_tabular_output(&output, &query);
             (columns, rows, 0)
         };
         let index = |name: &str| {
@@ -873,12 +835,8 @@ impl DatabaseConnectionService {
         let password = get_password(db, &connection)?;
         let args = format!("--scan --pattern {}", shell_quote(pattern));
         let command = redis_command(&connection, password.is_some(), &args, Some(limit));
-        let output = execute_remote(db, connection.server_id, &command, password.as_deref())?;
-        if output.exit_code != 0 {
-            return Err(AppError::Custom(output.stderr.trim().to_string()));
-        }
+        let output = execute_remote(db, &connection, &command, password.as_deref())?;
         Ok(output
-            .stdout
             .lines()
             .filter(|key| !key.trim().is_empty())
             .map(|key| RedisKeyItem {
@@ -901,11 +859,7 @@ impl DatabaseConnectionService {
         let password = get_password(db, &connection)?;
         let args = format!("--raw GET {}", shell_quote(key));
         let command = redis_command(&connection, password.is_some(), &args, None);
-        let output = execute_remote(db, connection.server_id, &command, password.as_deref())?;
-        if output.exit_code != 0 {
-            return Err(AppError::Custom(output.stderr.trim().to_string()));
-        }
-        Ok(output.stdout)
+        execute_remote(db, &connection, &command, password.as_deref())
     }
 
     pub fn list_mongo_collections(
@@ -924,12 +878,8 @@ impl DatabaseConnectionService {
             "db.getCollectionNames().join('\\n')",
             password.is_some(),
         )?;
-        let output = execute_remote(db, connection.server_id, &command, password.as_deref())?;
-        if output.exit_code != 0 {
-            return Err(AppError::Custom(output.stderr.trim().to_string()));
-        }
+        let output = execute_remote(db, &connection, &command, password.as_deref())?;
         Ok(output
-            .stdout
             .lines()
             .filter(|name| !name.trim().is_empty())
             .map(|name| MongoCollectionItem {
@@ -966,11 +916,8 @@ impl DatabaseConnectionService {
         );
         let password = get_password(db, &connection)?;
         let command = mongo_command(&connection, &expression, password.is_some())?;
-        let output = execute_remote(db, connection.server_id, &command, password.as_deref())?;
-        if output.exit_code != 0 {
-            return Err(AppError::Custom(output.stderr.trim().to_string()));
-        }
-        Ok(output.stdout.trim().to_string())
+        let output = execute_remote(db, &connection, &command, password.as_deref())?;
+        Ok(output.trim().to_string())
     }
 }
 
@@ -1249,6 +1196,21 @@ fn remove_password(entry: &Entry) -> Result<(), AppError> {
     }
 }
 
+fn probe_result(result: Result<String, AppError>, elapsed: Duration) -> DatabaseProbeResult {
+    let error_code = match &result {
+        Err(AppError::RemoteDatabase(failure)) => Some(failure.code()),
+        _ => None,
+    };
+    DatabaseProbeResult {
+        ok: result.is_ok(),
+        message: result
+            .map(|output| output.trim().to_string())
+            .unwrap_or_else(|error| error.to_string()),
+        latency_ms: Some(elapsed.as_millis() as u64),
+        error_code,
+    }
+}
+
 fn run_probe(
     db: &Database,
     connection: &DatabaseConnection,
@@ -1272,10 +1234,10 @@ fn run_probe(
             display_database_engine(&connection.engine)
         ));
     }
-    let output = match normalize_engine(&connection.engine).as_str() {
+    match normalize_engine(&connection.engine).as_str() {
         "redis" => {
             let command = redis_command(connection, password.is_some(), "PING", None);
-            execute_remote(db, connection.server_id, &command, password)?
+            execute_remote(db, connection, &command, password)?;
         }
         "mongodb" => {
             let command = mongo_command(
@@ -1283,17 +1245,13 @@ fn run_probe(
                 "db.runCommand({ ping: 1 }).ok",
                 password.is_some(),
             )?;
-            execute_remote(db, connection.server_id, &command, password)?
+            execute_remote(db, connection, &command, password)?;
         }
-        _ => execute_remote_sql(db, connection, password, "SELECT 1", None)?,
-    };
-    if output.exit_code != 0 {
-        return Err(AppError::Custom(database_command_error(
-            &output.stderr,
-            output.exit_code,
-        )));
+        _ => {
+            execute_remote_sql(db, connection, password, "SELECT 1", None)?;
+        }
     }
-    Ok(output.stdout)
+    Ok("远程数据库连接成功".into())
 }
 
 fn execute_remote_sql(
@@ -1302,9 +1260,9 @@ fn execute_remote_sql(
     password: Option<&str>,
     sql: &str,
     database_name: Option<&str>,
-) -> Result<WorkbenchCommandResult, AppError> {
+) -> Result<String, AppError> {
     let command = build_sql_command(connection, password.is_some(), sql, database_name)?;
-    execute_remote(db, connection.server_id, &command, password)
+    execute_remote(db, connection, &command, password)
 }
 
 fn build_sql_command(
@@ -2105,68 +2063,216 @@ fn parse_single_column_output(stdout: &str) -> Vec<String> {
     lines
 }
 
-fn database_command_error(stderr: &str, exit_code: i32) -> String {
-    if stderr.trim().is_empty() {
-        format!("数据库命令失败（退出码 {}）", exit_code)
-    } else {
-        stderr.trim().to_string()
+fn ssh_failure(code: SshErrorCode) -> RemoteDatabaseFailure {
+    // ssh2 未导出 libssh2.h 的错误常量。按稳定数值识别超时和通道中断。
+    match code {
+        SshErrorCode::Session(-9 | -30) => RemoteDatabaseFailure::Timeout,
+        SshErrorCode::Session(-7 | -13 | -26 | -27 | -43) => RemoteDatabaseFailure::Interrupted,
+        _ => RemoteDatabaseFailure::UnknownTransport,
     }
+}
+
+fn ssh_io_failure(kind: io::ErrorKind, code: Option<SshErrorCode>) -> RemoteDatabaseFailure {
+    match kind {
+        io::ErrorKind::TimedOut => RemoteDatabaseFailure::Timeout,
+        io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::UnexpectedEof => RemoteDatabaseFailure::Interrupted,
+        io::ErrorKind::Other => code.map_or(RemoteDatabaseFailure::UnknownTransport, ssh_failure),
+        _ => RemoteDatabaseFailure::UnknownTransport,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CliStream {
+    Stdout,
+    Stderr,
+}
+
+fn read_cli_stream(
+    stream: &mut impl Read,
+    buffer: &mut [u8],
+    last_error: impl FnOnce() -> Option<SshErrorCode>,
+) -> Result<usize, RemoteDatabaseFailure> {
+    match stream.read(buffer) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(0)
+        }
+        // ssh2 将大部分 libssh2 读取错误转换为 Other，立即读取原始状态码。
+        Err(error) => Err(ssh_io_failure(error.kind(), last_error())),
+        Ok(size) => Ok(size),
+    }
+}
+
+fn read_cli_streams(
+    mut read: impl FnMut(CliStream, &mut [u8]) -> Result<usize, RemoteDatabaseFailure>,
+    eof: impl Fn() -> bool,
+    idle_timeout: Duration,
+) -> Result<(Vec<u8>, Vec<u8>), RemoteDatabaseFailure> {
+    const STDERR_LIMIT: usize = 32 * 1024;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let mut last_progress = Instant::now();
+    // 交替排空两个流，避免 stderr 占满 SSH 接收窗口而阻塞 stdout。
+    while !eof() {
+        let out_len = read(CliStream::Stdout, &mut buffer)?;
+        stdout.extend_from_slice(&buffer[..out_len]);
+        let err_len = read(CliStream::Stderr, &mut buffer)?;
+        let retained = err_len.min(STDERR_LIMIT.saturating_sub(stderr.len()));
+        stderr.extend_from_slice(&buffer[..retained]);
+        if out_len != 0 || err_len != 0 {
+            last_progress = Instant::now();
+        } else if !eof() {
+            if last_progress.elapsed() >= idle_timeout {
+                return Err(RemoteDatabaseFailure::Timeout);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok((stdout, stderr))
+}
+
+fn cli_authentication_failed(engine: &str, line: &str) -> bool {
+    match engine {
+        "postgresql" => {
+            let Some(detail) = line.strip_prefix("psql: error: ") else {
+                return false;
+            };
+            let fatal = if detail.starts_with("connection to server ") {
+                detail.split_once(" failed: ").map(|(_, fatal)| fatal)
+            } else {
+                Some(detail)
+            };
+            fatal
+                .and_then(|value| value.strip_prefix("FATAL:"))
+                .is_some_and(|value| {
+                    let value = value.trim_start();
+                    value.starts_with("28P01:")
+                        || value.starts_with("password authentication failed for user ")
+                })
+        }
+        "redis" => {
+            let detail = line
+                .strip_prefix("AUTH failed: ")
+                .or_else(|| line.strip_prefix("(error) "))
+                .unwrap_or(line);
+            matches!(detail.split_ascii_whitespace().next(), Some("WRONGPASS" | "NOAUTH"))
+        }
+        "mongodb" => matches!(
+            line,
+            "MongoServerError: Authentication failed." | "MongoServerError: Authentication failed"
+        ),
+        "clickhouse" => line.starts_with("Code: 516.") && line.contains("(AUTHENTICATION_FAILED)"),
+        _ => false,
+    }
+}
+
+fn checked_cli_output(
+    engine: &str,
+    stdout: Vec<u8>,
+    stderr: &[u8],
+    exit_code: i32,
+    password: Option<&str>,
+) -> Result<String, RemoteDatabaseFailure> {
+    if exit_code != 0 {
+        let authentication = String::from_utf8_lossy(stderr)
+            .lines()
+            .any(|line| cli_authentication_failed(engine, line.trim()));
+        return Err(if authentication {
+            RemoteDatabaseFailure::Authentication
+        } else {
+            RemoteDatabaseFailure::UnknownCliExit
+        });
+    }
+    let output = String::from_utf8(stdout).map_err(|_| RemoteDatabaseFailure::UnknownTransport)?;
+    Ok(match password.filter(|value| !value.is_empty()) {
+        Some(password) => output.replace(password, "[REDACTED]"),
+        None => output,
+    })
 }
 
 fn execute_remote(
     db: &Database,
-    server_id: i64,
+    connection: &DatabaseConnection,
     command: &str,
     password: Option<&str>,
-) -> Result<WorkbenchCommandResult, AppError> {
+) -> Result<String, AppError> {
     validate_cli_password(password)?;
-    let (_, session): (_, Session) = ServerService::connect_terminal(
+    let (_, session) = ServerService::connect_terminal(
         db,
         &TerminalOpenRequest {
-            server_id,
+            server_id: connection.server_id,
             password: None,
             private_key_path: None,
             passphrase: None,
         },
-    )?;
+    )
+    .map_err(|error| match error {
+        AppError::SshCredentialRebindRequired => error,
+        AppError::NotFound(_) => AppError::NotFound("数据库归属服务器不存在".into()),
+        AppError::Io(error) => ssh_io_failure(error.kind(), None).into(),
+        _ => RemoteDatabaseFailure::UnknownTransport.into(),
+    })?;
     let mut channel = session
         .channel_session()
-        .map_err(|error| AppError::Custom(format!("创建数据库 SSH 通道失败: {error}")))?;
-    // 无 PTY，丢弃提示和诊断，避免客户端错误回显凭据。
-    if password.is_some() {
-        channel
-            .handle_extended_data(ssh2::ExtendedData::Ignore)
-            .map_err(|_| AppError::Custom("隔离数据库客户端诊断输出失败".into()))?;
-    }
+        .map_err(|error| ssh_failure(error.code()))?;
+    let last_error = || ssh2::Error::last_session_error(&session).map(|error| error.code());
     channel
         .exec(command)
-        .map_err(|_| AppError::Custom("启动数据库客户端失败".into()))?;
+        .map_err(|error| ssh_failure(error.code()))?;
     if let Some(password) = password {
-        write_cli_password(&mut channel, password)?;
+        write_cli_password(&mut channel, password).map_err(|error| {
+            ssh_io_failure(error.kind(), last_error())
+        })?;
     }
     channel
         .send_eof()
-        .map_err(|_| AppError::Custom("关闭数据库客户端输入失败".into()))?;
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    channel
-        .read_to_string(&mut stdout)
-        .map_err(|_| AppError::Custom("读取数据库客户端输出失败".into()))?;
-    if password.is_none() {
-        channel
-            .stderr()
-            .read_to_string(&mut stderr)
-            .map_err(|_| AppError::Custom("读取数据库客户端诊断失败".into()))?;
-    }
+        .map_err(|error| ssh_failure(error.code()))?;
+    let mut stdout = channel.stream(0);
+    let mut stderr = channel.stderr();
+    // 无 PTY。stderr 仅在 Rust 进程内用于固定分类，输出、错误和日志均不返回诊断原文。
+    let idle_timeout = Duration::from_millis(u64::from(session.timeout().max(1)));
+    session.set_blocking(false);
+    let output = read_cli_streams(
+        |stream, buffer| match stream {
+            CliStream::Stdout => read_cli_stream(&mut stdout, buffer, last_error),
+            CliStream::Stderr => read_cli_stream(&mut stderr, buffer, last_error),
+        },
+        || channel.eof(),
+        idle_timeout,
+    );
+    session.set_blocking(true);
+    let (stdout, stderr) = output?;
     channel
         .wait_close()
-        .map_err(|_| AppError::Custom("等待数据库客户端退出失败".into()))?;
-    Ok(cli_output(
+        .map_err(|error| ssh_failure(error.code()))?;
+    let status = channel
+        .exit_status()
+        .map_err(|error| ssh_failure(error.code()))?;
+    if channel
+        .exit_signal()
+        .map_err(|error| ssh_failure(error.code()))?
+        .exit_signal
+        .is_some()
+    {
+        return Err(RemoteDatabaseFailure::UnknownCliExit.into());
+    }
+    checked_cli_output(
+        &normalize_engine(&connection.engine),
         stdout,
-        stderr,
-        channel.exit_status().unwrap_or(1),
+        &stderr,
+        status,
         password,
-    ))
+    )
+    .map_err(AppError::from)
 }
 
 fn validate_cli_password(password: Option<&str>) -> Result<(), AppError> {
@@ -2178,41 +2284,11 @@ fn validate_cli_password(password: Option<&str>) -> Result<(), AppError> {
     Ok(())
 }
 
-fn write_cli_password(input: &mut impl Write, password: &str) -> Result<(), AppError> {
+fn write_cli_password(input: &mut impl Write, password: &str) -> io::Result<()> {
     input
         .write_all(password.as_bytes())
         .and_then(|()| input.write_all(b"\n"))
         .and_then(|()| input.flush())
-        .map_err(|_| AppError::Custom("写入数据库客户端认证输入失败".into()))
-}
-
-fn cli_output(
-    stdout: String,
-    stderr: String,
-    exit_code: i32,
-    password: Option<&str>,
-) -> WorkbenchCommandResult {
-    if let Some(password) = password.filter(|password| !password.is_empty()) {
-        // 丢弃认证调用的诊断和失败输出，成功结果中的原样回显也需遮蔽。
-        return WorkbenchCommandResult {
-            stdout: if exit_code == 0 {
-                stdout.replace(password, "[REDACTED]")
-            } else {
-                String::new()
-            },
-            stderr: if exit_code == 0 {
-                String::new()
-            } else {
-                format!("数据库客户端执行失败（退出码 {exit_code}），请检查凭据和服务连接")
-            },
-            exit_code,
-        };
-    }
-    WorkbenchCommandResult {
-        stdout,
-        stderr,
-        exit_code,
-    }
 }
 
 #[cfg(test)]
@@ -2632,7 +2708,7 @@ mod tests {
     #[test]
     fn cli_credentials_travel_only_through_stdin_and_outputs_are_redacted() {
         use super::{
-            build_sql_command, cli_output, database_command_error, mongo_command, redis_command,
+            build_sql_command, checked_cli_output, mongo_command, redis_command,
             validate_cli_password, write_cli_password,
         };
         let password = "Synthetic ' \" $ \\ 中文";
@@ -2669,24 +2745,145 @@ mod tests {
         write_cli_password(&mut stdin, password).expect("write dedicated input");
         assert_eq!(stdin, format!("{password}\n").as_bytes());
         assert!(validate_cli_password(Some("invalid\nline")).is_err());
-        let failed = cli_output(
-            password.into(),
-            format!("echoed {password}"),
+        let diagnostic = format!("echoed {password}");
+        let failed = checked_cli_output(
+            "redis",
+            password.as_bytes().to_vec(),
+            diagnostic.as_bytes(),
             1,
             Some(password),
-        );
-        assert!(failed.stdout.is_empty());
-        assert!(!failed.stderr.contains("Synthetic"));
-        let error = AppError::Custom(database_command_error(&failed.stderr, failed.exit_code));
-        assert!(!String::from(error).contains("Synthetic"));
-        let ok = cli_output(
-            format!("column\n{password}"),
-            password.into(),
+        )
+        .expect_err("reject failed CLI");
+        assert_eq!(failed, super::RemoteDatabaseFailure::UnknownCliExit);
+        assert!(!String::from(AppError::from(failed)).contains("Synthetic"));
+        let ok = checked_cli_output(
+            "redis",
+            format!("column\n{password}").into_bytes(),
+            password.as_bytes(),
             0,
             Some(password),
+        )
+        .expect("successful CLI stdout");
+        assert_eq!(ok, "column\n[REDACTED]");
+    }
+
+    #[test]
+    fn database_remote_failure_classifies_only_recognized_cli_authentication() {
+        use super::{checked_cli_output, probe_result, RemoteDatabaseFailure};
+
+        let password = "fixture-password";
+        let cases = [
+            ("postgresql", 2, "psql: error: connection to server at \"offline.invalid\" failed: FATAL:  password authentication failed for user \"fixture\""),
+            ("postgresql", 2, "psql: error: FATAL:  28P01: fixture-token"),
+            ("redis", 1, "AUTH failed: WRONGPASS invalid username-password pair"),
+            ("mongodb", 1, "MongoServerError: Authentication failed."),
+            ("clickhouse", 4, "Code: 516. DB::Exception: fixture-token (AUTHENTICATION_FAILED)"),
+        ];
+        for (engine, exit, stderr) in cases {
+            let stdout = b"fixture-password fixture-key".to_vec();
+            let stderr = format!("{stderr}\nfixture-token");
+            let error = checked_cli_output(engine, stdout, stderr.as_bytes(), exit, Some(password))
+                .expect_err("negative CLI result");
+            assert_eq!(error, RemoteDatabaseFailure::Authentication);
+            let legacy = probe_result(Err(error.into()), super::Duration::from_millis(7));
+            let object = CommandError::from(AppError::from(error));
+            assert_eq!(object.code, "RESOURCE_AUTH_REQUIRED");
+            assert_eq!(legacy.error_code, Some("RESOURCE_AUTH_REQUIRED"));
+            let combined = format!("{} {}", serde_json::to_string(&legacy).unwrap(), String::from(AppError::from(error)));
+            for secret in ["fixture-password", "fixture-key", "fixture-token", "offline.invalid", "psql:"] {
+                assert!(!combined.contains(secret));
+            }
+        }
+        for (engine, stderr) in [
+            ("postgresql", "psql: error: SQL failed with token fixture-token"),
+            ("postgresql", "AUTH failed: WRONGPASS fixture-token"),
+            ("redis", ""),
+            ("mongodb", "Authentication failed inside a query document"),
+        ] {
+            for password in [None, Some(password)] {
+                assert_eq!(
+                    checked_cli_output(engine, b"NOAUTH fixture-token".to_vec(), stderr.as_bytes(), 1, password),
+                    Err(RemoteDatabaseFailure::UnknownCliExit),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn database_remote_failure_classifies_both_read_streams_and_idle_timeout() {
+        use super::{io, probe_result, read_cli_stream, read_cli_streams, CliStream, Duration, RemoteDatabaseFailure, SshErrorCode};
+
+        struct FailingRead(io::ErrorKind);
+        impl io::Read for FailingRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "fixture-private-key fixture-token"))
+            }
+        }
+
+        let cases = [
+            (io::ErrorKind::ConnectionReset, None, RemoteDatabaseFailure::Interrupted, "RESOURCE_CONNECTION_INTERRUPTED"),
+            (io::ErrorKind::Other, Some(SshErrorCode::Session(-43)), RemoteDatabaseFailure::Interrupted, "RESOURCE_CONNECTION_INTERRUPTED"),
+            (io::ErrorKind::TimedOut, None, RemoteDatabaseFailure::Timeout, "RESOURCE_CONNECT_TIMEOUT"),
+            (io::ErrorKind::Other, Some(SshErrorCode::Session(-30)), RemoteDatabaseFailure::Timeout, "RESOURCE_CONNECT_TIMEOUT"),
+            (io::ErrorKind::Other, None, RemoteDatabaseFailure::UnknownTransport, "RESOURCE_SSH_UNKNOWN"),
+        ];
+        for (kind, code, expected, expected_code) in cases {
+            for failed_stdout in [true, false] {
+                let mut failed = FailingRead(kind);
+                let mut healthy = io::Cursor::new(b"partial fixture-key");
+                let err = read_cli_streams(
+                    |stream, buffer| {
+                        if matches!(stream, CliStream::Stdout) == failed_stdout {
+                            read_cli_stream(&mut failed, buffer, || code)
+                        } else {
+                            read_cli_stream(&mut healthy, buffer, || None)
+                        }
+                    },
+                    || false,
+                    Duration::ZERO,
+                )
+                .expect_err("transport failure");
+                assert_eq!(err, expected);
+                let json = serde_json::to_value(probe_result(Err(err.into()), Duration::ZERO)).unwrap();
+                assert_eq!(json["errorCode"], expected_code);
+                assert!(!json.to_string().contains("fixture"));
+            }
+        }
+        assert_eq!(
+            read_cli_streams(
+                |_, buffer| read_cli_stream(&mut FailingRead(io::ErrorKind::WouldBlock), buffer, || None),
+                || false,
+                Duration::ZERO,
+            ),
+            Err(RemoteDatabaseFailure::Timeout),
         );
-        assert_eq!(ok.stdout, "column\n[REDACTED]");
-        assert!(ok.stderr.is_empty());
+    }
+
+    #[test]
+    fn database_remote_failure_drains_stderr_without_returning_it() {
+        use super::{checked_cli_output, io, read_cli_stream, read_cli_streams, CliStream, Duration};
+        use std::cell::Cell;
+
+        let diagnostic = vec![b'x'; 65536];
+        let stdout = b"col\nvalue\n";
+        let remaining = Cell::new(diagnostic.len() + stdout.len());
+        let mut stdout = io::Cursor::new(stdout);
+        let mut stderr = io::Cursor::new(diagnostic);
+        let (output, diagnostic) = read_cli_streams(
+            |stream, buffer| {
+                let count = match stream {
+                    CliStream::Stdout => read_cli_stream(&mut stdout, buffer, || None),
+                    CliStream::Stderr => read_cli_stream(&mut stderr, buffer, || None),
+                }?;
+                remaining.set(remaining.get() - count);
+                Ok(count)
+            },
+            || remaining.get() == 0,
+            Duration::ZERO,
+        )
+        .expect("both streams drained");
+        assert_eq!(diagnostic.len(), 32 * 1024);
+        assert_eq!(checked_cli_output("redis", output, &diagnostic, 0, None).unwrap(), "col\nvalue\n");
     }
 
     fn store_connection(db: &Database, engine: &str, path: &str, capabilities: &str) -> i64 {

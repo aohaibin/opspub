@@ -1,6 +1,32 @@
 use serde::Serialize;
 use thiserror::Error;
 
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDatabaseFailure {
+    #[error("远程数据库拒绝认证")]
+    Authentication,
+    #[error("远程数据库 SSH 连接已中断")]
+    Interrupted,
+    #[error("远程数据库 SSH 操作超时")]
+    Timeout,
+    #[error("远程数据库客户端执行失败，原因未确定")]
+    UnknownCliExit,
+    #[error("远程数据库 SSH 通道操作失败，原因未确定")]
+    UnknownTransport,
+}
+
+impl RemoteDatabaseFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Authentication => "RESOURCE_AUTH_REQUIRED",
+            Self::Interrupted => "RESOURCE_CONNECTION_INTERRUPTED",
+            Self::Timeout => "RESOURCE_CONNECT_TIMEOUT",
+            Self::UnknownCliExit => "RESOURCE_CLI_UNKNOWN",
+            Self::UnknownTransport => "RESOURCE_SSH_UNKNOWN",
+        }
+    }
+}
+
 /// 应用统一错误类型（内部使用）
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -27,6 +53,9 @@ pub enum AppError {
 
     #[error("{0}")]
     ResourceAuthRequired(String),
+
+    #[error(transparent)]
+    RemoteDatabase(#[from] RemoteDatabaseFailure),
 
     #[error("SSH 凭据需重新绑定")]
     SshCredentialRebindRequired,
@@ -67,6 +96,7 @@ impl From<AppError> for CommandError {
             AppError::ResourceUnsupported(_) => "RESOURCE_UNSUPPORTED",
             AppError::ResourceInvalidConfig(_) => "RESOURCE_INVALID_CONFIG",
             AppError::ResourceAuthRequired(_) => "RESOURCE_AUTH_REQUIRED",
+            AppError::RemoteDatabase(failure) => failure.code(),
             AppError::SshCredentialRebindRequired => "SSH_CREDENTIAL_REBIND_REQUIRED",
             AppError::SftpUploadConflict(_) => "SFTP_UPLOAD_CONFLICT",
             AppError::Custom(_) => "INTERNAL",

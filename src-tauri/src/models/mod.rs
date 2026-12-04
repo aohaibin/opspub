@@ -922,6 +922,8 @@ pub struct DatabaseProbeResult {
     pub ok: bool,
     pub message: String,
     pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'static str>,
 }
 
 /// SQL 数据库中的表/视图摘要，用于数据库工作台的“结构”浏览器。

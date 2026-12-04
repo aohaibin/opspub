@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Button, Dropdown, Form, Input, Modal, Select, Switch, Table, message } from "antd";
+import { Button, Dropdown, Form, Input, Modal, Switch, Table, message } from "antd";
+import { Link } from "react-router-dom";
 import { open as openFile, save } from "@tauri-apps/plugin-dialog";
 import {
   Database,
@@ -16,8 +17,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Eye,
-  EyeOff,
-  Wifi,
   X,
   Download,
   RefreshCw,
@@ -33,11 +32,18 @@ import {
   Terminal,
   Pencil,
   Settings2,
+  Activity,
+  ChevronsUpDown,
+  Star,
 } from "lucide-react";
 import { getErrorMessage } from "@/lib/api/client";
 import { databaseApi, type DatabaseColumnItem, type DatabaseConnection, type DatabaseQueryResult, type DatabaseTableItem, type MongoCollectionItem, type RedisKeyItem } from "@/lib/api/database";
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
 import DatabaseDriverPackages from "@/pages/database/DatabaseDriverPackages";
+import ConnectionDialog from "@/pages/database/ConnectionDialog";
+import { agentUnavailable, connectionIssue, engineOption, filterConnections, tlsLabel, type ConnectionFilter, type ConnectionIssue } from "@/pages/database/connection-model";
+import { modulePath } from "@/navigation/modules";
+import { resourceConnectionApi } from "@/lib/api/resource-connection";
 import { fileApi } from "@/lib/api/file";
 import { serverApi } from "@/lib/api/server";
 import { useWorkbenchRuntime } from "../context";
@@ -45,6 +51,7 @@ import { useWorkbenchRuntime } from "../context";
 export type DatabaseSubTab = "sql" | "redis" | "mongodb";
 
 interface DbConnectionItem {
+  record: DatabaseConnection;
   id: string;
   serverId: number;
   name: string;
@@ -62,6 +69,7 @@ interface DbConnectionItem {
 }
 
 interface RedisConnectionItem {
+  record: DatabaseConnection;
   id: string;
   serverId: number;
   name: string;
@@ -92,12 +100,29 @@ interface DatabaseObjectGroup {
 type QueryRow = Record<string, string>;
 type ExportKind = "queryCsv" | "tableCsv" | "tableSql" | "databaseSql";
 
-function DatabaseError({ label, error, retry }: { label: string; error: string; retry?: () => void }) {
+function DatabaseError({ label, error, retry, retryLabel = "重试", edit, create }: {
+  label: string;
+  error: string | ConnectionIssue;
+  retry?: () => void;
+  retryLabel?: string;
+  edit?: () => void;
+  create?: () => void;
+}) {
+  const issue = typeof error === "string" ? undefined : error;
+  const canEdit = issue?.kind === "auth" || issue?.kind === "config" || issue?.kind === "remote-command";
+  const canRetry = issue?.kind !== "policy" && issue?.kind !== "unsupported" && issue?.kind !== "agent";
   return (
     <div role="alert" className="min-w-0 break-words rounded-md border border-[var(--border)] bg-[var(--bg-secondary)] p-2 text-xs">
       <div className="font-medium text-[var(--danger)]">{label}</div>
-      <div className="mt-1 whitespace-pre-wrap text-[var(--text-primary)]">{error}</div>
-      {retry && <Button className="mt-2" size="small" onClick={retry}>重试</Button>}
+      <div className="mt-1 whitespace-pre-wrap text-[var(--text-primary)]">{typeof error === "string" ? error : error.text}</div>
+      <div className="flex flex-wrap gap-2">
+        {edit && canEdit && <Button className="mt-2" size="small" onClick={edit}>编辑连接</Button>}
+        {(issue?.kind === "ssh-auth" || issue?.kind === "remote-output" || issue?.kind === "disconnected" || issue?.kind === "timeout") && (
+          <Link className="mt-2 inline-flex items-center rounded border border-[var(--border)] px-2 py-0.5" to={modulePath("servers")}>打开服务器页</Link>
+        )}
+        {create && issue?.kind === "agent" && <Button className="mt-2" size="small" onClick={create}>新建受支持的连接</Button>}
+        {retry && canRetry && <Button className="mt-2" size="small" onClick={retry}>{retryLabel}</Button>}
+      </div>
     </div>
   );
 }
@@ -129,16 +154,7 @@ function getSqlSuggestions(sql: string, caret: number, tableNames: string[]) {
 }
 
 function displayEngineName(engine: string): string {
-  if (engine.toLowerCase() === "sqlite") return "SQLite";
-  if (engine.toLowerCase() === "mysql") return "MySQL";
-  if (engine.toLowerCase() === "mariadb") return "MariaDB";
-  if (engine.toLowerCase() === "postgresql") return "PostgreSQL";
-  if (engine.toLowerCase() === "oracle") return "Oracle";
-  if (["sqlserver", "mssql", "microsoft sql server"].includes(engine.toLowerCase())) return "Microsoft SQL Server";
-  if (engine.toLowerCase() === "mongodb") return "MongoDB";
-  if (engine.toLowerCase() === "redis") return "Redis";
-  if (engine.toLowerCase() === "clickhouse") return "ClickHouse";
-  return engine;
+  return engineOption(engine)?.label ?? engine;
 }
 
 const SQL_ENGINE_GROUP_ORDER = ["MySQL", "PostgreSQL", "Oracle", "SQLite", "Microsoft SQL Server", "MariaDB", "ClickHouse"];
@@ -152,9 +168,27 @@ const SQL_ENGINE_GROUP_STYLES: Record<string, { icon: string; badge: string; rai
   ClickHouse: { icon: "text-orange-400", badge: "border-orange-500/30 bg-orange-500/10 text-orange-300", rail: "border-orange-500/40" },
 };
 
-function isLoopbackHost(host: string): boolean {
-  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return normalized === "localhost" || normalized === "::1" || /^127(?:\.\d{1,3}){3}$/.test(normalized);
+type ConnectionItem = DbConnectionItem | RedisConnectionItem;
+type Diagnosis = { status: "running" } | { status: "ok"; latencyMs: number | null } | { status: "error"; issue: ConnectionIssue };
+
+const TREE_PREFS_KEY = "opspub.database.connection-tree";
+const QUICK_FILTERS: Array<{ value: ConnectionFilter; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "favorite", label: "收藏" },
+  { value: "recent", label: "最近使用" },
+  { value: "production", label: "生产保护" },
+];
+
+function readTreePreferences(): { favorites: string[]; recent: string[] } {
+  try {
+    const value = JSON.parse(localStorage.getItem(TREE_PREFS_KEY) ?? "{}");
+    const ids = (items: unknown) => Array.isArray(items)
+      ? [...new Set(items.filter((id): id is string => typeof id === "string" && /^\d+$/.test(id)))]
+      : [];
+    return { favorites: ids(value?.favorites), recent: ids(value?.recent).slice(0, 20) };
+  } catch {
+    return { favorites: [], recent: [] };
+  }
 }
 
 function groupDatabaseObjects(items: DatabaseTableItem[]): DatabaseObjectGroup[] {
@@ -215,7 +249,11 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const [serverFilter, setServerFilter] = useState(hostScoped && server ? String(server.id) : "all");
   const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
   const [expandedConnectionIds, setExpandedConnectionIds] = useState<Record<string, boolean>>({});
-  const [expandedSqlEngineGroups, setExpandedSqlEngineGroups] = useState<Record<string, boolean>>({ MySQL: true });
+  const [expandedEngineGroups, setExpandedEngineGroups] = useState<Record<string, boolean>>({});
+  const [treeQuickFilter, setTreeQuickFilter] = useState<ConnectionFilter>("all");
+  const [treePreferences, setTreePreferences] = useState(readTreePreferences);
+  const [diagnosis, setDiagnosis] = useState<Record<string, Diagnosis>>({});
+  const probeRequests = useRef(new Map<string, symbol>());
   const [historyOpen, setHistoryOpen] = useState(false);
   const [snippetsOpen, setSnippetsOpen] = useState(false);
   const [queryHistory, setQueryHistory] = useState<Array<{ sql: string; createdAt: string }>>([]);
@@ -223,21 +261,22 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const [availableServers, setAvailableServers] = useState<Array<{ id: number; alias: string; hostname: string; port: number }>>([]);
   const [databaseOptions, setDatabaseOptions] = useState<Record<string, string[]>>({});
   const [databaseLoading, setDatabaseLoading] = useState<Record<string, boolean>>({});
-  const [databaseErrors, setDatabaseErrors] = useState<Record<string, string>>({});
+  const [databaseErrors, setDatabaseErrors] = useState<Record<string, ConnectionIssue | null>>({});
   const [databaseObjects, setDatabaseObjects] = useState<Record<string, DatabaseTableItem[]>>({});
   const [databaseObjectLoading, setDatabaseObjectLoading] = useState<Record<string, boolean>>({});
-  const [databaseObjectErrors, setDatabaseObjectErrors] = useState<Record<string, string>>({});
+  const [databaseObjectErrors, setDatabaseObjectErrors] = useState<Record<string, ConnectionIssue | null>>({});
   const databaseRequests = useRef(new Map<string, symbol>());
-  const objectRequests = useRef(new Set<string>());
+  const objectRequests = useRef(new Map<string, symbol>());
   const [expandedDatabaseKeys, setExpandedDatabaseKeys] = useState<Record<string, boolean>>({});
   const [expandedObjectGroupKeys, setExpandedObjectGroupKeys] = useState<Record<string, boolean>>({});
   const [structureOpen, setStructureOpen] = useState(false);
   const [structureLoading, setStructureLoading] = useState(false);
   const [structureTables, setStructureTables] = useState<DatabaseTableItem[]>([]);
+  const [structureError, setStructureError] = useState<ConnectionIssue | null>(null);
   const [selectedTable, setSelectedTable] = useState<DatabaseTableItem | null>(null);
   const [tableColumns, setTableColumns] = useState<DatabaseColumnItem[]>([]);
   const [tableColumnsLoading, setTableColumnsLoading] = useState(false);
-  const [tableColumnsError, setTableColumnsError] = useState("");
+  const [tableColumnsError, setTableColumnsError] = useState<ConnectionIssue | null>(null);
   const tableRequest = useRef(0);
   const [columnModalOpen, setColumnModalOpen] = useState(false);
   const [columnForm] = Form.useForm();
@@ -267,7 +306,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const [selectedDb, setSelectedDb] = useState<string>("");
   const [executing, setExecuting] = useState(false);
   const [queryResult, setQueryResult] = useState<DatabaseQueryResult | null>(null);
-  const [queryError, setQueryError] = useState("");
+  const [queryError, setQueryError] = useState<ConnectionIssue | null>(null);
   const [exportError, setExportError] = useState("");
   const [schemaExportError, setSchemaExportError] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -286,38 +325,15 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const [redisValue, setRedisValue] = useState<string | null>(null);
   const [mongoCollections, setMongoCollections] = useState<MongoCollectionItem[]>([]);
   const [mongoDocuments, setMongoDocuments] = useState<QueryRow[]>([]);
-  const [browserError, setBrowserError] = useState("");
+  const [browserError, setBrowserError] = useState<{ label: string; issue: ConnectionIssue; retry: () => void } | null>(null);
   const browserRequest = useRef(0);
 
-  // 新建 DB 凭据弹窗 (截图 2 & 3)
-  const [dbModalOpen, setDbModalOpen] = useState(false);
-  const [editingConnection, setEditingConnection] = useState<DbConnectionItem | null>(null);
-  const [editingRedisConnection, setEditingRedisConnection] = useState<RedisConnectionItem | null>(null);
+  const [connectionDialog, setConnectionDialog] = useState<{ preset: string; editing?: DatabaseConnection; defaultServerId?: number } | null>(null);
   const [detailConnection, setDetailConnection] = useState<DbConnectionItem | RedisConnectionItem | null>(null);
-  const [dbForm] = Form.useForm();
-  const [dbFormKey, setDbFormKey] = useState(0);
-  const [dbFormInitialValues, setDbFormInitialValues] = useState<Record<string, unknown>>({});
-  const selectedDbType = Form.useWatch("type", dbForm) as string | undefined;
-  const isSqliteForm = selectedDbType === "SQLite";
-  const [dbProdProtect, setDbProdProtect] = useState(false);
-  const [dbSshTunnel, setDbSshTunnel] = useState(false);
-  const [dbPasswordVisible, setDbPasswordVisible] = useState(false);
-  const [testDbLoading, setTestDbLoading] = useState(false);
-  const [dbValidationFailed, setDbValidationFailed] = useState(false);
-
-  // 新建 Redis 连接弹窗 (截图 5)
-  const [redisModalOpen, setRedisModalOpen] = useState(false);
-  const [redisForm] = Form.useForm();
-  const [redisFormKey, setRedisFormKey] = useState(0);
-  const [redisFormInitialValues, setRedisFormInitialValues] = useState<Record<string, unknown>>({});
-  const [redisProdProtect, setRedisProdProtect] = useState(false);
-  const [redisSshTunnel, setRedisSshTunnel] = useState(false);
-  const [redisPasswordVisible, setRedisPasswordVisible] = useState(false);
-  const [testRedisLoading, setTestRedisLoading] = useState(false);
-  const [redisValidationFailed, setRedisValidationFailed] = useState(false);
 
   const mapConnection = (connection: DatabaseConnection, aliases = serverNames): DbConnectionItem | RedisConnectionItem => {
     const base = {
+      record: connection,
       id: String(connection.id),
       serverId: connection.serverId,
       name: connection.name,
@@ -329,7 +345,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       aiTier: connection.aiTier,
       createdAt: connection.createdAt,
     };
-    if (connection.engine === "redis") {
+    if (displayEngineName(connection.engine) === "Redis") {
       return {
         ...base,
         type: "Redis",
@@ -339,30 +355,57 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     }
     return {
       ...base,
-      type: connection.engine === "mongodb" ? "MongoDB" : connection.engine === "sqlite" ? "SQLite" : displayEngineName(connection.engine),
+      type: displayEngineName(connection.engine),
       user: connection.username,
-      database: connection.databaseName,
+      database: connection.namespace || connection.databaseName,
       prodDatabases: connection.prodDatabases,
     };
   };
 
   useEffect(() => {
+    try { localStorage.setItem(TREE_PREFS_KEY, JSON.stringify(treePreferences)); } catch { /* 仍保留会话内筛选 */ }
+  }, [treePreferences]);
+
+  const rememberConnection = (id: string) => setTreePreferences((current) => ({
+    ...current, recent: [id, ...current.recent.filter((entry) => entry !== id)].slice(0, 20),
+  }));
+
+  const toggleFavorite = (id: string) => setTreePreferences((current) => ({
+    ...current,
+    favorites: current.favorites.includes(id) ? current.favorites.filter((entry) => entry !== id) : [...current.favorites, id],
+  }));
+
+  useEffect(() => {
     let cancelled = false;
     setListLoading(true);
     setListError("");
-    void Promise.all([databaseApi.list(), serverApi.list()])
+    const listConnections = async () => {
+      const connections: DatabaseConnection[] = [];
+      let cursor: number | null = null;
+      do {
+        const page = await resourceConnectionApi.list({ cursor });
+        if (cancelled) return connections;
+        connections.push(...page.items);
+        cursor = page.nextCursor;
+      } while (cursor !== null);
+      return connections;
+    };
+    // 服务器别名暂时不可用时，仍保留所有连接的访问入口。
+    void Promise.all([listConnections(), serverApi.list().catch(() => null)])
       .then(([connections, servers]) => {
         if (cancelled) return;
-        const aliases = Object.fromEntries(servers.map((item) => [item.id, item.alias]));
-        setServerNames(aliases);
-        setAvailableServers(servers.map((item) => ({ id: item.id, alias: item.alias, hostname: item.hostname, port: item.port })));
+        const aliases = servers ? Object.fromEntries(servers.map((item) => [item.id, item.alias])) : serverNames;
+        if (servers) {
+          setServerNames(aliases);
+          setAvailableServers(servers.map((item) => ({ id: item.id, alias: item.alias, hostname: item.hostname, port: item.port })));
+        }
         const mapped = connections.map((connection) => mapConnection(connection, aliases));
         setSqlConnections(mapped.filter((connection): connection is DbConnectionItem => connection.type !== "Redis" && connection.type !== "MongoDB"));
         setRedisConnections(mapped.filter((connection): connection is RedisConnectionItem => connection.type === "Redis"));
         setMongoConnections(mapped.filter((connection): connection is DbConnectionItem => connection.type === "MongoDB"));
       })
       .catch((error) => {
-        if (!cancelled) setListError(getErrorMessage(error));
+          if (!cancelled) setListError(connectionIssue(error, "无法读取本地连接列表。请重试。")?.text ?? "");
       })
       .finally(() => {
         if (!cancelled) setListLoading(false);
@@ -398,10 +441,10 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const matchesObject = (item: DatabaseTableItem) => matchesTreeSearch(item.name, item.tableType);
   const matchesDatabase = (connectionId: string, name: string) =>
     matchesTreeSearch(name) || (databaseObjects[`${connectionId}:${name}`] ?? []).some(matchesObject);
-  const filteredConnections = activeConnections.filter((connection) =>
+  const filteredConnections = filterConnections<ConnectionItem>(activeConnections.filter((connection) =>
     (serverFilter === "all" || String(connection.serverId) === serverFilter) &&
     (matchesConnection(connection) || (databaseOptions[connection.id] ?? []).some((name) => matchesDatabase(connection.id, name))),
-  );
+  ), treeQuickFilter, treePreferences.favorites, treePreferences.recent);
 
   const sqlConnectionGroups = (() => {
     const groups = new Map<string, Array<DbConnectionItem | RedisConnectionItem>>();
@@ -409,7 +452,8 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       const engine = displayEngineName(connection.type);
       groups.set(engine, [...(groups.get(engine) ?? []), connection]);
     });
-    return [...groups.entries()]
+    const entries = [...groups.entries()];
+    return (treeQuickFilter === "recent" ? entries : entries
       .sort(([left], [right]) => {
         const leftIndex = SQL_ENGINE_GROUP_ORDER.indexOf(left);
         const rightIndex = SQL_ENGINE_GROUP_ORDER.indexOf(right);
@@ -417,7 +461,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
         if (leftIndex < 0) return 1;
         if (rightIndex < 0) return -1;
         return leftIndex - rightIndex;
-      })
+      }))
       .map(([engine, connections]) => ({ engine, connections }));
   })();
 
@@ -429,7 +473,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const clearQueryResult = () => {
     queryRequest.current += 1;
     setQueryResult(null);
-    setQueryError("");
+    setQueryError(null);
     setExportError("");
     setExporting(false);
     setExecuting(false);
@@ -449,7 +493,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     tableRequest.current += 1;
     selectTableTarget(null);
     setTableColumns([]);
-    setTableColumnsError("");
+    setTableColumnsError(null);
     setTableColumnsLoading(false);
   };
 
@@ -465,12 +509,13 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     setStructureOpen(false);
     setStructureLoading(false);
     setStructureTables([]);
+    setStructureError(null);
     setSqlSuggestions([]);
     setRedisKeys([]);
     setRedisValue(null);
     setMongoCollections([]);
     setMongoDocuments([]);
-    setBrowserError("");
+    setBrowserError(null);
     browserRequest.current += 1;
   };
 
@@ -495,15 +540,62 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       && (!requiresCurrentQuery || queryRequest.current === query);
   };
 
-  const selectConnection = (connection: DbConnectionItem | RedisConnectionItem) => {
+  const selectConnection = (connection: ConnectionItem, loadObjects = true) => {
+    rememberConnection(connection.id);
     if (target.current.connectionId !== connection.id) {
       selectTarget(connection.id, "database" in connection ? connection.database ?? "" : "");
     }
     setExpandedConnectionIds((current) => ({ ...current, [connection.id]: true }));
-    if (connection.type !== "MongoDB" && connection.type !== "Redis") {
+    if (loadObjects && connection.type !== "MongoDB" && connection.type !== "Redis" && connection.record.capabilities?.listNamespaces !== false) {
       void handleLoadSqlDatabases(connection.id, true);
     }
   };
+
+  const clearConnectionStatus = (id: string) => {
+    probeRequests.current.delete(id);
+    databaseRequests.current.delete(id);
+    for (const key of objectRequests.current.keys()) {
+      if (key.startsWith(`${id}:`)) objectRequests.current.delete(key);
+    }
+    setDiagnosis((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)));
+    setDatabaseOptions((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)));
+    setDatabaseLoading((current) => ({ ...current, [id]: false }));
+    setDatabaseErrors((current) => ({ ...current, [id]: null }));
+    const withoutObjects = <T,>(current: Record<string, T>) =>
+      Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith(`${id}:`)));
+    setDatabaseObjects(withoutObjects);
+    setDatabaseObjectErrors(withoutObjects);
+    setDatabaseObjectLoading(withoutObjects);
+  };
+
+  const diagnoseConnection = async (connection: ConnectionItem) => {
+    const { id, record } = connection;
+    if (record.capabilities?.testConnection === false || probeRequests.current.has(id)) return false;
+    const request = Symbol();
+    probeRequests.current.set(id, request);
+    setDiagnosis((current) => ({ ...current, [id]: { status: "running" } }));
+    try {
+      // 旧探针保留部分错误细节。界面仅显示归类后的恢复文案。
+      const result = await databaseApi.testSaved(record.id);
+      if (probeRequests.current.get(id) !== request) return false;
+      if (!result.ok) throw result;
+      setDiagnosis((current) => ({ ...current, [id]: { status: "ok", latencyMs: result.latencyMs } }));
+      return true;
+    } catch (error) {
+      if (probeRequests.current.get(id) !== request) return false;
+      const issue = connectionIssue(error, "诊断失败。请检查连接配置和服务状态后重试。", record.connectionMode === "agent");
+      setDiagnosis((current) => {
+        if (issue) return { ...current, [id]: { status: "error", issue } };
+        return Object.fromEntries(Object.entries(current).filter(([key]) => key !== id));
+      });
+      return false;
+    } finally {
+      if (probeRequests.current.get(id) === request) probeRequests.current.delete(id);
+    }
+  };
+
+  const objectIssue = (id: string, error: unknown, fallback: string) =>
+    connectionIssue(error, fallback, activeConnections.find((connection) => connection.id === id)?.record.connectionMode === "agent");
 
   const handleLoadSqlDatabases = async (
     connectionId: string,
@@ -525,7 +617,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     // 同一连接的列表刷新只采纳最近发出的请求。
     const request = Symbol();
     databaseRequests.current.set(connectionId, request);
-    setDatabaseErrors((current) => ({ ...current, [connectionId]: "" }));
+    setDatabaseErrors((current) => ({ ...current, [connectionId]: null }));
     setDatabaseLoading((current) => ({ ...current, [connectionId]: true }));
     try {
       const names = await databaseApi.listDatabases(Number(connectionId));
@@ -534,7 +626,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       selectDefault(names);
     } catch (error) {
       if (databaseRequests.current.get(connectionId) === request) {
-        setDatabaseErrors((current) => ({ ...current, [connectionId]: getErrorMessage(error) }));
+        setDatabaseErrors((current) => ({ ...current, [connectionId]: objectIssue(connectionId, error, "数据库列表读取失败。请重试加载。") }));
       }
     } finally {
       if (databaseRequests.current.get(connectionId) === request) {
@@ -549,19 +641,25 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     if (objectRequests.current.has(key)) return false;
     if (!force && Object.prototype.hasOwnProperty.call(databaseObjects, key)) return true;
 
-    objectRequests.current.add(key);
-    setDatabaseObjectErrors((current) => ({ ...current, [key]: "" }));
+    const request = Symbol();
+    objectRequests.current.set(key, request);
+    setDatabaseObjectErrors((current) => ({ ...current, [key]: null }));
     setDatabaseObjectLoading((current) => ({ ...current, [key]: true }));
     try {
       const objects = await databaseApi.listTables(Number(connectionId), databaseName);
+      if (objectRequests.current.get(key) !== request) return false;
       setDatabaseObjects((current) => ({ ...current, [key]: objects }));
       return true;
     } catch (error) {
-      setDatabaseObjectErrors((current) => ({ ...current, [key]: getErrorMessage(error) }));
+      if (objectRequests.current.get(key) === request) {
+        setDatabaseObjectErrors((current) => ({ ...current, [key]: objectIssue(connectionId, error, "未能读取库表对象。请重试加载。") }));
+      }
       return false;
     } finally {
-      objectRequests.current.delete(key);
-      setDatabaseObjectLoading((current) => ({ ...current, [key]: false }));
+      if (objectRequests.current.get(key) === request) {
+        objectRequests.current.delete(key);
+        setDatabaseObjectLoading((current) => ({ ...current, [key]: false }));
+      }
     }
   };
 
@@ -614,7 +712,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     } catch (error) {
       if (target.current === selection && queryRequest.current === request) {
         clearQueryResult();
-        setQueryError(getErrorMessage(error));
+        setQueryError(objectIssue(connectionId, error, "SQL 文件执行失败。请检查语句和执行权限。"));
       }
     }
   };
@@ -663,21 +761,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     if (!current) return;
     const connectionId = current.connection.id;
     if (current.kind === "connection") {
-      if (action === "reconnect") {
-        try {
-          const result = await databaseApi.testSaved(Number(connectionId));
-          if (!result.ok) throw new Error(result.message || "数据库连接测试失败");
+      if (action === "reconnect" || action === "test") {
+        if (await diagnoseConnection(current.connection) && action === "reconnect" && current.connection.record.capabilities?.listNamespaces !== false) {
           await handleLoadSqlDatabases(connectionId, true, true);
-        } catch (error) {
-          setDatabaseErrors((errors) => ({ ...errors, [connectionId]: getErrorMessage(error) }));
-        }
-      } else if (action === "test") {
-        try {
-          const result = await databaseApi.testSaved(Number(connectionId));
-          if (!result.ok) throw new Error(result.message || "数据库连接测试失败");
-          message.success(`连接测试成功${result.latencyMs == null ? "" : `，耗时 ${result.latencyMs}ms`}`);
-        } catch (error) {
-          setDatabaseErrors((errors) => ({ ...errors, [connectionId]: getErrorMessage(error) }));
         }
       } else if (action === "edit") {
         handleEditDbConnection(current.connection);
@@ -764,7 +850,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     const request = ++tableRequest.current;
     selectTableTarget(table);
     setTableColumns([]);
-    setTableColumnsError("");
+    setTableColumnsError(null);
     setTableColumnsLoading(true);
     // 编辑器立即跟随本次点击，慢返回的字段请求只更新对应表。
     updateCurrentTabSql(`SELECT * FROM ${table.name} LIMIT 100;`);
@@ -772,7 +858,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       const columns = await databaseApi.listColumns(Number(connectionId), databaseName, table.name);
       if (tableRequest.current === request) setTableColumns(columns);
     } catch (error) {
-      if (tableRequest.current === request) setTableColumnsError(getErrorMessage(error));
+      if (tableRequest.current === request) setTableColumnsError(objectIssue(connectionId, error, "字段读取失败。请重试加载。"));
     } finally {
       if (tableRequest.current === request) setTableColumnsLoading(false);
     }
@@ -1005,7 +1091,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       const result = await databaseApi.query(Number(connectionId), sql, databaseName);
       if (request === queryRequest.current) setQueryResult(result);
     } catch (error) {
-      if (request === queryRequest.current) setQueryError(getErrorMessage(error));
+      if (request === queryRequest.current) setQueryError(objectIssue(connectionId, error, "SQL 执行失败。请检查语句和执行权限。"));
     } finally {
       if (request === queryRequest.current) setExecuting(false);
     }
@@ -1059,326 +1145,33 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     message.info("SQL 编辑器已清空");
   };
 
-  // 打开新建 DB 凭据弹窗
-  const handleOpenDbModal = (presetType = "MySQL") => {
-    setEditingConnection(null);
-    setEditingRedisConnection(null);
-    setRedisModalOpen(false);
-    const defaultServerId = server?.id ?? availableServers[0]?.id;
-    setDbFormInitialValues({
-      server: presetType === "SQLite" ? "local" : defaultServerId ? `server-${defaultServerId}` : undefined,
-      type: presetType,
-      aiTier: "default",
-      port: presetType === "SQLite" ? "" : presetType === "PostgreSQL" ? "5432" : presetType === "MongoDB" ? "27017" : presetType === "Oracle" ? "1521" : presetType === "Microsoft SQL Server" ? "1433" : "3306",
-      host: presetType === "SQLite" ? "" : "127.0.0.1",
-      sqlitePath: "",
-    });
-    setDbFormKey((key) => key + 1);
-    setDbProdProtect(false);
-    setDbSshTunnel(presetType !== "SQLite");
-    setDbPasswordVisible(false);
-    setDbValidationFailed(false);
-    setDbModalOpen(true);
-  };
+  const handleOpenDbModal = (preset = "mysql") => setConnectionDialog({ preset });
 
   const handleEditDbConnection = (connection: DbConnectionItem | RedisConnectionItem) => {
-    if ("dbIndex" in connection) {
-      setEditingConnection(null);
-      setEditingRedisConnection(connection);
-      setDbModalOpen(false);
-      setRedisFormInitialValues({
-        name: connection.name,
-        server: `server-${connection.serverId}`,
-        type: "Redis",
-        aiTier: connection.aiTier,
-        host: connection.host,
-        port: connection.port,
-        dbIndex: connection.dbIndex,
-        password: "",
-        prodDbList: connection.prodDbList,
-      });
-      setRedisFormKey((key) => key + 1);
-      setRedisProdProtect(connection.isProdProtect);
-      setRedisSshTunnel(connection.sshTunnel);
-      setRedisPasswordVisible(false);
-      setRedisValidationFailed(false);
-      setRedisModalOpen(true);
-      return;
-    }
-    setEditingRedisConnection(null);
-    setEditingConnection(connection);
-    setRedisModalOpen(false);
-    setDbFormInitialValues({
-      name: connection.name,
-      server: connection.serverId === 0 ? "local" : `server-${connection.serverId}`,
-      type: connection.type,
-      aiTier: connection.aiTier,
-      host: connection.type === "SQLite" ? "" : connection.host,
-      sqlitePath: connection.type === "SQLite" ? connection.host : "",
-      port: connection.port,
-      user: connection.user,
-      database: connection.database,
-      password: "",
-      prodDatabases: connection.prodDatabases,
-    });
-    setDbFormKey((key) => key + 1);
-    setDbProdProtect(connection.isProdProtect);
-    setDbSshTunnel(
-      connection.sshTunnel || (connection.serverId > 0 && isLoopbackHost(connection.host)),
-    );
-    setDbPasswordVisible(false);
-    setDbValidationFailed(false);
-    setDbModalOpen(true);
+    setConnectionDialog({ preset: connection.record.engine, editing: connection.record });
   };
 
-  // 测试 DB 连接
-  const handleTestDbConn = async () => {
-    try {
-      const values = await dbForm.validateFields();
-      const isSqlite = values.type === "SQLite";
-      const serverId = isSqlite ? 0 : Number(String(values.server ?? "").replace("server-", ""));
-      if (!isSqlite && (!Number.isInteger(serverId) || serverId <= 0)) throw new Error("请选择 SSH 服务器");
-      if (isSqlite && !values.sqlitePath?.trim()) throw new Error("请选择 SQLite 数据库文件路径");
-      setTestDbLoading(true);
-      const probe = await databaseApi.testDraft({
-        connectionId: editingConnection ? Number(editingConnection.id) : undefined,
-        name: values.name || "临时连接",
-        serverId,
-        engine: values.type || "MySQL",
-        host: isSqlite ? values.sqlitePath.trim() : values.host || "127.0.0.1",
-        port: isSqlite ? 0 : Number(values.port || 3306),
-        username: isSqlite ? "" : values.user || "root",
-        databaseName: values.database || "",
-        password: isSqlite ? undefined : values.password || undefined,
-        isProdProtect: dbProdProtect,
-        prodDatabases: values.prodDatabases || "",
-        sshTunnel: isSqlite ? false : dbSshTunnel,
-        aiTier: values.aiTier || "default",
-      });
-      if (!probe.ok) throw new Error(probe.message || "数据库连接失败");
-      message.success(`连接测试成功（${probe.latencyMs ?? 0}ms）`);
-      return;
-    } catch (error) {
-      message.error(getErrorMessage(error));
-      return;
-    } finally {
-      setTestDbLoading(false);
-    }
-  };
+  const handleSavedConnection = (connection: DatabaseConnection) => {
+    const mapped = mapConnection(connection);
+    const replaceOrAppend = <T extends { id: string },>(items: T[], item: T) =>
+      items.some(({ id }) => id === item.id) ? items.map((entry) => entry.id === item.id ? item : entry) : [...items, item];
+    if ("dbIndex" in mapped) setRedisConnections((items) => replaceOrAppend(items, mapped));
+    else if (mapped.type === "MongoDB") setMongoConnections((items) => replaceOrAppend(items, mapped));
+    else setSqlConnections((items) => replaceOrAppend(items, mapped));
 
-  // 保存 DB 凭据
-  const handleSaveDbCredential = async () => {
-    try {
-      const values = await dbForm.validateFields();
-      const isSqlite = values.type === "SQLite";
-      const serverId = isSqlite ? 0 : Number(String(values.server ?? "").replace("server-", ""));
-      if (!isSqlite && (!Number.isInteger(serverId) || serverId <= 0)) throw new Error("请选择 SSH 服务器");
-      if (isSqlite && !values.sqlitePath?.trim()) throw new Error("请选择 SQLite 数据库文件路径");
-      const input = {
-        connectionId: editingConnection ? Number(editingConnection.id) : undefined,
-        name: values.name?.trim() || "",
-        serverId,
-        engine: values.type || "MySQL",
-        host: isSqlite ? values.sqlitePath.trim() : values.host || "127.0.0.1",
-        port: isSqlite ? 0 : Number(values.port || 3306),
-        username: isSqlite ? "" : values.user || "root",
-        databaseName: values.database || "",
-        password: isSqlite ? undefined : values.password || undefined,
-        isProdProtect: dbProdProtect,
-        prodDatabases: values.prodDatabases || "",
-        sshTunnel: isSqlite ? false : dbSshTunnel,
-        aiTier: values.aiTier || "default",
-      };
-      const created = editingConnection
-        ? await databaseApi.update(Number(editingConnection.id), input)
-        : await databaseApi.create(input);
-      const mapped = mapConnection(created);
-      const replaceOrAppend = (items: DbConnectionItem[]) => editingConnection
-        ? items.map((item) => item.id === mapped.id ? mapped as DbConnectionItem : item)
-        : [...items, mapped as DbConnectionItem];
-      if (mapped.type === "MongoDB") setMongoConnections(replaceOrAppend);
-      else setSqlConnections(replaceOrAppend);
-      selectTarget(mapped.id, "database" in mapped ? mapped.database || "" : "", true);
-      setExpandedConnectionIds((current) => ({ ...current, [mapped.id]: true }));
-      if (mapped.type !== "MongoDB") void handleLoadSqlDatabases(mapped.id, true, true);
-      setDbModalOpen(false);
-      setEditingConnection(null);
-      message.success(isSqlite
-        ? editingConnection ? "SQLite 连接已更新" : "SQLite 本机文件连接已保存"
-        : editingConnection ? "数据库连接已更新" : "数据库连接已保存，密码已写入系统凭据管理器");
-      return;
-    } catch (error) {
-      setDbValidationFailed(true);
-      message.error(getErrorMessage(error));
-      return;
-    }
-    /*
-      const values = await dbForm.validateFields();
-      if (!values.name?.trim()) {
-        setDbValidationFailed(true);
-        return;
-      }
-      setDbValidationFailed(false);
-
-      const newItem: DbConnectionItem = {
-        id: String(Date.now()),
-        name: values.name.trim(),
-        server: values.server || "💻 我的香草云 · 156.226.177.226:22000",
-        type: values.type || "MySQL",
-        host: values.host || "127.0.0.1",
-        port: values.port || "3306",
-        user: values.user || "root",
-        database: values.database,
-        isProdProtect: dbProdProtect,
-        prodDatabases: values.prodDatabases,
-        sshTunnel: dbSshTunnel,
-        aiTier: values.aiTier || "default",
-        createdAt: new Date().toLocaleString(),
-      };
-
-      if (newItem.type === "MongoDB") {
-        setMongoConnections((prev) => [...prev, newItem]);
-      } else {
-        setSqlConnections((prev) => [...prev, newItem]);
-        setSelectedDb(newItem.database || "db_ops_production");
-      }
-
-      setSelectedConnectionId(newItem.id);
-      setExpandedConnectionIds((current) => ({ ...current, [newItem.id]: true }));
-
-      setDbModalOpen(false);
-      message.success("✅ 数据库凭据已安全落库 (AES-256-GCM 硬件加密)");
-    } catch {
-      setDbValidationFailed(true);
-    }
-  };
-
-  // 打开新建 Redis 连接弹窗
-    */
-  };
-
-  const handleOpenRedisModal = () => {
-    setEditingRedisConnection(null);
-    setEditingConnection(null);
-    setDbModalOpen(false);
-    const defaultServerId = server?.id ?? availableServers[0]?.id;
-    setRedisFormInitialValues({
-      server: defaultServerId ? `server-${defaultServerId}` : undefined,
-      type: "Redis",
-      aiTier: "default",
-      port: "6379",
-      dbIndex: "0",
-    });
-    setRedisFormKey((key) => key + 1);
-    setRedisProdProtect(false);
-    setRedisSshTunnel(false);
-    setRedisPasswordVisible(false);
-    setRedisValidationFailed(false);
-    setRedisModalOpen(true);
-  };
-
-  // 测试 Redis 连接
-  const handleTestRedisConn = async () => {
-    try {
-      const values = await redisForm.validateFields();
-      const serverId = Number(String(values.server ?? "").replace("server-", ""));
-      if (!Number.isInteger(serverId) || serverId <= 0) throw new Error("请选择 SSH 服务器");
-      setTestRedisLoading(true);
-      const probe = await databaseApi.testDraft({
-        name: values.name || "临时 Redis",
-        serverId,
-        engine: "redis",
-        host: values.host || "127.0.0.1",
-        port: Number(values.port || 6379),
-        dbIndex: Number(values.dbIndex || 0),
-        password: values.password || undefined,
-        isProdProtect: redisProdProtect,
-        prodDbList: values.prodDbList || "",
-        sshTunnel: redisSshTunnel,
-        aiTier: values.aiTier || "default",
-      });
-      if (!probe.ok) throw new Error(probe.message || "Redis 连接失败");
-      message.success(`Redis PONG（${probe.latencyMs ?? 0}ms）`);
-      return;
-    } catch (error) {
-      message.error(getErrorMessage(error));
-      return;
-    } finally {
-      setTestRedisLoading(false);
-    }
-  };
-
-  // 保存 Redis 连接
-  const handleSaveRedisConn = async () => {
-    try {
-      const values = await redisForm.validateFields();
-      const serverId = Number(String(values.server ?? "").replace("server-", ""));
-      if (!Number.isInteger(serverId) || serverId <= 0) throw new Error("请选择 SSH 服务器");
-      const input = {
-        connectionId: editingRedisConnection ? Number(editingRedisConnection.id) : undefined,
-        name: values.name?.trim() || "",
-        serverId,
-        engine: "redis",
-        host: values.host || "127.0.0.1",
-        port: Number(values.port || 6379),
-        dbIndex: Number(values.dbIndex || 0),
-        password: values.password || undefined,
-        isProdProtect: redisProdProtect,
-        prodDbList: values.prodDbList || "",
-        sshTunnel: redisSshTunnel,
-        aiTier: values.aiTier || "default",
-      };
-      const created = editingRedisConnection
-        ? await databaseApi.update(Number(editingRedisConnection.id), input)
-        : await databaseApi.create(input);
-      const mapped = mapConnection(created) as RedisConnectionItem;
-      setRedisConnections((prev) => editingRedisConnection
-        ? prev.map((item) => item.id === mapped.id ? mapped : item)
-        : [...prev, mapped]);
-      selectTarget(mapped.id, "", true);
-      setRedisModalOpen(false);
-      setEditingRedisConnection(null);
-      message.success(`Redis 连接 [${mapped.name}] 保存成功`);
-      return;
-    } catch (error) {
-      setRedisValidationFailed(true);
-      message.error(getErrorMessage(error));
-      return;
-    }
-    /*
-      const values = await redisForm.validateFields();
-      if (!values.name?.trim()) {
-        setRedisValidationFailed(true);
-        return;
-      }
-      setRedisValidationFailed(false);
-
-      const newItem: RedisConnectionItem = {
-        id: String(Date.now()),
-        name: values.name.trim(),
-        server: values.server || "💻 我的香草云 · 156.226.177.226:22000",
-        type: "Redis",
-        host: values.host || "127.0.0.1",
-        port: values.port || "6379",
-        dbIndex: values.dbIndex || "0",
-        isProdProtect: redisProdProtect,
-        prodDbList: values.prodDbList,
-        sshTunnel: redisSshTunnel,
-        aiTier: values.aiTier || "default",
-        createdAt: new Date().toLocaleString(),
-      };
-
-      setRedisConnections((prev) => [...prev, newItem]);
-      setSelectedConnectionId(newItem.id);
-      setRedisModalOpen(false);
-      message.success(`✅ Redis 连接 [${newItem.name}] 保存成功`);
-    } catch {
-      setRedisValidationFailed(true);
-    }
-  };
-
-  // 顶部通用新建连接按键
-    */
+    const category = "dbIndex" in mapped ? "redis" : mapped.type === "MongoDB" ? "mongodb" : "sql";
+    if (serverFilter !== "all" && serverFilter !== String(mapped.serverId)) setServerFilter("all");
+    setSubTab(category);
+    setTreeQuickFilter("all");
+    setFilterText("");
+    setExpandedEngineGroups((current) => ({ ...current, [mapped.type]: true }));
+    clearConnectionStatus(mapped.id);
+    selectTarget(mapped.id, "database" in mapped ? mapped.database ?? "" : "", true);
+    rememberConnection(mapped.id);
+    setExpandedConnectionIds((current) => ({ ...current, [mapped.id]: true }));
+    if (category === "sql" && connection.capabilities?.listNamespaces !== false) void handleLoadSqlDatabases(mapped.id, true, true);
+    setConnectionDialog(null);
+    message.success("连接已保存");
   };
 
   const handleDeleteConnection = (connection: DbConnectionItem | RedisConnectionItem) => {
@@ -1390,7 +1183,12 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       cancelText: "取消",
       onOk: async () => {
         try {
-          await databaseApi.remove(Number(connection.id));
+          await resourceConnectionApi.remove(Number(connection.id));
+          clearConnectionStatus(connection.id);
+          setTreePreferences(({ favorites, recent }) => ({
+            favorites: favorites.filter((id) => id !== connection.id),
+            recent: recent.filter((id) => id !== connection.id),
+          }));
           setSqlConnections((items) => items.filter((item) => item.id !== connection.id));
           setRedisConnections((items) => items.filter((item) => item.id !== connection.id));
           setMongoConnections((items) => items.filter((item) => item.id !== connection.id));
@@ -1404,41 +1202,29 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleProbeSelectedConnection = async () => {
-    if (!selectedConnection) {
-      message.warning("请先在左侧连接树选择连接");
-      return;
-    }
-    await loadBrowserData(async (apply) => {
-      const probe = await databaseApi.testSaved(Number(selectedConnection.id));
-      if (!probe.ok) throw new Error(probe.message || "数据库连接失败");
-      if (selectedConnection.type === "Redis") {
-        const keys = await databaseApi.redisKeys(Number(selectedConnection.id), redisPattern);
-        apply(() => {
-          setRedisKeys(keys);
-          setRedisValue(null);
-        });
-      } else if (selectedConnection.type === "MongoDB") {
-        const collections = await databaseApi.mongoCollections(Number(selectedConnection.id));
-        apply(() => {
-          setMongoCollections(collections);
-          setMongoDocuments([]);
-        });
-      }
-      apply(() => message.success(`${selectedConnection.type} 连接测试成功`));
-    });
+    if (!selectedConnection) return;
+    const selection = target.current;
+    if (!await diagnoseConnection(selectedConnection) || target.current !== selection) return;
+    if (selectedConnection.type === "Redis") await handleLoadRedisKeys();
+    else if (selectedConnection.type === "MongoDB") await handleLoadMongoCollections();
   };
 
-  const loadBrowserData = async (load: (apply: (update: () => void) => void) => Promise<void>) => {
+  const loadBrowserData = async (
+    label: string,
+    load: (apply: (update: () => void) => void) => Promise<void>,
+  ) => {
+    if (!selectedConnection) return;
     const request = ++browserRequest.current;
     const apply = (update: () => void) => {
       if (browserRequest.current === request) update();
     };
     setExecuting(true);
-    setBrowserError("");
+    setBrowserError(null);
     try {
       await load(apply);
     } catch (error) {
-      apply(() => setBrowserError(getErrorMessage(error)));
+      const issue = objectIssue(selectedConnection.id, error, "对象读取失败。请重试加载。");
+      if (issue) apply(() => setBrowserError({ label, issue, retry: () => void loadBrowserData(label, load) }));
     } finally {
       apply(() => setExecuting(false));
     }
@@ -1446,7 +1232,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
   const handleLoadRedisKeys = async () => {
     if (!selectedConnection || selectedConnection.type !== "Redis") return;
-    await loadBrowserData(async (apply) => {
+    await loadBrowserData("无法加载 Redis 键", async (apply) => {
       const keys = await databaseApi.redisKeys(Number(selectedConnection.id), redisPattern);
       apply(() => {
         setRedisKeys(keys);
@@ -1458,7 +1244,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const handleReadRedisValue = async (key: string) => {
     if (!selectedConnection || selectedConnection.type !== "Redis") return;
     setRedisValue(null);
-    await loadBrowserData(async (apply) => {
+    await loadBrowserData("无法读取 Redis 键值", async (apply) => {
       const value = await databaseApi.redisValue(Number(selectedConnection.id), key);
       apply(() => setRedisValue(value));
     });
@@ -1466,7 +1252,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
   const handleLoadMongoCollections = async () => {
     if (!selectedConnection || selectedConnection.type !== "MongoDB") return;
-    await loadBrowserData(async (apply) => {
+    await loadBrowserData("无法加载 MongoDB 集合", async (apply) => {
       const collections = await databaseApi.mongoCollections(Number(selectedConnection.id));
       apply(() => {
         setMongoCollections(collections);
@@ -1478,7 +1264,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const handleReadMongoCollection = async (collection: string) => {
     if (!selectedConnection || selectedConnection.type !== "MongoDB") return;
     setMongoDocuments([]);
-    await loadBrowserData(async (apply) => {
+    await loadBrowserData("无法读取 MongoDB 集合文档", async (apply) => {
       const raw = await databaseApi.mongoQuery(Number(selectedConnection.id), collection);
       const parsed: unknown = JSON.parse(raw || "[]");
       if (!Array.isArray(parsed)) throw new Error("MongoDB 返回的数据格式无效");
@@ -1552,14 +1338,15 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     }
     setStructureLoading(true);
     setStructureOpen(true);
+    setStructureError(null);
+    setStructureTables([]);
     const selection = target.current;
     try {
       const tables = await databaseApi.listTables(Number(selectedConnection.id), selectedDb);
       if (target.current === selection) setStructureTables(tables);
     } catch (error) {
       if (target.current === selection) {
-        setStructureOpen(false);
-        message.error(getErrorMessage(error));
+        setStructureError(objectIssue(selectedConnection.id, error, "数据库结构读取失败。请重试加载。"));
       }
     } finally {
       if (target.current === selection) setStructureLoading(false);
@@ -1588,6 +1375,107 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     { key: "redis", label: "Redis", icon: Key, connections: redisConnections },
     { key: "mongodb", label: "MongoDB", icon: Leaf, connections: mongoConnections },
   ] as const;
+  const treeEngines = sqlConnectionGroups.map(({ engine }) => engine);
+  const selectedDiagnosis = selectedConnection ? diagnosis[selectedConnection.id] : undefined;
+  const selectedAgentUnavailable = selectedConnection?.record.connectionMode === "agent"
+    && selectedConnection.record.capabilities?.testConnection === false ? agentUnavailable : null;
+  const editSelectedConnection = selectedConnection ? () => handleEditDbConnection(selectedConnection) : undefined;
+  const createSupportedConnection = selectedConnection ? () => setConnectionDialog({
+    preset: engineOption(selectedConnection.record.engine)?.value ?? "mysql",
+    defaultServerId: selectedConnection.serverId > 0 ? selectedConnection.serverId : undefined,
+  }) : undefined;
+  const browserIssue = browserError && (
+    <div className="p-2"><DatabaseError label={browserError.label} error={browserError.issue} retry={browserError.retry}
+      edit={editSelectedConnection} create={createSupportedConnection} /></div>
+  );
+
+  const diagnosticLabel = (id: string) => {
+    const result = diagnosis[id];
+    if (result?.status === "running") return "诊断中";
+    if (result?.status === "error") return "诊断失败";
+    if (result?.status === "ok") return result.latencyMs == null ? "连接可用" : `${result.latencyMs} ms`;
+    return "未诊断";
+  };
+
+  const favoriteButton = (connection: ConnectionItem) => {
+    const favorite = treePreferences.favorites.includes(connection.id);
+    return <Button size="small" type="text" title={favorite ? "取消收藏" : "收藏连接"}
+      aria-label={`${favorite ? "取消收藏" : "收藏"} ${connection.name}`} aria-pressed={favorite}
+      onClick={() => toggleFavorite(connection.id)} icon={<Star size={13} className={favorite ? "fill-current text-amber-500" : ""} />} />;
+  };
+
+  const diagnosisButton = (connection: ConnectionItem) => (
+    <Button size="small" type="text" title={`连接诊断 · ${diagnosticLabel(connection.id)}`} aria-label={`诊断 ${connection.name}`}
+      disabled={connection.record.capabilities?.testConnection === false}
+      loading={diagnosis[connection.id]?.status === "running"}
+      icon={<Activity size={13} className={diagnosis[connection.id]?.status === "error" ? "text-[var(--danger)]" : ""} />}
+      onClick={() => { selectConnection(connection, false); void diagnoseConnection(connection); }} />
+  );
+
+  const treeTools = (preset: string) => (
+    <>
+      <div className="flex shrink-0 items-center gap-1">
+        <Button block size="small" disabled={listLoading} icon={<Plus size={14} />} onClick={() => handleOpenDbModal(preset)}>新建连接</Button>
+        <Button size="small" title="诊断当前连接" aria-label="诊断当前连接" icon={<Activity size={14} />}
+          loading={selectedDiagnosis?.status === "running"}
+          disabled={!selectedConnection || selectedConnection.record.capabilities?.testConnection === false}
+          onClick={() => { if (selectedConnection) void diagnoseConnection(selectedConnection); }} />
+        <Button size="small" title="折叠或展开全部分组" aria-label="折叠或展开全部分组" icon={<ChevronsUpDown size={14} />}
+          disabled={!treeEngines.length || Boolean(treeSearch)} onClick={() => setExpandedEngineGroups((current) => {
+            const expand = treeEngines.every((engine) => current[engine] === false);
+            return { ...current, ...Object.fromEntries(treeEngines.map((engine) => [engine, expand])) };
+          })} />
+      </div>
+      <Input size="small" allowClear prefix={<Search size={13} />} value={filterText} onChange={(event) => setFilterText(event.target.value)}
+        aria-label="搜索连接和对象" placeholder={subTab === "sql" ? "搜索连接 / 库 / 对象" : "搜索连接或实例"} />
+      <div className="flex shrink-0 flex-wrap gap-1" aria-label="连接快捷筛选">
+        {QUICK_FILTERS.map(({ value, label }) => (
+          <Button key={value} size="small" type={treeQuickFilter === value ? "primary" : "default"}
+            aria-pressed={treeQuickFilter === value} onClick={() => setTreeQuickFilter(value)}>{label}</Button>
+        ))}
+      </div>
+    </>
+  );
+
+  const simpleConnectionTree = (engine: "Redis" | "MongoDB", Icon: typeof Key) => {
+    const expanded = Boolean(treeSearch || expandedEngineGroups[engine] !== false);
+    return (
+      <aside aria-label={`${engine} 连接树`} className="glass-card flex min-h-0 flex-col space-y-2 rounded-lg border border-[var(--border)] p-3">
+        {treeTools(engine)}
+        <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
+          {connectionListState || (filteredConnections.length === 0 ? (
+            <div role="status" className="p-4 text-center text-xs text-[var(--text-secondary)]">没有匹配的连接</div>
+          ) : (
+            <>
+              <Button block size="small" aria-expanded={expanded} icon={<ChevronRight size={13} className={expanded ? "rotate-90" : ""} />}
+                onClick={() => setExpandedEngineGroups((current) => ({ ...current, [engine]: !expanded }))}>
+                {engine} · {filteredConnections.length}
+              </Button>
+              {expanded && filteredConnections.map((connection) => (
+                <div key={connection.id} className="flex min-w-0 items-center gap-0.5 rounded-md border border-[var(--border)] px-1 py-1">
+                  <button type="button" aria-pressed={selectedConnectionId === connection.id}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-1 text-left text-xs aria-pressed:bg-[var(--nav-active-bg)]"
+                    onClick={() => selectConnection(connection)}>
+                    <Icon size={13} className="shrink-0" /><span className="truncate" title={connection.name}>{connection.name}</span>
+                  </button>
+                  {favoriteButton(connection)}
+                  {diagnosisButton(connection)}
+                  <Dropdown trigger={["click"]} menu={{
+                    items: [{ key: "detail", label: "查看详情" }, { key: "edit", label: "编辑连接" }, { key: "delete", label: "删除连接", danger: true }],
+                    onClick: ({ key }) => {
+                      if (key === "detail") setDetailConnection(connection);
+                      else if (key === "edit") handleEditDbConnection(connection);
+                      else handleDeleteConnection(connection);
+                    },
+                  }}><Button type="text" size="small" title="连接操作" aria-label={`${connection.name} 操作`} icon={<Settings2 size={13} />} /></Dropdown>
+                </div>
+              ))}
+            </>
+          ))}
+        </div>
+      </aside>
+    );
+  };
 
   return (
     <div className="h-full min-h-0 flex flex-col gap-2.5 overflow-hidden select-none">
@@ -1681,7 +1569,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
         <div className="flex items-center gap-2 min-w-0">
           {hasActiveConnection && selectedConnection ? (
             <>
-              <span className={`h-2 w-2 rounded-full shrink-0 ${selectedConnection.type === "Redis" ? "bg-rose-400" : selectedConnection.type === "MongoDB" ? "bg-emerald-400" : "bg-teal-400"}`} />
+              <span className={`h-2 w-2 rounded-full shrink-0 ${selectedDiagnosis?.status === "ok" ? "bg-emerald-400" : selectedDiagnosis?.status === "error" ? "bg-[var(--danger)]" : "bg-slate-500"}`} />
               <div className="min-w-0 leading-tight">
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span className={`font-medium truncate ${selectedConnection.type === "Redis" ? "text-rose-400" : selectedConnection.type === "MongoDB" ? "text-emerald-400" : "text-teal-400"}`} title={selectedConnection.name}>
@@ -1751,38 +1639,28 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       </div>
 
       {/* 视图 1: SQL 数据库 (截图 1) */}
+      {selectedAgentUnavailable && <DatabaseError label="连接暂不可用" error={selectedAgentUnavailable} create={createSupportedConnection} />}
+      {selectedConnection && selectedDiagnosis?.status === "error" && (
+        <div className="shrink-0">
+          <DatabaseError label="连接诊断失败" error={selectedDiagnosis.issue}
+            retry={() => void diagnoseConnection(selectedConnection)} retryLabel="重新诊断"
+            edit={editSelectedConnection} create={createSupportedConnection} />
+        </div>
+      )}
       {subTab === "sql" && (
         <div className="flex-1 min-h-0 grid grid-cols-[minmax(230px,27%)_minmax(0,1fr)] gap-3 overflow-hidden">
           {/* 左栏：连接树 */}
           <aside aria-label="数据库连接树" className="glass-card p-3 rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden space-y-2.5">
-            <button
-              type="button"
-              onClick={() => handleOpenDbModal("MySQL")}
-              className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] py-1.5 text-xs text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>新建连接</span>
-            </button>
-            <div className="relative">
-              <input
-                type="text"
-                value={filterText}
-                onChange={(e) => setFilterText(e.target.value)}
-                aria-label="过滤连接、库、表和对象"
-                placeholder="过滤连接 / 库 / 表 / 对象"
-                className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] py-1 pl-7 pr-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] focus:border-[var(--accent)] focus:outline-none transition"
-              />
-              <Search className="w-3 h-3 text-slate-500 absolute left-2 top-2 pointer-events-none" />
-            </div>
+            {treeTools("mysql")}
             {connectionListState || (filteredConnections.length === 0 ? (
               <div className="py-8 text-center text-xs text-[var(--text-secondary)]" role="status">
-                {treeSearch ? "已加载的连接和库表中无匹配项" : serverFilter !== "all" ? "此服务器没有 SQL 连接" : "还没有连接"}
+                {treeSearch ? "已加载的连接和库表中无匹配项" : treeQuickFilter !== "all" ? "没有符合筛选条件的连接" : serverFilter !== "all" ? "此服务器没有 SQL 连接" : "还没有连接"}
               </div>
             ) : (
               /* 连接树列表 */
               <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar pr-1 space-y-2 text-xs">
                 {sqlConnectionGroups.map(({ engine, connections }) => {
-                  const isEngineExpanded = Boolean(treeSearch || (expandedSqlEngineGroups[engine] ?? true));
+                  const isEngineExpanded = Boolean(treeSearch || (expandedEngineGroups[engine] ?? true));
                   const engineStyle = SQL_ENGINE_GROUP_STYLES[engine] ?? {
                     icon: "text-slate-400",
                     badge: "border-slate-700 bg-surface-950/70 text-slate-400",
@@ -1793,7 +1671,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                       <button
                         type="button"
                         aria-expanded={isEngineExpanded}
-                        onClick={() => setExpandedSqlEngineGroups((current) => ({ ...current, [engine]: !(current[engine] ?? true) }))}
+                        onClick={() => setExpandedEngineGroups((current) => ({ ...current, [engine]: !(current[engine] ?? true) }))}
                         className="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-800 bg-surface-900/80 px-2.5 py-2 text-left transition hover:border-slate-700 hover:bg-surface-850"
                       >
                         <span className="flex min-w-0 items-center gap-2">
@@ -1807,6 +1685,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                         <div className={`ml-3 space-y-1.5 border-l-2 py-1 pl-3 ${engineStyle.rail}`}>
                           {connections.map((conn) => {
                             const sqlConnection = conn as DbConnectionItem;
+                            const namespaceError = databaseErrors[conn.id];
                             const isSelected = selectedConnectionId === conn.id;
                             const isExpanded = Boolean(expandedConnectionIds[conn.id] || (treeSearch && !matchesConnection(conn)));
                             const connectionDatabases = databaseOptions[conn.id] ?? [];
@@ -1820,7 +1699,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                       onContextMenu={(event) => {
                         event.preventDefault();
                         event.stopPropagation();
-                        if (target.current.connectionId !== conn.id) selectTarget(conn.id, sqlConnection.database);
+                        if (target.current.connectionId !== conn.id) selectConnection(conn, false);
                         setExpandedConnectionIds((expanded) => ({ ...expanded, [conn.id]: true }));
                         setContextMenu({ kind: "connection", connection: sqlConnection, x: event.clientX, y: event.clientY });
                       }}
@@ -1830,7 +1709,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                         onClick={(event) => {
                           event.stopPropagation();
                           setExpandedConnectionIds((current) => ({ ...current, [conn.id]: !current[conn.id] }));
-                          if (!isExpanded) void handleLoadSqlDatabases(conn.id);
+                          if (!isExpanded && conn.record.capabilities?.listNamespaces !== false) void handleLoadSqlDatabases(conn.id);
                         }}
                         className="shrink-0 text-slate-500 hover:text-slate-200"
                         aria-label={isExpanded ? "收起连接" : "展开连接"}
@@ -1845,11 +1724,12 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                       <div className="flex shrink-0 items-center gap-1.5">
                         {conn.sshTunnel && <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-300">SSH</span>}
                       </div>
+                      {favoriteButton(conn)}
+                      {diagnosisButton(conn)}
                     </div>
                     {isExpanded && <div className="border-t border-slate-800/60 bg-surface-950/40 px-2 pb-2 pt-1.5 text-slate-300 text-xs">
-                      {databaseErrors[conn.id] && (
-                        <DatabaseError label="无法加载数据库" error={databaseErrors[conn.id]} retry={() => void handleLoadSqlDatabases(conn.id, isSelected, true)} />
-                      )}
+                      {namespaceError && <DatabaseError label="无法加载数据库" error={namespaceError} edit={() => handleEditDbConnection(conn)}
+                        retry={() => void handleLoadSqlDatabases(conn.id, isSelected, true)} />}
                       {connectionDatabases.filter((name) => matchesConnection(conn) || matchesDatabase(conn.id, name)).map((databaseName) => {
                         const databaseKey = `${conn.id}:${databaseName}`;
                         const isDatabaseExpanded = Boolean(expandedDatabaseKeys[databaseKey] || (treeSearch && !matchesConnection(conn)));
@@ -1878,7 +1758,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                               <div className="ml-5 border-l border-teal-500/20 pl-2">
                                 {databaseObjectLoading[databaseKey] && <div className="px-1.5 py-1 text-[10px] text-slate-500">正在加载表和视图…</div>}
                                 {databaseObjectErrors[databaseKey] && (
-                                  <DatabaseError label="无法加载库表对象" error={databaseObjectErrors[databaseKey]} retry={() => void handleLoadDatabaseObjects(conn.id, databaseName, true)} />
+                                  <DatabaseError label="无法加载库表对象" error={databaseObjectErrors[databaseKey]} edit={() => handleEditDbConnection(conn)} retry={() => void handleLoadDatabaseObjects(conn.id, databaseName, true)} />
                                 )}
                                 {!databaseObjectLoading[databaseKey] && !databaseObjectErrors[databaseKey] && objects.length === 0 && (
                                   <span className="block px-1.5 py-1 text-[11px] text-[var(--text-secondary)]">暂无库表对象</span>
@@ -1936,7 +1816,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                         );
                       })}
                       {databaseLoading[conn.id] && <div className="py-1 text-slate-400">正在加载数据库…</div>}
-                      {!databaseLoading[conn.id] && !databaseErrors[conn.id] && !databaseOptions[conn.id] && (
+                      {conn.record.capabilities?.listNamespaces === false ? (
+                        <div className="py-1 text-[var(--text-secondary)]">当前驱动不支持浏览数据库</div>
+                      ) : !databaseLoading[conn.id] && !databaseErrors[conn.id] && !databaseOptions[conn.id] && (
                         <button type="button" className="py-1 text-[var(--accent)]" onClick={() => void handleLoadSqlDatabases(conn.id, isSelected)}>加载数据库列表</button>
                       )}
                       {!databaseLoading[conn.id] && !databaseErrors[conn.id] && databaseOptions[conn.id]?.length === 0 && (
@@ -2101,7 +1983,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                 {databaseObjectLoading[selectedDatabaseKey] ? (
                   <div role="status" className="p-2 text-[var(--text-secondary)]">正在加载表和视图…</div>
                 ) : databaseObjectErrors[selectedDatabaseKey] ? (
-                  <DatabaseError label="无法加载数据库表" error={databaseObjectErrors[selectedDatabaseKey]} retry={() => void handleLoadDatabaseObjects(selectedConnection.id, selectedDb, true)} />
+                  <DatabaseError label="无法加载数据库表" error={databaseObjectErrors[selectedDatabaseKey]} edit={editSelectedConnection} retry={() => void handleLoadDatabaseObjects(selectedConnection.id, selectedDb, true)} />
                 ) : selectedDatabaseTables.length === 0 ? (
                   <div className="py-5 text-center text-xs text-slate-500">展开左侧“表”并选择一张表查看字段</div>
                 ) : (
@@ -2137,7 +2019,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                 </div>
                 <div className="max-h-52 overflow-auto custom-scrollbar px-3 py-2">
                   {tableColumnsLoading ? <div role="status" className="py-7 text-center text-xs text-slate-500">正在读取表结构...</div> : tableColumnsError ? (
-                    <DatabaseError label="无法读取表结构" error={tableColumnsError} retry={() => void refreshSelectedTable()} />
+                    <DatabaseError label="无法读取表结构" error={tableColumnsError} edit={editSelectedConnection} retry={() => void refreshSelectedTable()} />
                   ) : tableColumns.length === 0 ? <div className="py-7 text-center text-xs text-slate-500">暂无字段信息</div> : (
                     <Table<DatabaseColumnItem>
                       rowKey="name"
@@ -2237,7 +2119,10 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
             </div>
 
             {/* 执行结果展示区域 */}
-            {queryError && <div className="p-3"><DatabaseError label="SQL 执行失败" error={queryError} /></div>}
+            {queryError && <div className="p-3"><DatabaseError label="SQL 执行失败" error={queryError} edit={editSelectedConnection}
+              create={createSupportedConnection} retryLabel="重新诊断"
+              retry={selectedConnection && ["timeout", "disconnected", "remote-output", "remote-command"].includes(queryError.kind)
+                ? () => void diagnoseConnection(selectedConnection) : undefined} /></div>}
             {queryResult && (
               <section aria-label="查询结果" className="flex shrink-0 flex-col border-t border-[var(--border)] bg-[var(--bg-primary)]">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg-secondary)] px-3 py-2 text-xs text-[var(--text-secondary)]">
@@ -2286,35 +2171,16 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
       {/* 视图 2: Redis (截图 4: media_1790640343145.png) */}
       {subTab === "redis" && (
-        <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-4 gap-3 overflow-hidden">
-          <div className="md:col-span-1 glass-card p-3 rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden space-y-2.5">
-            <button type="button" onClick={handleOpenRedisModal} className="w-full shrink-0 flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-surface-900 hover:bg-surface-800 text-slate-200 text-xs border border-slate-700/80 transition">
-              <Plus className="w-3.5 h-3.5" /><span>新建连接</span>
-            </button>
-            <div className="relative shrink-0">
-              <input value={filterText} onChange={(event) => setFilterText(event.target.value)} placeholder="过滤 Redis 实例" className="w-full bg-surface-900 border border-slate-800 rounded-lg pl-7 pr-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-teal-500" />
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-2 pointer-events-none" />
-            </div>
-            <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar space-y-1.5 pr-1">
-              {connectionListState || (filteredConnections.length === 0 ? <div className="h-full flex flex-col items-center justify-center gap-2 text-center text-xs text-slate-500"><Inbox className="w-7 h-7" /><span>{treeSearch ? "没有匹配的 Redis 连接" : "没有 Redis 连接"}</span></div> : filteredConnections.map((connection) => (
-                <div key={connection.id} role="button" tabIndex={0} onClick={() => selectConnection(connection)} onKeyDown={(event) => { if (event.key === "Enter") selectConnection(connection); }} className={`w-full p-2 rounded-lg border text-left flex items-center justify-between gap-2 transition cursor-pointer ${selectedConnectionId === connection.id ? "border-teal-500/50 bg-teal-500/10" : "border-slate-800 bg-surface-900/40 hover:bg-surface-800/60"}`}>
-                  <span className="flex items-center gap-1.5 min-w-0"><Key className="w-3.5 h-3.5 text-rose-400 shrink-0" /><span className="truncate text-xs text-slate-200">{connection.name}</span></span>
-                  <span className="font-mono text-[10px] text-slate-500 shrink-0">:{connection.port}</span>
-                  <button type="button" onClick={(event) => { event.stopPropagation(); setDetailConnection(connection); }} className="px-1 text-slate-500 hover:text-teal-300" aria-label="查看连接详情"><Eye className="w-3.5 h-3.5" /></button>
-                  <button type="button" onClick={(event) => { event.stopPropagation(); handleEditDbConnection(connection); }} className="px-1 text-slate-500 hover:text-blue-300" aria-label="编辑连接"><Pencil className="w-3.5 h-3.5" /></button>
-                  <button type="button" onClick={(event) => { event.stopPropagation(); handleDeleteConnection(connection); }} className="px-1 text-slate-500 hover:text-rose-400" aria-label="删除连接">×</button>
-                </div>
-              )))}
-            </div>
-          </div>
-          <div className="md:col-span-3 glass-card rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden">
+        <div className="flex-1 min-h-0 grid grid-cols-[minmax(230px,27%)_minmax(0,1fr)] gap-3 overflow-hidden">
+          {simpleConnectionTree("Redis", Key)}
+          <div className="glass-card rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden">
             <div className="px-3 py-2 border-b border-slate-800 bg-surface-900/80 flex items-center gap-2 text-xs">
               <span className="text-slate-300 mr-auto">Redis 浏览器</span>
               <Input size="small" value={redisPattern} onChange={(event) => setRedisPattern(event.target.value)} placeholder="键匹配，如 user:*" className="w-40 bg-surface-950" />
-              <Button size="small" loading={executing} disabled={!selectedConnection} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
-              <Button size="small" loading={executing} disabled={!selectedConnection} onClick={() => void handleLoadRedisKeys()}>刷新键</Button>
+              <Button size="small" loading={selectedDiagnosis?.status === "running"} disabled={!selectedConnection || selectedConnection.record.capabilities?.testConnection === false} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
+              <Button size="small" loading={executing} disabled={!selectedConnection || selectedConnection.record.capabilities?.listObjects === false} onClick={() => void handleLoadRedisKeys()}>刷新键</Button>
             </div>
-            {browserError && <div className="p-2"><DatabaseError label="Redis 操作失败" error={browserError} /></div>}
+            {browserIssue}
             {!selectedConnection ? (
               <div className="flex-1 flex items-center justify-center text-center text-xs text-slate-500"><Inbox className="w-8 h-8 mr-2" />请先选择 Redis 连接</div>
             ) : (
@@ -2333,23 +2199,15 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
       {/* 视图 3: MongoDB */}
       {subTab === "mongodb" && (
-        <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-4 gap-3 overflow-hidden">
-          <div className="md:col-span-1 glass-card p-3 rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden space-y-2.5">
-            <button type="button" onClick={() => handleOpenDbModal("MongoDB")} className="w-full shrink-0 flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-surface-900 hover:bg-surface-800 text-slate-200 text-xs border border-slate-700/80 transition"><Plus className="w-3.5 h-3.5" /><span>新建连接</span></button>
-            <div className="relative shrink-0"><input value={filterText} onChange={(event) => setFilterText(event.target.value)} placeholder="过滤 MongoDB 实例" className="w-full bg-surface-900 border border-slate-800 rounded-lg pl-7 pr-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-teal-500" /><Search className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-2 pointer-events-none" /></div>
-            <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar space-y-1.5 pr-1">
-              {connectionListState || (filteredConnections.length === 0 ? <div className="h-full flex flex-col items-center justify-center gap-2 text-center text-xs text-slate-500"><Inbox className="w-7 h-7" /><span>{treeSearch ? "没有匹配的 MongoDB 连接" : "没有 MongoDB 连接"}</span></div> : filteredConnections.map((connection) => (
-                <div key={connection.id} role="button" tabIndex={0} onClick={() => selectConnection(connection)} onKeyDown={(event) => { if (event.key === "Enter") selectConnection(connection); }} className={`w-full p-2 rounded-lg border text-left flex items-center justify-between gap-2 transition cursor-pointer ${selectedConnectionId === connection.id ? "border-teal-500/50 bg-teal-500/10" : "border-slate-800 bg-surface-900/40 hover:bg-surface-800/60"}`}><span className="flex items-center gap-1.5 min-w-0"><Leaf className="w-3.5 h-3.5 text-emerald-400 shrink-0" /><span className="truncate text-xs text-slate-200">{connection.name}</span></span><span className="font-mono text-[10px] text-slate-500 shrink-0">:{connection.port}</span><button type="button" onClick={(event) => { event.stopPropagation(); handleDeleteConnection(connection); }} className="px-1 text-slate-500 hover:text-rose-400" aria-label="删除连接">×</button></div>
-              )))}
-            </div>
-          </div>
-          <div className="md:col-span-3 glass-card rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden">
+        <div className="flex-1 min-h-0 grid grid-cols-[minmax(230px,27%)_minmax(0,1fr)] gap-3 overflow-hidden">
+          {simpleConnectionTree("MongoDB", Leaf)}
+          <div className="glass-card rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden">
             <div className="px-3 py-2 border-b border-slate-800 bg-surface-900/80 flex items-center gap-2 text-xs">
               <span className="text-slate-300 mr-auto">MongoDB 浏览器</span>
-              <Button size="small" loading={executing} disabled={!selectedConnection} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
-              <Button size="small" loading={executing} disabled={!selectedConnection} onClick={() => void handleLoadMongoCollections()}>刷新集合</Button>
+              <Button size="small" loading={selectedDiagnosis?.status === "running"} disabled={!selectedConnection || selectedConnection.record.capabilities?.testConnection === false} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
+              <Button size="small" loading={executing} disabled={!selectedConnection || selectedConnection.record.capabilities?.listObjects === false} onClick={() => void handleLoadMongoCollections()}>刷新集合</Button>
             </div>
-            {browserError && <div className="p-2"><DatabaseError label="MongoDB 操作失败" error={browserError} /></div>}
+            {browserIssue}
             {!selectedConnection ? (
               <div className="flex-1 flex items-center justify-center text-center text-xs text-slate-500"><Inbox className="w-8 h-8 mr-2" />请先选择 MongoDB 连接</div>
             ) : (
@@ -2372,11 +2230,12 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       <div className="px-3 py-1.5 rounded-lg bg-surface-950/80 border border-slate-800 flex items-center justify-between text-[11px] text-slate-400 shrink-0">
         <div className="flex items-center space-x-3 font-mono min-w-0">
           <span className="flex items-center space-x-1.5 text-slate-300 truncate">
-            <span className={`w-1.5 h-1.5 rounded-full ${selectedConnection ? "bg-emerald-400" : "bg-slate-600"}`} />
+            <span className={`w-1.5 h-1.5 rounded-full ${selectedDiagnosis?.status === "ok" ? "bg-emerald-400" : "bg-slate-600"}`} />
             <span className="truncate" title={selectedConnection?.name}>{selectedConnection ? selectedConnection.name || `${displayEngineName(selectedConnection.type)} @ ${selectedConnection.server}` : "未选择数据库连接"}</span>
           </span>
           {selectedConnection && <>
             <span>·</span>
+            <span role="status">{diagnosticLabel(selectedConnection.id)}</span>
             <span className="text-slate-400">{selectedConnection.type.toLowerCase()}</span>
             <span className="text-teal-400 bg-teal-500/10 px-1.5 py-0.5 rounded border border-teal-500/20 font-sans">支持 写操作记审计</span>
             {selectedConnection.sshTunnel && <span className="text-slate-500 font-sans">SSH 隧道</span>}
@@ -2440,6 +2299,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
             ["归属服务器", detailConnection.server],
             [detailConnection.type === "SQLite" ? "数据库文件" : "主机地址", detailConnection.type === "SQLite" ? detailConnection.host : `${detailConnection.host}:${detailConnection.port}`],
             ["SSH 隧道", detailConnection.sshTunnel ? "已启用" : "未启用"],
+            ["TLS", detailConnection.type === "SQLite" ? "不适用" : tlsLabel(detailConnection.record.tlsConfig)],
             ["生产库保护", detailConnection.isProdProtect ? "已启用" : "未启用"],
             ["AI 策略", detailConnection.aiTier],
           ].map(([label, value]) => <div key={label} className="grid grid-cols-[96px_1fr] gap-3 border-b border-slate-800 pb-2">
@@ -2463,6 +2323,8 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       >
         {structureLoading ? (
           <div className="py-12 text-center text-xs text-slate-500">正在读取远端数据库结构…</div>
+        ) : structureError ? (
+          <DatabaseError label="无法加载数据库结构" error={structureError} edit={editSelectedConnection} retry={() => void handleShowStructure()} />
         ) : structureTables.length === 0 ? (
           <div className="py-12 text-center text-xs text-slate-500">当前数据库没有可展示的表或视图</div>
         ) : (
@@ -2586,518 +2448,16 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       </Modal>
 
       {/* 模态框 1: 新建 DB 凭据 (截图 2 & 3: media_1790640307974.png / media_1790640317116.png) */}
-      <Modal
-        open={dbModalOpen}
-        onCancel={() => { setDbModalOpen(false); setEditingConnection(null); }}
-        footer={null}
-        width={500}
-        centered
-        styles={{
-          body: { height: "calc(82vh - 56px)", maxHeight: "calc(82vh - 56px)", overflow: "hidden", padding: 0 },
-        }}
-        maskClosable={false}
-        className="glass-card-modal"
-        title={
-          <div className="flex items-center space-x-2 text-white">
-            <Database className="w-4 h-4 text-teal-400" />
-            <span>{editingConnection ? "编辑数据库连接" : "新建数据库连接"}</span>
-          </div>
-        }
-      >
-        <Form
-          key={dbFormKey}
-          form={dbForm}
-          initialValues={dbFormInitialValues}
-          layout="vertical"
-          className="flex flex-col text-xs"
-          style={{ display: "flex", flexDirection: "column", height: "100%" }}
-        >
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5 space-y-3.5">
-          {/* 名称 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium"><span className="text-rose-400 mr-1">*</span>名称</span>}
-            name="name"
-            className="mb-2"
-            rules={[{ required: true, message: "请输入连接名称" }]}
-          >
-            <Input
-              placeholder="如 阿里云 RDS - 主库 / 测试 SQLite"
-              allowClear
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs"
-            />
-          </Form.Item>
+      {connectionDialog && (
+        <ConnectionDialog
+          {...connectionDialog}
+          defaultServerId={connectionDialog.defaultServerId ?? server?.id ?? (Number(serverFilter) > 0 ? Number(serverFilter) : availableServers[0]?.id)}
+          servers={server && !availableServers.some(({ id }) => id === server.id) ? [...availableServers, server] : availableServers}
+          onCancel={() => setConnectionDialog(null)}
+          onSaved={handleSavedConnection}
+        />
+      )}
 
-          {/* 归属 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium">归属{isSqliteForm && <span className="text-slate-500 font-normal text-[11px]">（SQLite 仅支持本机文件）</span>}</span>}
-            name="server"
-            className="mb-2"
-          >
-            <Select
-              className="w-full text-xs"
-              disabled={isSqliteForm || Boolean(editingConnection)}
-              onChange={(value) => {
-                if (!editingConnection) setDbSshTunnel(value !== "local");
-              }}
-              options={isSqliteForm
-                ? [{ label: "本机 / 本地文件", value: "local" }]
-                : [
-                  ...availableServers.map((item) => ({ label: `💻 ${item.alias} · ${item.hostname}:${item.port}`, value: `server-${item.id}` })),
-                  ...(server && !availableServers.some((item) => item.id === server.id) ? [{ label: `💻 ${server.alias} · ${server.hostname}:${server.port}`, value: `server-${server.id}` }] : []),
-                ]}
-            />
-          </Form.Item>
-
-          {/* 数据库类型 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium">数据库类型</span>}
-            name="type"
-            initialValue="MySQL"
-            className="mb-2"
-          >
-            <Select
-              className="w-full text-xs"
-              onChange={(val) => {
-                if (val === "MySQL" || val === "MariaDB") dbForm.setFieldValue("port", "3306");
-                else if (val === "PostgreSQL") dbForm.setFieldValue("port", "5432");
-                else if (val === "Oracle") dbForm.setFieldValue("port", "1521");
-                else if (val === "Microsoft SQL Server") dbForm.setFieldValue("port", "1433");
-                else if (val === "ClickHouse") dbForm.setFieldValue("port", "8123");
-                else if (val === "MongoDB") dbForm.setFieldValue("port", "27017");
-                else if (val === "SQLite") {
-                  dbForm.setFieldsValue({ server: "local", port: "", host: "", user: "", password: "" });
-                  setDbSshTunnel(false);
-                } else if (dbForm.getFieldValue("server") === "local") {
-                  const defaultServerId = server?.id ?? availableServers[0]?.id;
-                  dbForm.setFieldValue("server", defaultServerId ? `server-${defaultServerId}` : undefined);
-                  setDbSshTunnel(Boolean(defaultServerId));
-                }
-              }}
-              options={[
-                { label: "MySQL", value: "MySQL" },
-                { label: "PostgreSQL", value: "PostgreSQL" },
-                { label: "SQLite", value: "SQLite" },
-                { label: "Oracle", value: "Oracle" },
-                { label: "Microsoft SQL Server", value: "Microsoft SQL Server" },
-                { label: "MariaDB", value: "MariaDB" },
-                { label: "ClickHouse", value: "ClickHouse" },
-                { label: "MongoDB", value: "MongoDB" },
-              ]}
-            />
-          </Form.Item>
-
-          {/* AI 策略档位 */}
-          <Form.Item
-            label={
-              <span className="text-slate-300 font-medium">
-                AI 策略档位 <span className="text-slate-500 font-normal text-[11px]">(独立于服务器档位；不选跟随服务器)</span>
-              </span>
-            }
-            name="aiTier"
-            initialValue="default"
-            className="mb-2"
-          >
-            <Select
-              className="w-full text-xs"
-              options={[
-                { label: "跟随服务器档位（默认）", value: "default" },
-                { label: "只读分析（仅允许 SELECT / EXPLAIN）", value: "readonly" },
-                { label: "受限写入（禁止 DROP / TRUNCATE）", value: "restricted" },
-                { label: "完全信任（允许所有 DDL / DML）", value: "full" },
-              ]}
-            />
-          </Form.Item>
-
-          {/* 生产库保护 */}
-          {!isSqliteForm && <div className="space-y-1.5 pt-1">
-            <span className="block text-slate-300 font-medium">
-              生产库保护 <span className="text-slate-500 font-normal text-[11px]">(AI 永久只读 + 人工写操作强制确认)</span>
-            </span>
-            <div className="flex items-center space-x-3">
-              <Switch
-                checked={dbProdProtect}
-                onChange={setDbProdProtect}
-                size="small"
-              />
-              <span className={`text-[11px] ${dbProdProtect ? "text-rose-300" : "text-slate-500"}`}>
-                {dbProdProtect ? "生产环境" : "非生产"}
-              </span>
-            </div>
-            <Form.Item name="prodDatabases" className="mb-1">
-              <Input
-                placeholder="例如: prod_app, order_prod（留空 = 不启用逐库保护）"
-                allowClear
-                className="bg-surface-950 border-slate-700 text-slate-200 text-xs"
-              />
-            </Form.Item>
-            <p className="text-[11px] text-slate-500 leading-relaxed">
-              整条连接不是生产库时，可在此列出该实例上属于生产的库名（逗号分隔），只有目标指向这些库的语句才受保护 —— 适合「一台实例既有 prod 也有 staging」。
-            </p>
-          </div>}
-
-          {/* 经服务器 SSH 隧道访问 */}
-          {!isSqliteForm && <section className="space-y-2.5 rounded-lg border border-slate-700/80 bg-surface-950/70 p-3">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-slate-300">
-                <Wifi className="h-3.5 w-3.5 text-indigo-400" />
-                <span className="font-medium">经服务器 SSH 隧道访问</span>
-              </div>
-              <Switch
-                checked={dbSshTunnel}
-                onChange={(checked) => setDbSshTunnel(checked)}
-                size="small"
-              />
-            </div>
-            {dbSshTunnel && <p className="text-[11px] leading-relaxed text-slate-500">
-              使用上方归属服务器建立 SSH 转发。数据库位于该服务器本机时，主机填写 127.0.0.1；关闭后将从本机直接连接数据库。
-            </p>}
-          </section>}
-
-          {isSqliteForm ? <Form.Item
-            label={<span className="text-slate-300 font-medium"><span className="text-rose-400 mr-1">*</span>数据库文件路径</span>}
-            name="sqlitePath"
-            className="mb-2"
-            rules={[{ required: true, message: "请输入 SQLite 数据库文件路径" }]}
-          >
-            <Input
-              placeholder="如 C:\\data\\app.db 或 /var/lib/app/data.db"
-              allowClear
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs font-mono"
-            />
-          </Form.Item> : <>
-          {/* 主机 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium"><span className="text-rose-400 mr-1">*</span>主机</span>}
-            name="host"
-            className="mb-2"
-            rules={[{ required: true, message: "请输入数据库主机地址" }]}
-          >
-            <Input
-              placeholder="如 127.0.0.1 或 rm-xxxx.mysql.aliyuncs.com"
-              allowClear
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs font-mono"
-            />
-          </Form.Item>
-
-          {/* 端口 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium">端口 <span className="text-slate-500 font-normal text-[11px]">(可选)</span></span>}
-            name="port"
-            initialValue="3306"
-            className="mb-2"
-          >
-            <Input
-              placeholder="3306"
-              allowClear
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs font-mono"
-            />
-          </Form.Item>
-
-          {/* 用户名 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium"><span className="text-rose-400 mr-1">*</span>用户名</span>}
-            name="user"
-            className="mb-2"
-          >
-            <Input
-              placeholder="如 root / app"
-              allowClear
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs"
-            />
-          </Form.Item>
-
-          {/* 密码 */}
-          <Form.Item
-            label={
-              <span className="flex items-center space-x-1.5 text-slate-300 font-medium">
-                <span>密码</span>
-                <span className="px-1.5 py-0.2 rounded text-[10px] bg-rose-500/20 text-rose-400 font-mono font-medium">
-                  加密
-                </span>
-                <span className="text-slate-500 font-normal text-[11px]">(可选)</span>
-              </span>
-            }
-            name="password"
-            className="mb-2"
-          >
-            <Input
-              type={dbPasswordVisible ? "text" : "password"}
-              placeholder="数据库密码（保存到系统凭据管理器）"
-              suffix={
-                <button
-                  type="button"
-                  onClick={() => setDbPasswordVisible(!dbPasswordVisible)}
-                  className="text-slate-400 hover:text-white"
-                >
-                  {dbPasswordVisible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                </button>
-              }
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs font-mono"
-            />
-          </Form.Item>
-          </>}
-
-          {/* 数据库名：SQLite 固定使用 main，不显示网络数据库名字段 */}
-          {!isSqliteForm && <Form.Item
-            label={<span className="text-slate-300 font-medium">{selectedDbType === "Oracle" ? "服务名" : "数据库名"} <span className="text-slate-500 font-normal text-[11px]">{selectedDbType === "Oracle" ? "(必填)" : "(可选)"}</span></span>}
-            name="database"
-            className="mb-2"
-            rules={selectedDbType === "Oracle" ? [{ required: true, message: "请输入 Oracle 服务名" }] : []}
-          >
-            <Input
-              placeholder={selectedDbType === "Oracle" ? "如 ORCLPDB1" : "如 appdb（可连接后从左侧浏览数据库）"}
-              allowClear
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs"
-            />
-          </Form.Item>}
-
-          {/* 校验错误提示 (截图 3) */}
-          {dbValidationFailed && (
-            <div className="text-amber-400 text-xs font-medium flex items-center space-x-1.5 pt-1">
-              <AlertTriangle className="w-3.5 h-3.5" />
-              <span>⚠️ 请填名称</span>
-            </div>
-          )}
-
-          </div>
-          {/* 固定底部操作区，避免表单内容过长时按钮被滚出弹窗 */}
-          <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-slate-800 bg-surface-900/95 px-4 py-3 sm:px-5">
-            <Button size="small" onClick={() => { setDbModalOpen(false); setEditingConnection(null); }}>
-              取消
-            </Button>
-            <Button
-              size="small"
-              loading={testDbLoading}
-              icon={<Wifi className="w-3.5 h-3.5" />}
-              onClick={handleTestDbConn}
-            >
-              测试连接
-            </Button>
-            <Button type="primary" size="small" onClick={handleSaveDbCredential}>
-              {editingConnection ? "保存修改" : "保存"}
-            </Button>
-          </div>
-        </Form>
-      </Modal>
-
-      {/* 模态框 2: 新建 Redis 连接 (截图 5: media_1790640361934.png) */}
-      <Modal
-        open={redisModalOpen}
-        onCancel={() => { setRedisModalOpen(false); setEditingRedisConnection(null); }}
-        footer={null}
-        width={560}
-        centered
-        styles={{ body: { maxHeight: "calc(100vh - 176px)", overflowY: "auto", paddingRight: 8 } }}
-        maskClosable={false}
-        className="glass-card-modal"
-        title={
-          <div className="flex items-center space-x-2 text-white">
-            <Key className="w-4 h-4 text-teal-400" />
-            <span>{editingRedisConnection ? "编辑 Redis 连接" : "新建 Redis 连接"}</span>
-          </div>
-        }
-      >
-        <Form
-          key={redisFormKey}
-          form={redisForm}
-          initialValues={redisFormInitialValues}
-          layout="vertical"
-          className="space-y-3.5 text-xs pt-2"
-        >
-          {/* 名称 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium"><span className="text-rose-400 mr-1">*</span>名称</span>}
-            name="name"
-            className="mb-2"
-          >
-            <Input
-              placeholder="如 阿里云 RDS - 主库 / 测试 SQLite"
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs"
-            />
-          </Form.Item>
-
-          {/* 归属 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium">归属（本机 / 或选一台服务器做分类，AI 不会自动通过 SSH 连）</span>}
-            name="server"
-            initialValue="server-1"
-            className="mb-2"
-          >
-            <Select
-              className="w-full text-xs"
-              options={[
-                ...availableServers.map((item) => ({ label: `💻 ${item.alias} · ${item.hostname}:${item.port}`, value: `server-${item.id}` })),
-                ...(server && !availableServers.some((item) => item.id === server.id) ? [{ label: `💻 ${server.alias} · ${server.hostname}:${server.port}`, value: `server-${server.id}` }] : []),
-              ]}
-            />
-          </Form.Item>
-
-          {/* 数据库类型 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium">数据库类型</span>}
-            name="type"
-            initialValue="Redis"
-            className="mb-2"
-          >
-            <Select className="w-full text-xs" disabled options={[{ label: "Redis", value: "Redis" }]} />
-          </Form.Item>
-
-          {/* AI 策略档位 */}
-          <Form.Item
-            label={
-              <span className="text-slate-300 font-medium">
-                AI 策略档位 <span className="text-slate-500 font-normal text-[11px]">(独立于服务器档位；不选跟随服务器)</span>
-              </span>
-            }
-            name="aiTier"
-            initialValue="default"
-            className="mb-2"
-          >
-            <Select
-              className="w-full text-xs"
-              options={[
-                { label: "跟随服务器档位（默认）", value: "default" },
-                { label: "只读分析（仅允许 KEYS / GET / SCAN）", value: "readonly" },
-                { label: "受限写入（禁止 FLUSHDB / FLUSHALL）", value: "restricted" },
-                { label: "完全信任（允许所有命令）", value: "full" },
-              ]}
-            />
-          </Form.Item>
-
-          {/* 生产库保护 */}
-          <div className="space-y-1.5 pt-1">
-            <span className="block text-slate-300 font-medium">
-              生产库保护 <span className="text-slate-500 font-normal text-[11px]">(AI 永久只读 + 人工写操作强制确认)</span>
-            </span>
-            <div className="flex items-center space-x-3">
-              <button
-                type="button"
-                onClick={() => setRedisProdProtect(!redisProdProtect)}
-                className={`px-3 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer ${
-                  redisProdProtect
-                    ? "bg-rose-500/20 border-rose-500/40 text-rose-300"
-                    : "bg-surface-950 border-slate-700 text-slate-400"
-                }`}
-              >
-                {redisProdProtect ? "生产环境" : "非生产"}
-              </button>
-            </div>
-            <Form.Item name="prodDbList" className="mb-1">
-              <Input
-                placeholder="例如: 0, 1（留空 = 不启用逐库保护）"
-                className="bg-surface-950 border-slate-700 text-slate-200 text-xs"
-              />
-            </Form.Item>
-            <p className="text-[11px] text-slate-500 leading-relaxed">
-              整条连接不是生产库时，可在此列出该实例上属于生产的库名（逗号分隔），只有目标指向这些库的语句才受保护 —— 适合「一台实例既有 prod 也有 staging」。
-            </p>
-          </div>
-
-          {/* 经服务器 SSH 隧道访问 */}
-          <div className="flex items-center justify-between pt-1 border-t border-slate-800">
-            <span className="text-xs text-teal-400 font-medium">经服务器 SSH 隧道访问 ?</span>
-            <Switch
-              checked={redisSshTunnel}
-              onChange={(checked) => setRedisSshTunnel(checked)}
-              size="small"
-            />
-          </div>
-
-          {/* 主机 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium"><span className="text-rose-400 mr-1">*</span>主机</span>}
-            name="host"
-            className="mb-2"
-          >
-            <Input
-              placeholder="如 127.0.0.1 或 r-xxxx.redis.aliyuncs.com"
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs font-mono"
-            />
-          </Form.Item>
-
-          {/* 端口 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium">端口 <span className="text-slate-500 font-normal text-[11px]">(可选)</span></span>}
-            name="port"
-            initialValue="6379"
-            className="mb-2"
-          >
-            <Input
-              placeholder="6379"
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs font-mono"
-            />
-          </Form.Item>
-
-          {/* DB 编号 */}
-          <Form.Item
-            label={<span className="text-slate-300 font-medium">DB 编号 <span className="text-slate-500 font-normal text-[11px]">(可选)</span></span>}
-            name="dbIndex"
-            initialValue="0"
-            className="mb-2"
-          >
-            <Input
-              placeholder="0"
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs font-mono"
-            />
-          </Form.Item>
-
-          {/* 密码 */}
-          <Form.Item
-            label={
-              <span className="flex items-center space-x-1.5 text-slate-300 font-medium">
-                <span>密码</span>
-                <span className="px-1.5 py-0.2 rounded text-[10px] bg-rose-500/20 text-rose-400 font-mono font-medium">
-                  加密
-                </span>
-                <span className="text-slate-500 font-normal text-[11px]">(可选)</span>
-              </span>
-            }
-            name="password"
-            className="mb-2"
-          >
-            <Input
-              type={redisPasswordVisible ? "text" : "password"}
-              placeholder="Redis 密码（落库前 AES-256-GCM 加密）"
-              suffix={
-                <button
-                  type="button"
-                  onClick={() => setRedisPasswordVisible(!redisPasswordVisible)}
-                  className="text-slate-400 hover:text-white"
-                >
-                  {redisPasswordVisible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                </button>
-              }
-              className="bg-surface-950 border-slate-700 text-slate-200 text-xs font-mono"
-            />
-          </Form.Item>
-
-          {/* 校验错误提示 */}
-          {redisValidationFailed && (
-            <div className="text-amber-400 text-xs font-medium flex items-center space-x-1.5 pt-1">
-              <AlertTriangle className="w-3.5 h-3.5" />
-              <span>⚠️ 请填名称</span>
-            </div>
-          )}
-
-          {/* 弹窗底部操作按钮 */}
-          <div className="sticky bottom-0 flex items-center justify-end space-x-2.5 pt-3 pb-1 border-t border-slate-800 bg-[#141c2d]">
-            <Button size="small" onClick={() => { setRedisModalOpen(false); setEditingRedisConnection(null); }}>
-              取消
-            </Button>
-            <Button
-              size="small"
-              loading={testRedisLoading}
-              icon={<Wifi className="w-3.5 h-3.5" />}
-              onClick={handleTestRedisConn}
-            >
-              测试连接
-            </Button>
-            <Button type="primary" size="small" onClick={handleSaveRedisConn}>
-              {editingRedisConnection ? "保存修改" : "保存"}
-            </Button>
-          </div>
-        </Form>
-      </Modal>
     </div>
   );
 };

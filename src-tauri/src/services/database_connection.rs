@@ -29,6 +29,9 @@ use crate::services::resource_connection::{
 use crate::services::server::ServerService;
 
 mod redis_browser;
+mod search_browser;
+
+pub use crate::models::{SearchIndexItem, SearchPage};
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 const DATABASE_CREDENTIAL_SERVICE: &str = "com.opsentr.yunwei.database";
@@ -894,6 +897,41 @@ impl DatabaseConnectionService {
         })
     }
 
+    pub fn search_cluster_health(db: &Database, id: i64) -> Result<serde_json::Value, AppError> {
+        let connection = search_connection(db, id)?;
+        let password = get_password(db, &connection)?;
+        search_browser::cluster_health(&connection, password.as_deref(), db)
+    }
+
+    pub fn list_search_indices(db: &Database, id: i64) -> Result<Vec<SearchIndexItem>, AppError> {
+        let connection = search_connection(db, id)?;
+        let password = get_password(db, &connection)?;
+        search_browser::list_indices(&connection, password.as_deref(), db)
+    }
+
+    pub fn get_search_mapping(
+        db: &Database,
+        id: i64,
+        index: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        let connection = search_connection(db, id)?;
+        let password = get_password(db, &connection)?;
+        search_browser::mapping(&connection, password.as_deref(), db, index)
+    }
+
+    pub fn search_documents(
+        db: &Database,
+        id: i64,
+        index: &str,
+        query: &str,
+        from: u32,
+        size: u32,
+    ) -> Result<SearchPage, AppError> {
+        let connection = search_connection(db, id)?;
+        let password = get_password(db, &connection)?;
+        search_browser::search(&connection, password.as_deref(), db, index, query, from, size)
+    }
+
     pub fn list_mongo_collections(
         db: &Database,
         id: i64,
@@ -958,6 +996,15 @@ fn is_sql_engine(engine: &str) -> bool {
         normalize_engine(engine).as_str(),
         "sqlite" | "mysql" | "mariadb" | "postgresql" | "oracle" | "sqlserver" | "clickhouse"
     )
+}
+
+fn search_connection(db: &Database, id: i64) -> Result<DatabaseConnection, AppError> {
+    let connection = get_connection(db, id)?;
+    if !matches!(normalize_engine(&connection.engine).as_str(), "elasticsearch" | "opensearch") {
+        return Err(AppError::InvalidInput("当前连接不是 Elasticsearch/OpenSearch".into()));
+    }
+    require_capability(connection.capabilities.execute_read, "搜索")?;
+    Ok(connection)
 }
 
 fn is_sqlite_engine(engine: &str) -> bool {
@@ -1265,6 +1312,10 @@ fn run_probe(
             "{} 连接成功",
             display_database_engine(&connection.engine)
         ));
+    }
+    if matches!(normalize_engine(&connection.engine).as_str(), "elasticsearch" | "opensearch") {
+        search_browser::cluster_health(connection, password, db)?;
+        return Ok(format!("{} 连接成功", display_database_engine(&connection.engine)));
     }
     match normalize_engine(&connection.engine).as_str() {
         "redis" => {
@@ -2597,6 +2648,8 @@ mod tests {
         let mysql = ResourceAdapter::for_engine(" MariaDB ").expect("MariaDB registration");
         let redis = ResourceAdapter::for_engine("Redis").expect("Redis registration");
         let mongo = ResourceAdapter::for_engine("mongo").expect("MongoDB alias registration");
+        let elasticsearch = ResourceAdapter::for_engine("Elasticsearch").expect("Elasticsearch registration");
+        let opensearch = ResourceAdapter::for_engine("OpenSearch").expect("OpenSearch registration");
         let postgres = ResourceAdapter::for_engine("postgres").expect("PostgreSQL registration");
         assert_eq!(
             serde_json::to_value(mysql.capabilities).expect("encode capability snapshot"),
@@ -2611,6 +2664,18 @@ mod tests {
         assert_eq!(redis.category, ResourceCategory::KeyValue);
         assert!(redis.capabilities.inspect_object && !redis.capabilities.execute_write);
         assert!(mongo.capabilities.list_objects && !mongo.capabilities.list_namespaces);
+        for search in [elasticsearch, opensearch] {
+            assert_eq!(search.driver, "search-http");
+            assert_eq!(search.mode, ConnectionMode::Native);
+            assert_eq!(search.category, ResourceCategory::Search);
+            assert!(search.capabilities.test_connection);
+            assert!(search.capabilities.list_namespaces);
+            assert!(search.capabilities.list_objects);
+            assert!(search.capabilities.inspect_object);
+            assert!(search.capabilities.execute_read);
+            assert!(search.capabilities.export);
+            assert!(!search.capabilities.execute_write && !search.capabilities.schema_mutation);
+        }
         assert!(postgres.capabilities.execute_read && !postgres.capabilities.schema_mutation);
     }
 

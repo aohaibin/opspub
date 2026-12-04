@@ -37,6 +37,7 @@ impl ResourceAdapter {
             "postgresql" => "psql",
             "redis" => "redis-cli",
             "mongodb" => "mongosh",
+            "elasticsearch" | "opensearch" => "search-http",
             "clickhouse" => "clickhouse-client",
             "sqlite" => "sqlite-native",
             "mysql" | "mariadb" => "mysql-native",
@@ -452,7 +453,7 @@ fn resolve_tls(value: &str, adapter: &ResourceAdapter) -> Result<TlsMode, AppErr
             if adapter.driver == "sqlite-native" && !enabled {
                 return Ok(TlsMode::Disabled);
             }
-            if !matches!(adapter.driver, "mysql-native" | "sqlserver-native") {
+            if !matches!(adapter.driver, "mysql-native" | "sqlserver-native" | "search-http") {
                 return Err(unsupported("当前数据库驱动尚不支持自定义 TLS 配置"));
             }
             Ok(if enabled {

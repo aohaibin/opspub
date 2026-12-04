@@ -5,6 +5,7 @@ use crate::models::{
     DatabaseColumnInput, DatabaseColumnItem, DatabaseConnection, DatabaseConnectionInput,
     DatabaseProbeResult, DatabaseQueryRequest, DatabaseQueryResult, DatabaseTableItem,
     MongoCollectionItem, RedisKeyDetail, RedisKeyItem, RedisKeyPage, RedisScanPosition,
+    SearchIndexItem, SearchPage,
 };
 use crate::services::database_connection::DatabaseConnectionService;
 use crate::state::AppState;
@@ -257,6 +258,67 @@ pub async fn inspect_redis_key(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         DatabaseConnectionService::inspect_redis_key(&state.db, connection_id, &key)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn search_cluster_health(
+    app: tauri::AppHandle,
+    connection_id: i64,
+) -> Result<serde_json::Value, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::search_cluster_health(&state.db, connection_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn list_search_indices(
+    app: tauri::AppHandle,
+    connection_id: i64,
+) -> Result<Vec<SearchIndexItem>, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::list_search_indices(&state.db, connection_id)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn get_search_mapping(
+    app: tauri::AppHandle,
+    connection_id: i64,
+    index: String,
+) -> Result<serde_json::Value, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::get_search_mapping(&state.db, connection_id, &index)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn search_documents(
+    app: tauri::AppHandle,
+    connection_id: i64,
+    index: String,
+    query: String,
+    from: u32,
+    size: u32,
+) -> Result<SearchPage, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::search_documents(&state.db, connection_id, &index, &query, from, size)
             .map_err(CommandError::from)
     })
     .await

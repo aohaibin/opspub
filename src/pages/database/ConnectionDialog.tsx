@@ -12,6 +12,7 @@ const categories = [
   { label: "SQL 数据库", value: "sql" },
   { label: "键值数据库", value: "key-value" },
   { label: "文档数据库", value: "document" },
+  { label: "搜索引擎", value: "search" },
 ];
 const aiTiers = [
   { label: "跟随服务器档位（默认）", value: "default" },

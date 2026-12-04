@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type DatabaseEngine = "sqlite" | "mysql" | "mariadb" | "postgresql" | "oracle" | "sqlserver" | "redis" | "mongodb" | "clickhouse";
+export type DatabaseEngine = "sqlite" | "mysql" | "mariadb" | "postgresql" | "oracle" | "sqlserver" | "redis" | "mongodb" | "elasticsearch" | "opensearch" | "clickhouse";
 
 export type ResourceCategory = "sql" | "key-value" | "document" | "search" | "message-queue" | "object-storage";
 export type ConnectionMode = "native" | "remote-cli" | "agent";
@@ -105,6 +105,23 @@ export interface MongoCollectionItem {
   documentCount: number | null;
 }
 
+export interface SearchIndexItem {
+  index: string;
+  health: string | null;
+  status: string | null;
+  docsCount: number | null;
+  storeSize: string | null;
+}
+
+export interface SearchPage {
+  index: string;
+  items: Array<Record<string, unknown>>;
+  total: number;
+  from: number;
+  size: number;
+  hasMore: boolean;
+}
+
 export interface DatabaseTableItem {
   name: string;
   tableType: string;
@@ -182,4 +199,12 @@ export const databaseApi = {
     invoke<MongoCollectionItem[]>("list_mongo_collections", { connectionId }),
   mongoQuery: (connectionId: number, collection: string, limit = 100) =>
     invoke<string>("query_mongo_collection", { connectionId, collection, limit }),
+  searchClusterHealth: (connectionId: number) =>
+    invoke<Record<string, unknown>>("search_cluster_health", { connectionId }),
+  searchIndices: (connectionId: number) =>
+    invoke<SearchIndexItem[]>("list_search_indices", { connectionId }),
+  searchMapping: (connectionId: number, index: string) =>
+    invoke<Record<string, unknown>>("get_search_mapping", { connectionId, index }),
+  searchDocuments: (connectionId: number, index: string, query: string, from: number, size: number) =>
+    invoke<SearchPage>("search_documents", { connectionId, index, query, from, size }),
 };

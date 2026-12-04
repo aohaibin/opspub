@@ -850,6 +850,15 @@ impl ResourceCapabilities {
                 execute_read: true,
                 ..Self::default()
             },
+            "elasticsearch" | "opensearch" => Self {
+                test_connection: true,
+                list_namespaces: true,
+                list_objects: true,
+                inspect_object: true,
+                execute_read: true,
+                export: true,
+                ..Self::default()
+            },
             "mongo" | "mongodb" => Self {
                 test_connection: true,
                 list_namespaces: true,
@@ -924,6 +933,27 @@ pub struct DatabaseProbeResult {
     pub latency_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchIndexItem {
+    pub index: String,
+    pub health: Option<String>,
+    pub status: Option<String>,
+    pub docs_count: Option<u64>,
+    pub store_size: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPage {
+    pub index: String,
+    pub items: Vec<serde_json::Value>,
+    pub total: u64,
+    pub from: u32,
+    pub size: u32,
+    pub has_more: bool,
 }
 
 /// SQL 数据库中的表/视图摘要，用于数据库工作台的“结构”浏览器。

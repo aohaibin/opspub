@@ -8,6 +8,8 @@ export const CONNECTION_ENGINES = [
   { value: "oracle", label: "Oracle", category: "sql", port: 1521, user: "" },
   { value: "sqlserver", label: "Microsoft SQL Server", category: "sql", port: 1433, user: "sa" },
   { value: "clickhouse", label: "ClickHouse", category: "sql", port: 8123, user: "default" },
+  { value: "elasticsearch", label: "Elasticsearch", category: "search", port: 9200, user: "elastic" },
+  { value: "opensearch", label: "OpenSearch", category: "search", port: 9200, user: "admin" },
   { value: "redis", label: "Redis", category: "key-value", port: 6379, user: "" },
   { value: "mongodb", label: "MongoDB", category: "document", port: 27017, user: "" },
 ] as const satisfies readonly {

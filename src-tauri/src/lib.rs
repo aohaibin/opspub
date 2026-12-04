@@ -320,6 +320,10 @@ pub fn run() {
             commands::database::get_redis_value,
             commands::database::scan_redis_keys,
             commands::database::inspect_redis_key,
+            commands::database::search_cluster_health,
+            commands::database::list_search_indices,
+            commands::database::get_search_mapping,
+            commands::database::search_documents,
             commands::database::list_mongo_collections,
             commands::database::query_mongo_collection,
             // 审核日志模块

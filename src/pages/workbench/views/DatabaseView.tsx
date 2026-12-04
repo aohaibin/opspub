@@ -41,6 +41,7 @@ import { databaseApi, type DatabaseColumnItem, type DatabaseConnection, type Dat
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
 import DatabaseDriverPackages from "@/pages/database/DatabaseDriverPackages";
 import ConnectionDialog from "@/pages/database/ConnectionDialog";
+import SearchBrowser from "@/pages/database/SearchBrowser";
 import { agentUnavailable, connectionIssue, engineOption, filterConnections, tlsLabel, type ConnectionFilter, type ConnectionIssue } from "@/pages/database/connection-model";
 import { modulePath } from "@/navigation/modules";
 import { resourceConnectionApi } from "@/lib/api/resource-connection";
@@ -48,7 +49,7 @@ import { fileApi } from "@/lib/api/file";
 import { serverApi } from "@/lib/api/server";
 import { useWorkbenchRuntime } from "../context";
 
-export type DatabaseSubTab = "sql" | "redis" | "mongodb";
+export type DatabaseSubTab = "sql" | "redis" | "mongodb" | "search";
 
 interface DbConnectionItem {
   record: DatabaseConnection;
@@ -241,6 +242,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const [sqlConnections, setSqlConnections] = useState<DbConnectionItem[]>([]);
   const [redisConnections, setRedisConnections] = useState<RedisConnectionItem[]>([]);
   const [mongoConnections, setMongoConnections] = useState<DbConnectionItem[]>([]);
+  const [searchConnections, setSearchConnections] = useState<DbConnectionItem[]>([]);
   const [filterText, setFilterText] = useState("");
   const [listAttempt, setListAttempt] = useState(0);
   const [listLoading, setListLoading] = useState(true);
@@ -400,9 +402,10 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
           setAvailableServers(servers.map((item) => ({ id: item.id, alias: item.alias, hostname: item.hostname, port: item.port })));
         }
         const mapped = connections.map((connection) => mapConnection(connection, aliases));
-        setSqlConnections(mapped.filter((connection): connection is DbConnectionItem => connection.type !== "Redis" && connection.type !== "MongoDB"));
+        setSqlConnections(mapped.filter((connection): connection is DbConnectionItem => connection.type !== "Redis" && connection.type !== "MongoDB" && connection.record.category !== "search"));
         setRedisConnections(mapped.filter((connection): connection is RedisConnectionItem => connection.type === "Redis"));
         setMongoConnections(mapped.filter((connection): connection is DbConnectionItem => connection.type === "MongoDB"));
+        setSearchConnections(mapped.filter((connection): connection is DbConnectionItem => connection.record.category === "search"));
       })
       .catch((error) => {
           if (!cancelled) setListError(connectionIssue(error, "无法读取本地连接列表。请重试。")?.text ?? "");
@@ -429,8 +432,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const activeConnections = useMemo(() => {
     if (subTab === "redis") return redisConnections;
     if (subTab === "mongodb") return mongoConnections;
+    if (subTab === "search") return searchConnections;
     return sqlConnections;
-  }, [mongoConnections, redisConnections, sqlConnections, subTab]);
+  }, [mongoConnections, redisConnections, searchConnections, sqlConnections, subTab]);
 
   const treeSearch = filterText.trim().toLowerCase();
   const matchesTreeSearch = (...values: string[]) =>
@@ -546,7 +550,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       selectTarget(connection.id, "database" in connection ? connection.database ?? "" : "");
     }
     setExpandedConnectionIds((current) => ({ ...current, [connection.id]: true }));
-    if (loadObjects && connection.type !== "MongoDB" && connection.type !== "Redis" && connection.record.capabilities?.listNamespaces !== false) {
+    if (loadObjects && connection.type !== "MongoDB" && connection.type !== "Redis" && connection.record.category !== "search" && connection.record.capabilities?.listNamespaces !== false) {
       void handleLoadSqlDatabases(connection.id, true);
     }
   };
@@ -1157,9 +1161,10 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       items.some(({ id }) => id === item.id) ? items.map((entry) => entry.id === item.id ? item : entry) : [...items, item];
     if ("dbIndex" in mapped) setRedisConnections((items) => replaceOrAppend(items, mapped));
     else if (mapped.type === "MongoDB") setMongoConnections((items) => replaceOrAppend(items, mapped));
+    else if (mapped.record.category === "search") setSearchConnections((items) => replaceOrAppend(items, mapped));
     else setSqlConnections((items) => replaceOrAppend(items, mapped));
 
-    const category = "dbIndex" in mapped ? "redis" : mapped.type === "MongoDB" ? "mongodb" : "sql";
+    const category: DatabaseSubTab = "dbIndex" in mapped ? "redis" : mapped.type === "MongoDB" ? "mongodb" : mapped.record.category === "search" ? "search" : "sql";
     if (serverFilter !== "all" && serverFilter !== String(mapped.serverId)) setServerFilter("all");
     setSubTab(category);
     setTreeQuickFilter("all");
@@ -1192,6 +1197,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
           setSqlConnections((items) => items.filter((item) => item.id !== connection.id));
           setRedisConnections((items) => items.filter((item) => item.id !== connection.id));
           setMongoConnections((items) => items.filter((item) => item.id !== connection.id));
+          setSearchConnections((items) => items.filter((item) => item.id !== connection.id));
           if (target.current.connectionId === connection.id) selectTarget(null);
           message.success("数据库连接已删除");
         } catch (error) {
@@ -1379,6 +1385,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     { key: "sql", label: "SQL 数据库", icon: Database, connections: sqlConnections },
     { key: "redis", label: "Redis", icon: Key, connections: redisConnections },
     { key: "mongodb", label: "MongoDB", icon: Leaf, connections: mongoConnections },
+    { key: "search", label: "搜索引擎", icon: Search, connections: searchConnections },
   ] as const;
   const treeEngines = sqlConnectionGroups.map(({ engine }) => engine);
   const selectedDiagnosis = selectedConnection ? diagnosis[selectedConnection.id] : undefined;
@@ -1445,11 +1452,11 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     </>
   );
 
-  const simpleConnectionTree = (engine: "Redis" | "MongoDB", Icon: typeof Key) => {
+  const simpleConnectionTree = (engine: "Redis" | "MongoDB" | "搜索引擎", Icon: typeof Key, preset: string = engine) => {
     const expanded = Boolean(treeSearch || expandedEngineGroups[engine] !== false);
     return (
       <aside aria-label={`${engine} 连接树`} className="glass-card flex min-h-0 flex-col space-y-2 rounded-lg border border-[var(--border)] p-3">
-        {treeTools(engine)}
+        {treeTools(preset)}
         <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
           {connectionListState || (filteredConnections.length === 0 ? (
             <div role="status" className="p-4 text-center text-xs text-[var(--text-secondary)]">没有匹配的连接</div>
@@ -1544,6 +1551,17 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
             >
               <Leaf className={`w-3.5 h-3.5 ${subTab === "mongodb" ? "text-teal-400" : ""}`} />
               <span>MongoDB</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={subTab === "search"}
+              onClick={() => selectEngine("search")}
+              className={`px-3 py-1 rounded font-medium flex items-center space-x-1.5 transition cursor-pointer ${
+                subTab === "search" ? "bg-surface-800 text-white" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Search className={`w-3.5 h-3.5 ${subTab === "search" ? "text-teal-400" : ""}`} />
+              <span>搜索引擎</span>
             </button>
           </div>
 
@@ -2282,6 +2300,24 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                   <Table rowKey={(_, index) => `${index}`} size="small" pagination={false} dataSource={mongoDocuments} columns={Object.keys(mongoDocuments[0] ?? {}).map((column) => ({ title: column, dataIndex: column, key: column }))} className="ops-table text-xs" />
                 </div>
               </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {subTab === "search" && (
+        <div className="flex-1 min-h-0 grid grid-cols-[minmax(230px,27%)_minmax(0,1fr)] gap-3 overflow-hidden">
+          {simpleConnectionTree("搜索引擎", Search, "elasticsearch")}
+          <div className="glass-card rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden">
+            <div className="px-3 py-2 border-b border-slate-800 bg-surface-900/80 flex items-center gap-2 text-xs">
+              <span className="text-slate-300 mr-auto">Elasticsearch / OpenSearch</span>
+              <span className="text-[var(--text-secondary)]">只读</span>
+              <Button size="small" loading={selectedDiagnosis?.status === "running"} disabled={!selectedConnection || selectedConnection.record.capabilities?.testConnection === false} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
+            </div>
+            {selectedConnection?.record.category === "search" ? (
+              <SearchBrowser key={`${selectedConnection.id}:${selectedConnection.record.updatedAt}`} connection={selectedConnection.record} />
+            ) : (
+              <div className="flex-1 flex items-center justify-center text-center text-xs text-slate-500"><Inbox className="w-8 h-8 mr-2" />请先选择 Elasticsearch / OpenSearch 连接</div>
             )}
           </div>
         </div>

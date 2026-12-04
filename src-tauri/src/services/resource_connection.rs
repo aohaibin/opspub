@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::ops::ControlFlow;
 
 use serde::Deserialize;
-use sqlparser::ast::{Expr, Query, SetExpr, Statement, TableFactor, Visit, Visitor};
+use sqlparser::ast::{Expr, Query, Select, SetExpr, Statement, TableFactor, Visit, Visitor};
 use sqlparser::dialect::{
     ClickHouseDialect, Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
     SQLiteDialect,
@@ -101,12 +101,22 @@ pub(super) fn require_capability(supported: bool, operation: &str) -> Result<(),
     }
 }
 
-pub(super) fn is_read_only_sql(engine: &str, sql: &str, restrict_functions: bool) -> bool {
-    // MySQL 可执行注释与 psql 元命令不属于可验证的只读 SQL。
-    if sql.contains("/*!") || sql.contains("/*M!") || sql.contains("/*m!") || sql.contains('\\') {
-        return false;
+pub(super) fn sql_requirements(
+    engine: &str,
+    sql: &str,
+    restrict_functions: bool,
+) -> Result<SqlRequirements, AppError> {
+    let engine = normalize_engine(engine);
+    // 解析器可能跳过 MySQL 可执行注释或无法识别 psql 客户端元命令。
+    if sql.contains('\0')
+        || (matches!(engine.as_str(), "mysql" | "mariadb")
+            && ["/*!", "/*M!", "/*m!"]
+                .iter()
+                .any(|marker| sql.contains(marker)))
+    {
+        return Err(unclassified_sql());
     }
-    let dialect: &dyn Dialect = match normalize_engine(engine).as_str() {
+    let dialect: &dyn Dialect = match engine.as_str() {
         "mysql" | "mariadb" => &MySqlDialect {},
         "postgresql" => &PostgreSqlDialect {},
         "sqlite" => &SQLiteDialect {},
@@ -114,27 +124,45 @@ pub(super) fn is_read_only_sql(engine: &str, sql: &str, restrict_functions: bool
         "clickhouse" => &ClickHouseDialect {},
         _ => &GenericDialect {},
     };
-    // 未识别的语法按写入处理，避免方言扩展或组合语句绕过能力门禁。
-    let Ok(statements) = Parser::parse_sql(dialect, sql) else {
-        return false;
+    // 解析错误可能包含原始 SQL，返回固定诊断以避免回显其中的值。
+    let statements = Parser::parse_sql(dialect, sql)
+        .map_err(|_| AppError::InvalidInput("无法解析 SQL 批次".into()))?;
+    if statements.is_empty() {
+        return Err(AppError::InvalidInput("SQL 批次不包含语句".into()));
+    }
+    let mut classifier = SqlClassifier {
+        required: SqlRequirements::default(),
+        restrict_functions,
     };
-    !statements.is_empty()
-        && statements
-            .visit(&mut ReadOnlySql { restrict_functions })
-            .is_continue()
+    // 每条语句及其嵌套操作共用同一权限集合，任一无法分类的操作使整批无效。
+    if statements.visit(&mut classifier).is_break() {
+        return Err(unclassified_sql());
+    }
+    Ok(classifier.required)
 }
 
-struct ReadOnlySql {
+fn unclassified_sql() -> AppError {
+    AppError::ResourceUnsupported("无法确定 SQL 批次所需的权限".into())
+}
+
+#[derive(Default)]
+pub(super) struct SqlRequirements {
+    pub(super) execute_read: bool,
+    pub(super) execute_write: bool,
+    pub(super) schema_mutation: bool,
+}
+
+struct SqlClassifier {
+    required: SqlRequirements,
     restrict_functions: bool,
 }
 
-impl Visitor for ReadOnlySql {
+impl Visitor for SqlClassifier {
     type Break = ();
 
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
         match statement {
             Statement::Query(_)
-            | Statement::Explain { analyze: false, .. }
             | Statement::ExplainTable { .. }
             | Statement::ShowColumns { .. }
             | Statement::ShowCreate { .. }
@@ -143,27 +171,89 @@ impl Visitor for ReadOnlySql {
             | Statement::ShowTables { .. }
             | Statement::ShowVariable { .. }
             | Statement::ShowVariables { .. }
-            | Statement::ShowViews { .. } => ControlFlow::Continue(()),
-            _ => ControlFlow::Break(()),
+            | Statement::ShowViews { .. } => self.required.execute_read = true,
+            Statement::Explain { analyze, .. } => {
+                self.required.execute_read = true;
+                self.required.execute_write |= *analyze;
+            }
+            Statement::Insert(insert) => {
+                self.required.execute_write = true;
+                self.required.execute_read |= insert.returning.is_some() || insert.output.is_some();
+            }
+            Statement::Update(update) => {
+                self.required.execute_write = true;
+                self.required.execute_read |= update.returning.is_some() || update.output.is_some();
+            }
+            Statement::Delete(delete) => {
+                self.required.execute_write = true;
+                self.required.execute_read |= delete.returning.is_some() || delete.output.is_some();
+            }
+            Statement::Merge(merge) => {
+                self.required.execute_write = true;
+                self.required.execute_read |= merge.output.is_some();
+            }
+            Statement::StartTransaction { .. }
+            | Statement::Commit { .. }
+            | Statement::Rollback { .. }
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. } => self.required.execute_write = true,
+            Statement::CreateTable(table) => {
+                self.required.schema_mutation = true;
+                // CREATE TABLE AS 同时读取查询并填充新表。
+                self.required.execute_read |= table.query.is_some();
+                self.required.execute_write |= table.query.is_some();
+            }
+            Statement::CreateView(view) => {
+                self.required.schema_mutation = true;
+                self.required.execute_read |= view.materialized;
+                self.required.execute_write |= view.materialized;
+            }
+            Statement::CreateIndex(_)
+            | Statement::CreateVirtualTable { .. }
+            | Statement::CreateSchema { .. }
+            | Statement::CreateDatabase { .. }
+            | Statement::CreateSequence { .. }
+            | Statement::AlterTable(_)
+            | Statement::AlterSchema(_)
+            | Statement::AlterIndex { .. }
+            | Statement::AlterView { .. }
+            | Statement::Drop { .. }
+            | Statement::Truncate(_)
+            | Statement::RenameTable(_)
+            | Statement::Comment { .. }
+            | Statement::Grant(_)
+            | Statement::Revoke(_) => self.required.schema_mutation = true,
+            _ => return ControlFlow::Break(()),
         }
+        ControlFlow::Continue(())
     }
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        if query.locks.is_empty()
-            && query.pipe_operators.is_empty()
-            && query.settings.is_none()
-            && read_only_body(&query.body)
-        {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
+        if !query.pipe_operators.is_empty() || query.settings.is_some() {
+            return ControlFlow::Break(());
         }
+        self.required.execute_write |= !query.locks.is_empty();
+        match query.body.as_ref() {
+            SetExpr::Delete(_) | SetExpr::Merge(_) => self.required.execute_write = true,
+            SetExpr::Table(_) => self.required.execute_read = true,
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        self.required.execute_read = true;
+        if select.into.is_some() {
+            self.required.schema_mutation = true;
+            self.required.execute_write = true;
+        }
+        ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         if self.restrict_functions && matches!(expr, Expr::Function(_)) {
             // 无法在本地确认存储函数是否改变数据库状态。
-            return ControlFlow::Break(());
+            self.required.execute_write = true;
         }
         ControlFlow::Continue(())
     }
@@ -177,18 +267,9 @@ impl Visitor for ReadOnlySql {
                     | TableFactor::Function { .. }
             )
         {
-            return ControlFlow::Break(());
+            self.required.execute_write = true;
         }
         ControlFlow::Continue(())
-    }
-}
-
-fn read_only_body(body: &SetExpr) -> bool {
-    match body {
-        SetExpr::Select(select) => select.into.is_none(),
-        SetExpr::SetOperation { left, right, .. } => read_only_body(left) && read_only_body(right),
-        SetExpr::Query(_) | SetExpr::Values(_) | SetExpr::Table(_) => true,
-        _ => false,
     }
 }
 

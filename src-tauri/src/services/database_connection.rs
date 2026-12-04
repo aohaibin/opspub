@@ -24,7 +24,7 @@ use crate::models::{
 };
 use crate::models::{TerminalOpenRequest, WorkbenchCommandResult};
 use crate::services::resource_connection::{
-    effective_capabilities, is_read_only_sql, normalize_engine, require_capability,
+    effective_capabilities, normalize_engine, require_capability, sql_requirements,
     ResourceAdapter, ResourceParams, ResourceRoute, SshTarget, TlsMode,
 };
 use crate::services::server::ServerService;
@@ -257,6 +257,24 @@ impl DatabaseConnectionService {
         db: &Database,
         request: DatabaseQueryRequest,
     ) -> Result<DatabaseQueryResult, AppError> {
+        Self::execute_query_with(db, request, get_password, Self::dispatch_query)
+    }
+
+    fn execute_query_with(
+        db: &Database,
+        request: DatabaseQueryRequest,
+        credential_provider: impl FnOnce(
+            &Database,
+            &DatabaseConnection,
+        ) -> Result<Option<String>, AppError>,
+        driver: impl FnOnce(
+            &Database,
+            &DatabaseConnection,
+            Option<&str>,
+            &str,
+            Option<&str>,
+        ) -> Result<DatabaseQueryResult, AppError>,
+    ) -> Result<DatabaseQueryResult, AppError> {
         let sql = request.sql.trim();
         if sql.is_empty() {
             return Err(AppError::InvalidInput("SQL 语句不能为空".into()));
@@ -271,10 +289,14 @@ impl DatabaseConnectionService {
             ));
         }
         let capabilities = &connection.capabilities;
-        let read_only = is_read_only_sql(&connection.engine, sql, !capabilities.execute_write);
-        // 通用 SQL 入口允许组合语句和返回查询结果，始终要求读能力。
-        require_capability(capabilities.execute_read, "查询")?;
-        if !read_only {
+        let required = sql_requirements(&connection.engine, sql, !capabilities.execute_write)?;
+        if required.execute_read {
+            require_capability(capabilities.execute_read, "查询")?;
+        }
+        if required.schema_mutation {
+            require_capability(capabilities.schema_mutation, "修改结构")?;
+        }
+        if required.execute_write {
             require_capability(capabilities.execute_write, "写入")?;
         }
         let protected_database = if is_sqlite_engine(&connection.engine) {
@@ -284,17 +306,34 @@ impl DatabaseConnectionService {
         };
         if connection.is_prod_protect
             && is_protected_database(&connection, protected_database)
-            && !read_only
+            && (required.execute_write || required.schema_mutation)
         {
             return Err(AppError::InvalidInput(
                 "当前数据库启用了生产保护，仅允许执行查询类 SQL（SELECT/SHOW/DESCRIBE/EXPLAIN）"
                     .into(),
             ));
         }
-        let password = get_password(db, &connection)?;
+        // 批次的分类和全部能力检查通过后，才读取凭据并进入驱动。
+        let password = credential_provider(db, &connection)?;
+        driver(
+            db,
+            &connection,
+            password.as_deref(),
+            sql,
+            request.database_name.as_deref(),
+        )
+    }
+
+    fn dispatch_query(
+        db: &Database,
+        connection: &DatabaseConnection,
+        password: Option<&str>,
+        sql: &str,
+        database_name: Option<&str>,
+    ) -> Result<DatabaseQueryResult, AppError> {
         if is_sqlite_engine(&connection.engine) {
             let started = Instant::now();
-            let (columns, rows, affected_rows) = execute_sqlite_query(&connection, sql)?;
+            let (columns, rows, affected_rows) = execute_sqlite_query(connection, sql)?;
             return Ok(DatabaseQueryResult {
                 columns,
                 rows,
@@ -304,13 +343,8 @@ impl DatabaseConnectionService {
         }
         if is_mysql_engine(&connection.engine) {
             let started = Instant::now();
-            let (columns, rows, affected_rows) = execute_mysql_query(
-                db,
-                &connection,
-                password.as_deref(),
-                sql,
-                request.database_name.as_deref(),
-            )?;
+            let (columns, rows, affected_rows) =
+                execute_mysql_query(db, connection, password, sql, database_name)?;
             return Ok(DatabaseQueryResult {
                 columns,
                 rows,
@@ -320,13 +354,8 @@ impl DatabaseConnectionService {
         }
         if is_oracle_engine(&connection.engine) || is_sqlserver_engine(&connection.engine) {
             let started = Instant::now();
-            let (columns, rows, affected_rows) = execute_native_sql_query(
-                db,
-                &connection,
-                password.as_deref(),
-                sql,
-                request.database_name.as_deref(),
-            )?;
+            let (columns, rows, affected_rows) =
+                execute_native_sql_query(db, connection, password, sql, database_name)?;
             return Ok(DatabaseQueryResult {
                 columns,
                 rows,
@@ -335,13 +364,7 @@ impl DatabaseConnectionService {
             });
         }
         let started = Instant::now();
-        let output = execute_remote_sql(
-            db,
-            &connection,
-            password.as_deref(),
-            sql,
-            request.database_name.as_deref(),
-        )?;
+        let output = execute_remote_sql(db, connection, password, sql, database_name)?;
         if output.exit_code != 0 {
             return Err(AppError::Custom(if output.stderr.trim().is_empty() {
                 format!("数据库查询失败（退出码 {}）", output.exit_code)
@@ -2841,5 +2864,109 @@ mod tests {
                 .expect("count"),
             0
         );
+    }
+
+    #[test]
+    fn generic_sql_classification_fails_closed_before_credentials_and_driver() {
+        use crate::models::{DatabaseQueryRequest, DatabaseQueryResult};
+        use std::cell::Cell;
+
+        let file = tempfile::NamedTempFile::new().expect("SQLite file");
+        let sqlite = Connection::open(file.path()).expect("open synthetic SQLite");
+        sqlite
+            .execute_batch("CREATE TABLE items (id INTEGER)")
+            .expect("seed synthetic SQLite");
+        drop(sqlite);
+
+        let db = Database::init(":memory:").expect("init app database");
+        let path = file.path().to_str().expect("SQLite path");
+        let full = store_connection(
+            &db,
+            "sqlite",
+            path,
+            r#"{"executeRead":true,"executeWrite":true,"schemaMutation":true}"#,
+        );
+        let no_write = store_connection(
+            &db,
+            "sqlite",
+            path,
+            r#"{"executeRead":true,"executeWrite":false,"schemaMutation":true}"#,
+        );
+        let no_schema = store_connection(
+            &db,
+            "sqlite",
+            path,
+            r#"{"executeRead":true,"executeWrite":true,"schemaMutation":false}"#,
+        );
+        let no_read = store_connection(
+            &db,
+            "sqlite",
+            path,
+            r#"{"executeRead":false,"executeWrite":true,"schemaMutation":true}"#,
+        );
+        let run = |connection_id, sql: &str| {
+            let credential_calls = Cell::new(0);
+            let driver_calls = Cell::new(0);
+            let result = DatabaseConnectionService::execute_query_with(
+                &db,
+                DatabaseQueryRequest {
+                    connection_id,
+                    sql: sql.to_owned(),
+                    database_name: None,
+                },
+                |_, _| {
+                    credential_calls.set(credential_calls.get() + 1);
+                    Ok(None)
+                },
+                |_, _, _, _, _| {
+                    driver_calls.set(driver_calls.get() + 1);
+                    Ok(DatabaseQueryResult {
+                        columns: vec![],
+                        rows: vec![],
+                        affected_rows: 0,
+                        time_ms: 0,
+                    })
+                },
+            );
+            (result, credential_calls.get(), driver_calls.get())
+        };
+
+        for (sql, is_parse_failure) in [("SELECT FROM", true), ("PRAGMA user_version", false)] {
+            let (result, credentials, driver) = run(full, sql);
+            if is_parse_failure {
+                assert!(
+                    matches!(result, Err(AppError::InvalidInput(_))),
+                    "SQL: {sql}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::ResourceUnsupported(_))),
+                    "SQL: {sql}"
+                );
+            }
+            assert_eq!((credentials, driver), (0, 0), "SQL: {sql}");
+        }
+
+        let ddl_and_dml = "CREATE TABLE staged (id INTEGER); INSERT INTO staged VALUES (1)";
+        let (result, credentials, driver) = run(no_write, ddl_and_dml);
+        assert!(matches!(result, Err(AppError::ResourceUnsupported(_))));
+        assert_eq!((credentials, driver), (0, 0));
+
+        let (result, credentials, driver) = run(no_schema, ddl_and_dml);
+        assert!(matches!(result, Err(AppError::ResourceUnsupported(_))));
+        assert_eq!((credentials, driver), (0, 0));
+
+        let read_and_write = "SELECT 1; INSERT INTO items VALUES (1)";
+        let (result, credentials, driver) = run(no_write, read_and_write);
+        assert!(matches!(result, Err(AppError::ResourceUnsupported(_))));
+        assert_eq!((credentials, driver), (0, 0));
+
+        let (result, credentials, driver) = run(no_read, read_and_write);
+        assert!(matches!(result, Err(AppError::ResourceUnsupported(_))));
+        assert_eq!((credentials, driver), (0, 0));
+
+        let (result, credentials, driver) = run(no_write, "SELECT id FROM items; SELECT 1");
+        assert!(result.is_ok());
+        assert_eq!((credentials, driver), (1, 1));
     }
 }

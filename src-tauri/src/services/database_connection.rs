@@ -1271,13 +1271,21 @@ fn build_sql_command(
     match normalize_engine(&connection.engine).as_str() {
         "postgresql" => {
             let prompt = if prompt { "-W" } else { "-w" };
-            let database = shell_quote(if database.is_empty() {
+            let database = if database.is_empty() {
                 "postgres"
             } else {
                 database
-            });
+            };
+            if database.contains('\0') {
+                return Err(AppError::InvalidInput(
+                    "PostgreSQL 库名不能包含空字符".into(),
+                ));
+            }
+            // libpq 只展开外层连接参数。将库名放入唯一的 dbname 字段，再对整个参数做 shell 引号处理。
+            let database = database.replace('\\', "\\\\").replace('\'', "\\'");
+            let database = shell_quote(&format!("dbname='{database}'"));
             Ok(format!(
-                "psql -X {prompt} -A -F '\t' -P footer=off -h {host} -p {port} -U {user} -d {database} -c {sql}"
+                "psql -X {prompt} -A -F '\t' -P footer=off -h {host} -p {port} -U {user} --dbname={database} -c {sql}"
             ))
         }
         "clickhouse" => {
@@ -2485,16 +2493,104 @@ mod tests {
         assert!(read_draft_password(sample).is_ok_and(|password| password == sample));
     }
 
+    const POSTGRESQL_DATABASE_NAMES: &[(&str, &str)] = &[
+        ("inventory", "dbname='inventory'"),
+        (
+            "host=other.example.test port=6543 user=other dbname=other",
+            "dbname='host=other.example.test port=6543 user=other dbname=other'",
+        ),
+        (
+            "postgresql://other@other.example.test:6543/other",
+            "dbname='postgresql://other@other.example.test:6543/other'",
+        ),
+        (
+            "postgres://other@other.example.test:6543/other",
+            "dbname='postgres://other@other.example.test:6543/other'",
+        ),
+        (
+            r#"-旧.库名 O'Reilly\part" %$= ?-&"#,
+            r#"dbname='-旧.库名 O\'Reilly\\part" %$= ?-&'"#,
+        ),
+    ];
+
+    fn postgresql_cli_record() -> DatabaseConnection {
+        let input = serde_json::from_value::<DatabaseConnectionInput>(json!({
+            "name": "PostgreSQL fixture", "engine": "postgresql", "serverId": 3,
+            "host": "db.example.test", "port": 5432, "username": "db-user",
+            "databaseName": "legacy-inventory"
+        }))
+        .expect("decode PostgreSQL input");
+        input_to_record(&input).expect("convert PostgreSQL input")
+    }
+
+    fn assert_postgresql_cli_target(
+        connection: &DatabaseConnection,
+        database_override: Option<&str>,
+        expected_conninfo: &str,
+    ) {
+        let command = super::build_sql_command(connection, true, "SELECT 1", database_override)
+            .expect("build psql command");
+        let expected_dbname = super::shell_quote(expected_conninfo);
+        assert_eq!(
+            command,
+            format!("psql -X -W -A -F '\t' -P footer=off -h 'db.example.test' -p 5432 -U 'db-user' --dbname={expected_dbname} -c 'SELECT 1'")
+        );
+    }
+
+    #[test]
+    fn postgresql_cli_preserves_target_for_saved_database_names() {
+        let mut connection = postgresql_cli_record();
+        for &(database, conninfo) in POSTGRESQL_DATABASE_NAMES {
+            connection.namespace = database.into();
+            connection.database_name = "legacy-inventory".into();
+            super::apply_connection_params(&mut connection).expect("normalize saved namespace");
+            assert_postgresql_cli_target(&connection, None, conninfo);
+        }
+
+        connection.namespace.clear();
+        connection.database_name = "legacy-inventory".into();
+        super::apply_connection_params(&mut connection).expect("normalize legacy database name");
+        assert_postgresql_cli_target(&connection, None, "dbname='legacy-inventory'");
+        connection.database_name.clear();
+        super::apply_connection_params(&mut connection).expect("normalize empty database name");
+        assert_postgresql_cli_target(&connection, None, "dbname='postgres'");
+    }
+
+    #[test]
+    fn postgresql_cli_preserves_target_for_request_database_overrides() {
+        let connection = postgresql_cli_record();
+        for &(database, conninfo) in POSTGRESQL_DATABASE_NAMES {
+            assert_postgresql_cli_target(&connection, Some(database), conninfo);
+        }
+        assert_postgresql_cli_target(&connection, Some("  "), "dbname='legacy-inventory'");
+    }
+
+    #[test]
+    fn postgresql_cli_rejects_nul_in_request_database_without_echoing_it() {
+        let connection = postgresql_cli_record();
+        let error = super::build_sql_command(&connection, true, "SELECT 1", Some("marker\0name"))
+            .expect_err("NUL is invalid in a PostgreSQL database name");
+        let error = CommandError::from(error);
+        assert_eq!(error.code, "INVALID_INPUT");
+        assert!(!String::from(error).contains("marker"));
+    }
+
     #[test]
     fn cli_credentials_travel_only_through_stdin_and_outputs_are_redacted() {
         use super::{
-            build_sql_command, cli_output, mongo_command, redis_command, validate_cli_password,
-            write_cli_password,
+            build_sql_command, cli_output, database_command_error, mongo_command, redis_command,
+            validate_cli_password, write_cli_password,
         };
         let password = "Synthetic ' \" $ \\ 中文";
-        let mut connection = mysql_record();
-        connection.engine = "postgresql".into();
+        let mut connection = postgresql_cli_record();
         let postgres = build_sql_command(&connection, true, "SELECT 1", None).expect("psql");
+        let postgres_override = build_sql_command(
+            &connection,
+            true,
+            "SELECT 1",
+            Some(POSTGRESQL_DATABASE_NAMES[1].0),
+        )
+        .expect("psql override");
         connection.engine = "clickhouse".into();
         let clickhouse =
             build_sql_command(&connection, true, "SELECT 1", None).expect("clickhouse");
@@ -2503,12 +2599,13 @@ mod tests {
         let redis = redis_command(&connection, true, "PING", None);
         for (command, prompt) in [
             (&postgres, "-W"),
+            (&postgres_override, "-W"),
             (&clickhouse, "--ask-password"),
             (&mongo, "--username"),
             (&redis, "--askpass"),
         ] {
             assert!(command.contains(prompt));
-            assert!(!command.contains(password));
+            assert!(!command.contains("Synthetic"));
             for variable in ["PGPASSWORD", "REDISCLI_AUTH", " --password ", " --pass "] {
                 assert!(!command.contains(variable));
             }
@@ -2525,7 +2622,9 @@ mod tests {
             Some(password),
         );
         assert!(failed.stdout.is_empty());
-        assert!(!failed.stderr.contains(password));
+        assert!(!failed.stderr.contains("Synthetic"));
+        let error = AppError::Custom(database_command_error(&failed.stderr, failed.exit_code));
+        assert!(!String::from(error).contains("Synthetic"));
         let ok = cli_output(
             format!("column\n{password}"),
             password.into(),

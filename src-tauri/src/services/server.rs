@@ -5,7 +5,13 @@ use std::time::{Duration, Instant};
 
 use ssh2::{HashType, HostKeyType, Session};
 
-use crate::database::Database;
+use super::ssh_credentials::{
+    read_validated_ssh_route, SshCredentialError, SshCredentialMaterial, ValidatedSshRoute,
+};
+use crate::database::{
+    server_identity::{SshBindingStatus, SshIdentityHop},
+    Database,
+};
 use crate::error::AppError;
 use crate::models::{
     ConnectivityResult, Server, SshConfigHost, SshProbeRequest, SshProbeResult,
@@ -417,6 +423,17 @@ impl ServerService {
     /// 为交互式终端建立已认证会话。
     ///
     /// 终端只能使用已经确认过的主机指纹，避免绕过首次连接的人工信任步骤。
+    pub(super) fn connect_bound_terminal(
+        db: &Database,
+        server_id: i64,
+    ) -> Result<Session, AppError> {
+        connect_terminal_route(
+            server_id,
+            read_validated_ssh_route(db, server_id),
+            &mut SshTerminalTransport,
+        )
+    }
+
     pub(crate) fn connect_terminal(
         db: &Database,
         request: &TerminalOpenRequest,
@@ -446,40 +463,11 @@ impl ServerService {
         }
 
         let stream = super::server_transport::connect(db, &server, chain)?;
-        stream.set_read_timeout(Some(Duration::from_millis(SSH_TIMEOUT_MS.into())))?;
-        stream.set_write_timeout(Some(Duration::from_millis(SSH_TIMEOUT_MS.into())))?;
-        // 交互式终端在握手后会切换到 libssh2 非阻塞 API。保留 TCP 的
-        // SO_RCVTIMEO/SO_SNDTIMEO 会让 Windows 在按键触发窗口排空时返回
-        // WSAETIMEDOUT，libssh2 随后只能包装成 "transport read"，被误判为断线。
-        // 用共享 socket 句柄清掉超时，握手阶段仍由 session.set_timeout 控制。
-        let timeout_socket = stream
-            .try_clone()
-            .map_err(|error| AppError::Custom(format!("复制 SSH socket 失败: {error}")))?;
-
-        let mut session = Session::new()
-            .map_err(|error| AppError::Custom(format!("初始化 SSH 会话失败: {error}")))?;
-        session.set_timeout(SSH_TIMEOUT_MS);
-        session.set_tcp_stream(stream);
-        session
-            .handshake()
-            .map_err(|error| AppError::Custom(format!("SSH 握手失败: {error}")))?;
-        timeout_socket
-            .set_read_timeout(None)
-            .map_err(|error| AppError::Custom(format!("清除 SSH 读取超时失败: {error}")))?;
-        timeout_socket
-            .set_write_timeout(None)
-            .map_err(|error| AppError::Custom(format!("清除 SSH 写入超时失败: {error}")))?;
-
-        let fingerprint = session
-            .host_key_hash(HashType::Sha256)
-            .map(format_sha256_fingerprint)
-            .ok_or_else(|| AppError::Custom("无法计算 SSH 主机公钥指纹".into()))?;
-        if server.host_key_fingerprint != fingerprint {
-            return Err(AppError::Custom(format!(
-                "主机指纹已变化，已拒绝打开终端。已保存：{}；当前：{}",
-                server.host_key_fingerprint, fingerprint
-            )));
-        }
+        let session = handshake_terminal_stream(stream)?;
+        verify_terminal_fingerprint(
+            &server.host_key_fingerprint,
+            &terminal_fingerprint(&session)?,
+        )?;
 
         let stored = CredentialService::get(request.server_id)?.unwrap_or_default();
         let probe_request = SshProbeRequest {
@@ -504,6 +492,170 @@ impl ServerService {
 
         Ok((server, session))
     }
+}
+
+/// 握手阶段只交付地址快照。认证材料在指纹核对后单独交付。
+pub(super) trait TerminalRouteTransport {
+    type Session;
+
+    fn handshake(
+        &mut self,
+        previous: Option<Self::Session>,
+        hop: &SshIdentityHop,
+        local_proxy: Option<&str>,
+    ) -> Result<Self::Session, AppError>;
+
+    fn fingerprint(&mut self, session: &Self::Session) -> Result<String, AppError>;
+
+    fn authenticate(
+        &mut self,
+        session: &Self::Session,
+        hop: &SshIdentityHop,
+        material: Option<SshCredentialMaterial>,
+    ) -> Result<(), AppError>;
+}
+
+pub(super) fn connect_terminal_route<T: TerminalRouteTransport>(
+    server_id: i64,
+    route: Result<ValidatedSshRoute, SshCredentialError>,
+    transport: &mut T,
+) -> Result<T::Session, AppError> {
+    let route = route.map_err(|error| terminal_preflight_error(server_id, error))?;
+    let mut previous = None;
+    for hop in route.hops {
+        let session = transport.handshake(previous, &hop.identity, route.local_proxy.as_deref())?;
+        verify_terminal_fingerprint(&hop.identity.fingerprint, &transport.fingerprint(&session)?)?;
+        transport.authenticate(&session, &hop.identity, hop.material)?;
+        previous = Some(session);
+    }
+    previous.ok_or_else(|| AppError::InvalidInput("SSH 路由为空".into()))
+}
+
+fn terminal_preflight_error(server_id: i64, error: SshCredentialError) -> AppError {
+    use SshBindingStatus::*;
+    match error {
+        SshCredentialError::RebindRequired(_) => AppError::SshCredentialRebindRequired,
+        SshCredentialError::UnverifiedRoute(status) => match status {
+            MissingAsset => AppError::NotFound(format!("服务器 {server_id} 不存在")),
+            NonSsh => AppError::InvalidInput("仅远程桌面条目不支持 SSH、SFTP 或命令执行".into()),
+            UnconfirmedHostKey => {
+                AppError::InvalidInput("请先完成 SSH 验证并确认主机公钥指纹".into())
+            }
+            BastionCycle | BastionDepthExceeded => {
+                AppError::InvalidInput("跳板机链包含循环或超过 5 跳".into())
+            }
+            _ => AppError::InvalidInput(error.to_string()),
+        },
+        _ => AppError::Custom(error.to_string()),
+    }
+}
+
+struct SshTerminalTransport;
+
+impl TerminalRouteTransport for SshTerminalTransport {
+    type Session = Session;
+
+    fn handshake(
+        &mut self,
+        previous: Option<Self::Session>,
+        hop: &SshIdentityHop,
+        local_proxy: Option<&str>,
+    ) -> Result<Self::Session, AppError> {
+        let stream = super::server_transport::connect_terminal_hop(previous, hop, local_proxy)?;
+        handshake_terminal_stream(stream)
+    }
+
+    fn fingerprint(&mut self, session: &Session) -> Result<String, AppError> {
+        terminal_fingerprint(session)
+    }
+
+    fn authenticate(
+        &mut self,
+        session: &Session,
+        hop: &SshIdentityHop,
+        material: Option<SshCredentialMaterial>,
+    ) -> Result<(), AppError> {
+        let mut request = SshProbeRequest {
+            server_id: hop.server_id,
+            password: None,
+            private_key_path: None,
+            private_key_text: None,
+            passphrase: None,
+            trust_host_key: false,
+        };
+        match material {
+            Some(SshCredentialMaterial::Password { password }) => request.password = Some(password),
+            Some(SshCredentialMaterial::KeyPath {
+                private_key_path,
+                passphrase,
+            }) => {
+                request.private_key_path = Some(private_key_path);
+                request.passphrase = passphrase;
+            }
+            Some(SshCredentialMaterial::KeyText {
+                private_key_text,
+                passphrase,
+            }) => {
+                request.private_key_text = Some(private_key_text);
+                request.passphrase = passphrase;
+            }
+            None => {}
+        }
+        authenticate_request(session, &hop.username, &hop.auth_type, &request, |_| {
+            SshProbeFailure::failed("SSH 私钥文件不存在或不可读取")
+        })
+        .map_err(|failure| AppError::Custom(failure.message))?;
+        if !session.authenticated() {
+            return Err(AppError::Custom(
+                "SSH 认证失败，请检查凭据和登录策略".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn handshake_terminal_stream(stream: TcpStream) -> Result<Session, AppError> {
+    stream.set_read_timeout(Some(Duration::from_millis(SSH_TIMEOUT_MS.into())))?;
+    stream.set_write_timeout(Some(Duration::from_millis(SSH_TIMEOUT_MS.into())))?;
+    // 交互式终端在握手后会切换到 libssh2 非阻塞 API。保留 TCP 的
+    // SO_RCVTIMEO/SO_SNDTIMEO 会让 Windows 在按键触发窗口排空时返回
+    // WSAETIMEDOUT，libssh2 随后只能包装成 "transport read"，被误判为断线。
+    // 用共享 socket 句柄清掉超时，握手阶段仍由 session.set_timeout 控制。
+    let timeout_socket = stream
+        .try_clone()
+        .map_err(|error| AppError::Custom(format!("复制 SSH socket 失败: {error}")))?;
+
+    let mut session = Session::new()
+        .map_err(|error| AppError::Custom(format!("初始化 SSH 会话失败: {error}")))?;
+    session.set_timeout(SSH_TIMEOUT_MS);
+    session.set_tcp_stream(stream);
+    session
+        .handshake()
+        .map_err(|error| AppError::Custom(format!("SSH 握手失败: {error}")))?;
+    timeout_socket
+        .set_read_timeout(None)
+        .map_err(|error| AppError::Custom(format!("清除 SSH 读取超时失败: {error}")))?;
+    timeout_socket
+        .set_write_timeout(None)
+        .map_err(|error| AppError::Custom(format!("清除 SSH 写入超时失败: {error}")))?;
+
+    Ok(session)
+}
+
+fn terminal_fingerprint(session: &Session) -> Result<String, AppError> {
+    session
+        .host_key_hash(HashType::Sha256)
+        .map(format_sha256_fingerprint)
+        .ok_or_else(|| AppError::Custom("无法计算 SSH 主机公钥指纹".into()))
+}
+
+fn verify_terminal_fingerprint(expected: &str, actual: &str) -> Result<(), AppError> {
+    if expected != actual {
+        return Err(AppError::Custom(format!(
+            "主机指纹已变化，已拒绝打开终端。已保存：{expected}；当前：{actual}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -621,13 +773,28 @@ fn authenticate(
     server: &Server,
     request: &SshProbeRequest,
 ) -> Result<(), SshProbeFailure> {
-    match server.auth_type.as_str() {
+    authenticate_request(
+        session,
+        &server.username,
+        &server.auth_type,
+        request,
+        |path| SshProbeFailure::failed(format!("SSH 私钥文件不存在或不可读取：{}", path.display())),
+    )
+}
+
+fn authenticate_request(
+    session: &Session,
+    username: &str,
+    auth_type: &str,
+    request: &SshProbeRequest,
+    missing_key_file: impl FnOnce(&Path) -> SshProbeFailure,
+) -> Result<(), SshProbeFailure> {
+    let username = username.trim();
+    match auth_type {
         "agent" => {
-            session
-                .userauth_agent(server.username.trim())
-                .map_err(|_| {
-                    SshProbeFailure::failed("ssh-agent 认证失败，请检查系统代理和已加载私钥")
-                })?;
+            session.userauth_agent(username).map_err(|_| {
+                SshProbeFailure::failed("ssh-agent 认证失败，请检查系统代理和已加载私钥")
+            })?;
         }
         "password" => {
             let password = request
@@ -636,7 +803,7 @@ fn authenticate(
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| SshProbeFailure::failed("请输入 SSH 登录密码"))?;
             session
-                .userauth_password(server.username.trim(), password)
+                .userauth_password(username, password)
                 .map_err(|_| SshProbeFailure::failed("SSH 密码认证失败，请检查账号或密码"))?;
         }
         "key" => {
@@ -657,12 +824,8 @@ fn authenticate(
                 // PEM/OpenSSH 解析器需要完整的末行结束符，粘贴时被 trim 的换行在此补齐。
                 writeln!(temporary_key, "{private_key_text}")
                     .map_err(|_| SshProbeFailure::failed("无法写入临时私钥文件"))?;
-                let auth_result = session.userauth_pubkey_file(
-                    server.username.trim(),
-                    None,
-                    temporary_key.path(),
-                    passphrase,
-                );
+                let auth_result =
+                    session.userauth_pubkey_file(username, None, temporary_key.path(), passphrase);
                 auth_result.map_err(|_| {
                     SshProbeFailure::failed("SSH 私钥认证失败，请检查私钥、口令或服务端授权")
                 })?;
@@ -675,13 +838,10 @@ fn authenticate(
                     .ok_or_else(|| SshProbeFailure::failed("请选择或填写 SSH 私钥"))?;
                 let private_key = expand_home_path(private_key);
                 if !private_key.is_file() {
-                    return Err(SshProbeFailure::failed(format!(
-                        "SSH 私钥文件不存在或不可读取：{}",
-                        private_key.display()
-                    )));
+                    return Err(missing_key_file(&private_key));
                 }
                 session
-                    .userauth_pubkey_file(server.username.trim(), None, &private_key, passphrase)
+                    .userauth_pubkey_file(username, None, &private_key, passphrase)
                     .map_err(|_| {
                         SshProbeFailure::failed("SSH 私钥认证失败，请检查私钥、口令或服务端授权")
                     })?;
@@ -689,8 +849,7 @@ fn authenticate(
         }
         _ => {
             return Err(SshProbeFailure::failed(format!(
-                "不支持的 SSH 认证方式：{}",
-                server.auth_type
+                "不支持的 SSH 认证方式：{auth_type}"
             )));
         }
     }

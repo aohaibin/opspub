@@ -417,3 +417,266 @@ fn bounded_chunks_assemble_and_missing_chunks_are_corrupt_not_absent() {
     );
     reject(&db, id, &provider, invalid());
 }
+
+mod terminal_route {
+    use super::*;
+    use crate::{
+        error::{AppError, CommandError},
+        services::server::{connect_terminal_route, TerminalRouteTransport},
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Handshake(Option<i64>, i64),
+        Fingerprint(i64),
+        Authenticate(i64),
+    }
+
+    struct FakeTransport<'a> {
+        provider: &'a MemoryProvider,
+        reads_before_handshake: usize,
+        changed_key: Option<i64>,
+        events: Vec<Event>,
+    }
+
+    impl<'a> FakeTransport<'a> {
+        fn new(provider: &'a MemoryProvider, reads_before_handshake: usize) -> Self {
+            Self {
+                provider,
+                reads_before_handshake,
+                changed_key: None,
+                events: Vec::new(),
+            }
+        }
+
+        fn connect(&mut self, db: &Database, id: i64) -> Result<i64, AppError> {
+            connect_terminal_route(id, read_route_with_provider(db, id, self.provider), self)
+        }
+    }
+
+    impl TerminalRouteTransport for FakeTransport<'_> {
+        type Session = i64;
+
+        fn handshake(
+            &mut self,
+            previous: Option<i64>,
+            hop: &SshIdentityHop,
+            _: Option<&str>,
+        ) -> Result<i64, AppError> {
+            assert_eq!(
+                self.provider.reads.borrow().len(),
+                self.reads_before_handshake
+            );
+            self.events.push(Event::Handshake(previous, hop.server_id));
+            Ok(hop.server_id)
+        }
+
+        fn fingerprint(&mut self, session: &i64) -> Result<String, AppError> {
+            self.events.push(Event::Fingerprint(*session));
+            let byte = if Some(*session) == self.changed_key {
+                "bb"
+            } else {
+                "aa"
+            };
+            Ok(format!("SHA256:{}", [byte; 32].join(":")))
+        }
+
+        fn authenticate(
+            &mut self,
+            session: &i64,
+            hop: &SshIdentityHop,
+            material: Option<SshCredentialMaterial>,
+        ) -> Result<(), AppError> {
+            assert_eq!(*session, hop.server_id);
+            match (hop.auth_type.as_str(), material) {
+                ("password", Some(SshCredentialMaterial::Password { password })) => {
+                    assert!(password == PASSWORD);
+                }
+                (
+                    "key",
+                    Some(SshCredentialMaterial::KeyText {
+                        private_key_text,
+                        passphrase,
+                    }),
+                ) => {
+                    assert!(
+                        private_key_text == KEY_TEXT && passphrase.as_deref() == Some(PASSPHRASE)
+                    );
+                }
+                ("agent", None) => {}
+                _ => panic!("unexpected material for fixture hop"),
+            }
+            self.events.push(Event::Authenticate(hop.server_id));
+            Ok(())
+        }
+    }
+
+    fn saved_route(db: &Database) -> (i64, i64, MemoryProvider) {
+        let root = add(db, "root", "key", None);
+        let target = add(db, "target", "password", Some(root));
+        let (root_account, root_payload) = envelope(
+            db,
+            root,
+            json!({"method": "key_text", "private_key_text": KEY_TEXT, "passphrase": PASSPHRASE}),
+        );
+        let (target_account, target_payload) = envelope(db, target, password_material());
+        let provider = MemoryProvider {
+            entries: HashMap::from([
+                (root_account, root_payload.to_string()),
+                (target_account, target_payload.to_string()),
+            ]),
+            ..Default::default()
+        };
+        (root, target, provider)
+    }
+
+    #[test]
+    fn direct_password_and_agent_verify_before_auth() {
+        use Event::*;
+        let db = db();
+        let id = add(&db, "direct", "password", None);
+        let (account, payload) = envelope(&db, id, password_material());
+        let provider = MemoryProvider {
+            entries: HashMap::from([(account, payload.to_string())]),
+            ..Default::default()
+        };
+        let mut transport = FakeTransport::new(&provider, 1);
+        assert_eq!(transport.connect(&db, id).expect("direct route"), id);
+        assert_eq!(
+            transport.events,
+            [Handshake(None, id), Fingerprint(id), Authenticate(id)]
+        );
+
+        let agent = add(&db, "agent", "agent", None);
+        provider.reads.borrow_mut().clear();
+        let mut transport = FakeTransport::new(&provider, 0);
+        assert_eq!(transport.connect(&db, agent).expect("agent route"), agent);
+        assert_eq!(
+            transport.events,
+            [
+                Handshake(None, agent),
+                Fingerprint(agent),
+                Authenticate(agent)
+            ]
+        );
+        assert!(provider.reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn preflight_reads_both_hops_before_root_handshake_and_authenticates_in_order() {
+        use Event::*;
+        let db = db();
+        let (root, target, provider) = saved_route(&db);
+        let mut transport = FakeTransport::new(&provider, 2);
+
+        assert_eq!(
+            transport.connect(&db, target).expect("two-hop route"),
+            target
+        );
+        assert_eq!(
+            transport.events,
+            [
+                Handshake(None, root),
+                Fingerprint(root),
+                Authenticate(root),
+                Handshake(Some(root), target),
+                Fingerprint(target),
+                Authenticate(target),
+            ],
+        );
+    }
+
+    #[test]
+    fn changed_root_key_stops_before_any_auth_or_target_handshake() {
+        use Event::*;
+        let db = db();
+        let (root, target, provider) = saved_route(&db);
+        let mut transport = FakeTransport::new(&provider, 2);
+        transport.changed_key = Some(root);
+
+        let error = transport
+            .connect(&db, target)
+            .expect_err("deny changed root");
+        assert!(error.to_string().contains("主机指纹已变化"));
+        assert_eq!(transport.events, [Handshake(None, root), Fingerprint(root)]);
+    }
+
+    #[test]
+    fn invalid_route_stops_before_any_provider_or_transport_call() {
+        let db = db();
+        let (root, target, provider) = saved_route(&db);
+        let mut transport = FakeTransport::new(&provider, 0);
+        assert!(matches!(
+            transport.connect(&db, target + 1),
+            Err(AppError::NotFound(_))
+        ));
+
+        confirm(&db, root, "zz");
+        let error = transport
+            .connect(&db, target)
+            .expect_err("deny unconfirmed root");
+        assert!(error.to_string().contains("确认主机公钥指纹"));
+        assert!(provider.reads.borrow().is_empty());
+        assert!(transport.events.is_empty());
+    }
+
+    #[test]
+    fn rejected_payloads_and_provider_errors_emit_only_safe_command_errors() {
+        let db = db();
+        let (root, target, mut provider) = saved_route(&db);
+        let (root_account, root_payload) = envelope(&db, root, password_material());
+        let mut stale = root_payload.clone();
+        stale["route_digest"] = json!(RAW_PAYLOAD);
+        let mut unknown = root_payload;
+        unknown["version"] = json!(99);
+        for (payload, provider_error, code, reads) in [
+            (None, None, "SSH_CREDENTIAL_REBIND_REQUIRED", 2),
+            (
+                Some(stale.to_string()),
+                None,
+                "SSH_CREDENTIAL_REBIND_REQUIRED",
+                2,
+            ),
+            (
+                Some(unknown.to_string()),
+                None,
+                "SSH_CREDENTIAL_REBIND_REQUIRED",
+                2,
+            ),
+            (
+                Some(RAW_PAYLOAD.to_owned()),
+                None,
+                "SSH_CREDENTIAL_REBIND_REQUIRED",
+                2,
+            ),
+            (None, Some(ProviderReadError::Unavailable), "INTERNAL", 1),
+        ] {
+            provider.reads.get_mut().clear();
+            provider.entries.remove(&root_account);
+            provider.error = provider_error;
+            if let Some(payload) = payload {
+                provider.entries.insert(root_account.clone(), payload);
+            }
+
+            let mut transport = FakeTransport::new(&provider, 0);
+            let error = transport
+                .connect(&db, target)
+                .expect_err("deny unsafe credentials");
+            assert_eq!(provider.reads.borrow().len(), reads);
+            assert!(transport.events.is_empty());
+            let command_error = CommandError::from(error);
+            assert_eq!(command_error.code, code);
+            let serialized = serde_json::to_string(&command_error).expect("serialize rejection");
+            for marker in [
+                PASSWORD,
+                KEY_TEXT,
+                KEY_PATH,
+                PASSPHRASE,
+                RAW_PAYLOAD,
+                PROVIDER_DETAIL,
+            ] {
+                assert!(!serialized.contains(marker));
+            }
+        }
+    }
+}

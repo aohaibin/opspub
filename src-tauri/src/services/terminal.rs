@@ -78,7 +78,9 @@ impl TerminalManager {
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|value| matches!(value, 0 | 15 | 30 | 60))
             .unwrap_or(15);
-        let (server, session) = ServerService::connect_terminal(db, &request)?;
+        // 沿用 IPC 请求结构，交互式终端只使用按当前路由绑定的认证材料。
+        let server_id = request.server_id;
+        let session = ServerService::connect_bound_terminal(db, server_id)?;
         let mut channel = session
             .channel_session()
             .map_err(|error| AppError::Custom(format!("创建 SSH 终端通道失败: {error}")))?;
@@ -96,13 +98,13 @@ impl TerminalManager {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         let session_id = format!(
             "term-{}-{}-{}",
-            server.id,
+            server_id,
             chrono::Utc::now().timestamp_millis(),
             sequence
         );
         let info = TerminalSessionInfo {
             session_id: session_id.clone(),
-            server_id: server.id,
+            server_id,
             status: "connected".into(),
             started_at: chrono::Local::now().to_rfc3339(),
             output: String::new(),
@@ -112,7 +114,7 @@ impl TerminalManager {
         let (sender, receiver) = mpsc::channel();
         self.sessions.insert(session_id.clone(), sender);
         self.session_info.insert(session_id.clone(), info.clone());
-        self.server_sessions.insert(server.id, session_id.clone());
+        self.server_sessions.insert(server_id, session_id.clone());
 
         let registry = Arc::clone(&self.sessions);
         let session_info = Arc::clone(&self.session_info);
@@ -127,7 +129,7 @@ impl TerminalManager {
                     session_info,
                     server_sessions,
                     worker_id,
-                    server.id,
+                    server_id,
                     session,
                     channel,
                     receiver,
@@ -137,7 +139,7 @@ impl TerminalManager {
             .map_err(|error| {
                 self.sessions.remove(&session_id);
                 self.session_info.remove(&session_id);
-                self.server_sessions.remove(&server.id);
+                self.server_sessions.remove(&server_id);
                 AppError::Custom(format!("启动 SSH 终端线程失败: {error}"))
             })?;
 

@@ -1,11 +1,11 @@
 use super::server::ServerService;
 use crate::{
     database::{
-        server_identity::{validate_bastion_hop, LOCAL_PROXY_CONFIG_KEY},
+        server_identity::{validate_bastion_hop, SshIdentityHop, LOCAL_PROXY_CONFIG_KEY},
         Database,
     },
     error::AppError,
-    models::{Server, TerminalOpenRequest},
+    models::{server_form::ServerConnectionOptions, Server, TerminalOpenRequest},
 };
 use std::{
     io::{Read, Write},
@@ -147,7 +147,11 @@ pub(crate) fn resolve_root_proxy(
 }
 
 pub(crate) fn timeout(server: &Server) -> Duration {
-    Duration::from_secs(match server.connection_options.network_env.as_str() {
+    network_timeout(&server.connection_options.network_env)
+}
+
+fn network_timeout(network_env: &str) -> Duration {
+    Duration::from_secs(match network_env {
         "lan" => 3,
         "cross_border" => 30,
         "public" => 10,
@@ -210,32 +214,53 @@ pub(crate) fn connect(
             },
             &chain,
         )?;
-        let mut channel = session
-            .channel_direct_tcpip(&server.hostname, server.port as u16, None)
-            .map_err(|e| AppError::Custom(format!("跳板机无法连接目标端口：{e}")))?;
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let client = TcpStream::connect(listener.local_addr()?)?;
-        let (mut bridge, _) = listener.accept()?;
-        // 只接受已经建立的这一个本机 socket，随后关闭监听，不暴露长期隧道端口。
-        drop(listener);
-        bridge.set_nonblocking(true)?;
-        session.set_blocking(false);
-        std::thread::Builder::new()
-            .name("ssh-bastion-relay".into())
-            .spawn(move || {
-                let _session = session;
-                let _ = relay(&mut bridge, &mut channel);
-            })?;
-        return Ok(client);
+        return connect_via_bastion(session, &server.hostname, server.port as u16);
     }
     let proxy = resolve_root_proxy(
         server.use_local_proxy,
         &server.connection_options.connection_proxy,
         || db.get_config(LOCAL_PROXY_CONFIG_KEY),
     )?;
-    let deadline = timeout(server);
+    connect_root(
+        &server.hostname,
+        server.port as u16,
+        timeout(server),
+        proxy.as_ref(),
+    )
+}
+
+/// 使用凭据门禁的快照拨号，避免重新查询数据库时拼接不同版本的路由。
+pub(super) fn connect_terminal_hop(
+    previous: Option<ssh2::Session>,
+    hop: &SshIdentityHop,
+    local_proxy: Option<&str>,
+) -> Result<TcpStream, AppError> {
+    // 端口范围和连接选项已由门禁验证。
+    let port = hop.port as u16;
+    if let Some(previous) = previous {
+        return connect_via_bastion(previous, &hop.hostname, port);
+    }
+    let options: ServerConnectionOptions =
+        serde_json::from_str(&hop.connection_options).map_err(|_| invalid("SSH 连接选项无效"))?;
+    let proxy = resolve_root_proxy(hop.use_local_proxy, &options.connection_proxy, || {
+        Ok(local_proxy.map(str::to_owned))
+    })?;
+    connect_root(
+        &hop.hostname,
+        port,
+        network_timeout(&options.network_env),
+        proxy.as_ref(),
+    )
+}
+
+fn connect_root(
+    host: &str,
+    port: u16,
+    deadline: Duration,
+    proxy: Option<&reqwest::Url>,
+) -> Result<TcpStream, AppError> {
     let Some(url) = proxy else {
-        return connect_direct(&server.hostname, server.port as u16, deadline);
+        return connect_direct(host, port, deadline);
     };
     let mut stream = connect_direct(
         url.host_str().ok_or_else(|| invalid("代理主机为空"))?,
@@ -245,13 +270,32 @@ pub(crate) fn connect(
     )?;
     stream.set_read_timeout(Some(deadline))?;
     stream.set_write_timeout(Some(deadline))?;
-    proxy_handshake(
-        &mut stream,
-        url.scheme(),
-        &server.hostname,
-        server.port as u16,
-    )?;
+    proxy_handshake(&mut stream, url.scheme(), host, port)?;
     Ok(stream)
+}
+
+fn connect_via_bastion(
+    session: ssh2::Session,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, AppError> {
+    let mut channel = session
+        .channel_direct_tcpip(host, port, None)
+        .map_err(|e| AppError::Custom(format!("跳板机无法连接目标端口：{e}")))?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let client = TcpStream::connect(listener.local_addr()?)?;
+    let (mut bridge, _) = listener.accept()?;
+    // 只接受已经建立的这一个本机 socket，随后关闭监听，不暴露长期隧道端口。
+    drop(listener);
+    bridge.set_nonblocking(true)?;
+    session.set_blocking(false);
+    std::thread::Builder::new()
+        .name("ssh-bastion-relay".into())
+        .spawn(move || {
+            let _session = session;
+            let _ = relay(&mut bridge, &mut channel);
+        })?;
+    Ok(client)
 }
 
 fn proxy_handshake(

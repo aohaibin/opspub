@@ -28,6 +28,9 @@ pub enum AppError {
     #[error("{0}")]
     ResourceAuthRequired(String),
 
+    #[error("SSH 凭据需重新绑定")]
+    SshCredentialRebindRequired,
+
     #[error("远程上传目标已存在：{0}")]
     SftpUploadConflict(String),
 
@@ -64,6 +67,7 @@ impl From<AppError> for CommandError {
             AppError::ResourceUnsupported(_) => "RESOURCE_UNSUPPORTED",
             AppError::ResourceInvalidConfig(_) => "RESOURCE_INVALID_CONFIG",
             AppError::ResourceAuthRequired(_) => "RESOURCE_AUTH_REQUIRED",
+            AppError::SshCredentialRebindRequired => "SSH_CREDENTIAL_REBIND_REQUIRED",
             AppError::SftpUploadConflict(_) => "SFTP_UPLOAD_CONFLICT",
             AppError::Custom(_) => "INTERNAL",
         };

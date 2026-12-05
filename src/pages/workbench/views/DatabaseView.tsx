@@ -239,9 +239,11 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
   // 子标签状态
   const [subTab, setSubTab] = useState<DatabaseSubTab>("sql");
+  const subTabRef = useRef(subTab);
 
   // 连接列表
   const [sqlConnections, setSqlConnections] = useState<DbConnectionItem[]>([]);
+  const sqlConnectionsRef = useRef(sqlConnections);
   const [redisConnections, setRedisConnections] = useState<RedisConnectionItem[]>([]);
   const [mongoConnections, setMongoConnections] = useState<DbConnectionItem[]>([]);
   const [searchConnections, setSearchConnections] = useState<DbConnectionItem[]>([]);
@@ -319,6 +321,11 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const target = useRef({ connectionId: null as string | null, databaseName: "" });
   const tableTarget = useRef<{ table: DatabaseTableItem | null }>({ table: null });
   const exportRequests = useRef(new Map<ExportKind, symbol>());
+
+  useLayoutEffect(() => {
+    subTabRef.current = subTab;
+    sqlConnectionsRef.current = sqlConnections;
+  }, [sqlConnections, subTab]);
 
   useLayoutEffect(() => {
     const requests = exportRequests.current;
@@ -441,6 +448,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     return sqlConnections;
   }, [minioConnections, mongoConnections, redisConnections, searchConnections, sqlConnections, subTab]);
 
+  const canAccessSqlSchema = (connection: ConnectionItem | null | undefined) =>
+    subTabRef.current === "sql" && connection?.record.category === "sql";
+
   const treeSearch = filterText.trim().toLowerCase();
   const matchesTreeSearch = (...values: string[]) =>
     !treeSearch || values.some((value) => value.toLowerCase().includes(treeSearch));
@@ -532,6 +542,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     if (engine === subTab) return;
     selectTarget(null);
     setFilterText("");
+    subTabRef.current = engine;
     setSubTab(engine);
   };
 
@@ -646,6 +657,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleLoadDatabaseObjects = async (connectionId: string, databaseName: string, force = false) => {
+    const connection = sqlConnectionsRef.current.find((item) => item.id === connectionId);
+    if (!canAccessSqlSchema(connection)) return false;
+
     const key = `${connectionId}:${databaseName}`;
     if (objectRequests.current.has(key)) return false;
     if (!force && Object.prototype.hasOwnProperty.call(databaseObjects, key)) return true;
@@ -727,6 +741,8 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleDumpDatabaseSql = async (connectionId: string, databaseName: string) => {
+    const connection = activeConnections.find((item) => item.id === connectionId);
+    if (!canAccessSqlSchema(connection)) return;
     if (target.current.connectionId !== connectionId || target.current.databaseName !== databaseName) return;
     const isCurrent = beginExport("databaseSql");
     setSchemaExportError("");
@@ -1164,14 +1180,19 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     const mapped = mapConnection(connection);
     const replaceOrAppend = <T extends { id: string },>(items: T[], item: T) =>
       items.some(({ id }) => id === item.id) ? items.map((entry) => entry.id === item.id ? item : entry) : [...items, item];
+    const category: DatabaseSubTab = "dbIndex" in mapped ? "redis" : mapped.type === "MongoDB" ? "mongodb" : mapped.record.category === "search" ? "search" : mapped.record.engine === "minio" ? "minio" : "sql";
     if ("dbIndex" in mapped) setRedisConnections((items) => replaceOrAppend(items, mapped));
     else if (mapped.type === "MongoDB") setMongoConnections((items) => replaceOrAppend(items, mapped));
     else if (mapped.record.category === "search") setSearchConnections((items) => replaceOrAppend(items, mapped));
     else if (mapped.record.engine === "minio") setMinioConnections((items) => replaceOrAppend(items, mapped));
-    else setSqlConnections((items) => replaceOrAppend(items, mapped));
+    else {
+      const nextSqlConnections = replaceOrAppend(sqlConnectionsRef.current, mapped);
+      sqlConnectionsRef.current = nextSqlConnections;
+      setSqlConnections(nextSqlConnections);
+    }
 
-    const category: DatabaseSubTab = "dbIndex" in mapped ? "redis" : mapped.type === "MongoDB" ? "mongodb" : mapped.record.category === "search" ? "search" : mapped.record.engine === "minio" ? "minio" : "sql";
     if (serverFilter !== "all" && serverFilter !== String(mapped.serverId)) setServerFilter("all");
+    subTabRef.current = category;
     setSubTab(category);
     setTreeQuickFilter("all");
     setFilterText("");
@@ -1346,7 +1367,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleShowStructure = async () => {
-    if (!selectedConnection || selectedConnection.type === "Redis" || selectedConnection.type === "MongoDB") {
+    if (!selectedConnection || !canAccessSqlSchema(selectedConnection)) {
       message.warning("请先选择 SQL 数据库连接");
       return;
     }
@@ -1626,7 +1647,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
               <span className="text-slate-200 font-medium truncate">
                 {"dbIndex" in selectedConnection ? `DB${selectedConnection.dbIndex}` : selectedConnection.type === "MongoDB" ? (selectedConnection.database || "admin") : (selectedDb || "未选库")}
               </span>
-              {selectedConnection.type !== "Redis" && selectedConnection.type !== "MongoDB" && (
+              {canAccessSqlSchema(selectedConnection) && (
                 <div className="flex items-center gap-2 ml-1">
                   <button
                     type="button"
@@ -2442,7 +2463,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       </Modal>
 
       <Modal
-        open={structureOpen}
+        open={canAccessSqlSchema(selectedConnection) && structureOpen}
         title={`数据库结构${selectedDb ? ` · ${selectedDb}` : ""}`}
         footer={null}
         onCancel={() => setStructureOpen(false)}

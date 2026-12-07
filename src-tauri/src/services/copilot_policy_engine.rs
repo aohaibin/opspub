@@ -30,7 +30,7 @@ pub fn assess_shell_command(command: &str) -> RiskAssessment {
         return assessment(RiskLevel::Extreme, "命中不可审批的极高危命令", false);
     }
 
-    if is_controlled_readonly(trimmed) {
+    if is_controlled_readonly(trimmed) || is_controlled_log_read(command) {
         return assessment(RiskLevel::LowReadOnly, "命中受控只读命令模板", false);
     }
 
@@ -283,8 +283,28 @@ fn is_controlled_readonly(command: &str) -> bool {
             | "systemctl list-units --type=service --state=running --no-pager"
             | "lscpu"
             | "uname -a" | "hostname"
-    ) || (command.starts_with("cat /var/log/")
-        && !contains_any(command, &["..", "~", "* *", "$(", "`", ">", "|", ";"]))
+    )
+}
+
+fn is_controlled_log_read(command: &str) -> bool {
+    // Check the original separator before whitespace normalization can collapse it.
+    let Some(path) = command
+        .strip_prefix("cat ")
+        .or_else(|| command.strip_prefix("cat\t"))
+    else {
+        return false;
+    };
+
+    path.strip_prefix("/var/log/").is_some_and(|relative| {
+        !relative.contains("..")
+            && relative.split('/').all(|part| {
+                !part.is_empty()
+                    && part != "."
+                    && part.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    })
+            })
+    })
 }
 
 fn valid_service_identifier(value: &str) -> bool {
@@ -353,6 +373,36 @@ mod tests {
             assess_shell_command("cat /etc/passwd").level,
             RiskLevel::Unknown
         );
+    }
+
+    #[test]
+    fn log_reads_require_one_literal_path() {
+        for command in ["cat /var/log/fixture.log", "cat\t/var/log/Test/app-1.log"] {
+            let result = assess_shell_command(command);
+            assert_eq!(result.level, RiskLevel::LowReadOnly, "{command:?}");
+            assert!(!result.requires_approval, "{command:?}");
+        }
+
+        for command in [
+            "cat \t/var/log/fixture.log",
+            "cat\t /var/log/fixture.log",
+            "cat  /var/log/fixture.log",
+            "cat\t\t/var/log/fixture.log",
+            " cat /var/log/fixture.log",
+            "cat /var/log/fixture.log\t",
+            "cat /var/log/fixture.log & :",
+            "cat /var/log/fixture.log&",
+            "cat /var/log/fixture.log /var/log/other.log",
+            "cat /var/log/*.log",
+            "cat /var/log/../fixture.log",
+            "cat /var/log/",
+            "cat\n/var/log/fixture.log",
+            "cat\u{a0}/var/log/fixture.log",
+        ] {
+            let result = assess_shell_command(command);
+            assert_ne!(result.level, RiskLevel::LowReadOnly, "{command:?}");
+            assert!(result.requires_approval, "{command:?}");
+        }
     }
 
     #[test]

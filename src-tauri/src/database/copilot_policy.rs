@@ -2,7 +2,7 @@ use rusqlite::{params, OptionalExtension};
 
 use super::Database;
 use crate::error::AppError;
-use crate::models::{AiApproval, AiLockState};
+use crate::models::{AiApproval, AiLockState, McpApprovalBinding};
 
 const LOCK_KEY: &str = "ai_unlock_until";
 const AI_APPROVAL_TIMEOUT_SECONDS: i64 = 300;
@@ -78,6 +78,17 @@ impl Database {
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let tx = conn.transaction()?;
+        let approval = Self::insert_ai_approval(&tx, server_id, action, command)?;
+        tx.commit()?;
+        Ok(approval)
+    }
+
+    pub(super) fn insert_ai_approval(
+        tx: &rusqlite::Connection,
+        server_id: i64,
+        action: &str,
+        command: &str,
+    ) -> Result<AiApproval, AppError> {
         let value: Option<String> = tx
             .query_row(
                 "SELECT value FROM app_config WHERE key=?1 AND deleted_at IS NULL",
@@ -114,10 +125,8 @@ impl Database {
         let current = now();
         tx.execute("INSERT INTO ai_approvals(server_id,server_alias,action,command,requested_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6)", params![server_id,alias,action,command,current,current+AI_APPROVAL_TIMEOUT_SECONDS])?;
         let id = tx.last_insert_rowid();
-        tx.commit()?;
-        drop(conn);
-        self.get_ai_approval(id)?
-            .ok_or_else(|| AppError::NotFound("审批记录未找到".into()))
+        tx.query_row("SELECT id,server_id,server_alias,action,command,status,requested_at,expires_at,decided_at,finished_at,result FROM ai_approvals WHERE id=?1", [id], approval_row)
+            .map_err(AppError::from)
     }
 
     pub fn get_ai_approval(&self, id: i64) -> Result<Option<AiApproval>, AppError> {
@@ -183,12 +192,15 @@ impl Database {
     }
 
     /// 原子占用审批。占用后即使 SSH 失败也不可复用，避免重复下发改动命令。
-    pub fn take_ai_approval(&self, id: i64) -> Result<AiApproval, AppError> {
+    pub fn take_ai_approval(
+        &self,
+        id: i64,
+    ) -> Result<(AiApproval, Option<McpApprovalBinding>), AppError> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let approval = tx.query_row("SELECT id,server_id,server_alias,action,command,status,requested_at,expires_at,decided_at,finished_at,result FROM ai_approvals WHERE id=?1", [id], approval_row).optional()?.ok_or_else(|| AppError::NotFound("审批记录不存在".into()))?;
         if approval.status != "pending" {
             return Err(AppError::Custom("审批已处理或已过期".into()));
@@ -255,55 +267,82 @@ impl Database {
         {
             return Err(AppError::Custom("仅允许 AI 只读操作".into()));
         }
-        if let Some((task_id, token_id, source_client)) = tx
+        let binding = tx
             .query_row(
-                "SELECT task_id, token_id, source_client FROM mcp_approval_bindings WHERE approval_id=?1",
+                "SELECT task_id, token_id, source_client, created_at FROM mcp_approval_bindings WHERE approval_id=?1",
                 [id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+                |row| Ok(McpApprovalBinding {
+                    task_id: row.get(0)?,
+                    token_id: row.get(1)?,
+                    source_client: row.get(2)?,
+                    created_at: row.get(3)?,
+                }),
             )
-            .optional()?
+            .optional()?;
+        if binding.is_none()
+            && (approval.action.starts_with("mcp_")
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ai_approval_plans l
+             JOIN action_plans p ON p.id=l.plan_id
+             WHERE l.approval_id=?1 AND p.conversation_id LIKE 'mcp:%')",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?)
         {
-            let bound: Option<(String, Option<String>, String, Option<String>, String, i64)> = tx
+            Self::fail_mcp_approval_rows(&tx, id, current_now, Self::MCP_NEW_REQUEST_ID)?;
+            tx.execute(
+                "UPDATE mcp_operation_tasks
+                 SET status='failed', updated_at=?2, error_code=?3, result=?4
+                 WHERE plan_id=(SELECT plan_id FROM ai_approval_plans WHERE approval_id=?1)
+                   AND status IN ('draft','pending_approval')",
+                params![
+                    id,
+                    current_now,
+                    Database::MCP_POLICY_INPUT_INVALIDATED,
+                    Self::MCP_NEW_REQUEST_ID
+                ],
+            )?;
+            tx.commit()?;
+            return Err(AppError::InvalidInput(Self::MCP_NEW_REQUEST_ID.into()));
+        }
+        if let Some(McpApprovalBinding {
+            task_id,
+            token_id,
+            source_client,
+            ..
+        }) = &binding
+        {
+            let bound: Option<(String, Option<String>, String, i64)> = tx
                 .query_row(
-                    "SELECT t.status, t.plan_id, t.source_client, k.expires_at,
-                            k.status, t.expires_at
-                     FROM mcp_operation_tasks t
-                     JOIN mcp_tokens k ON k.id=t.token_id
-                     WHERE t.id=?1 AND t.token_id=?2",
+                    "SELECT status, plan_id, source_client, expires_at
+                     FROM mcp_operation_tasks WHERE id=?1 AND token_id=?2",
                     params![task_id, token_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
-            let Some((task_status, plan_id, task_client, token_expiry, token_status, task_expiry)) = bound else {
-                return Err(AppError::Custom("MCP 任务或 Token 不存在，已停止执行".into()));
+            let Some((task_status, plan_id, task_client, task_expiry)) = bound else {
+                return Err(AppError::Custom(
+                    "MCP 任务或 Token 不存在，已停止执行".into(),
+                ));
             };
-            let local_now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-            let token_expired = token_expiry.as_deref().is_some_and(|value| value <= local_now.as_str());
             let plan_matches: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM ai_approval_plans WHERE approval_id=?1 AND plan_id=?2)",
                 params![id, plan_id],
                 |row| row.get(0),
             )?;
-            let server_scope: String = tx.query_row(
-                "SELECT server_scope FROM mcp_tokens WHERE id=?1", [token_id], |row| row.get(0),
-            )?;
-            let tool_scope: String = tx.query_row(
-                "SELECT tool_scope FROM mcp_tokens WHERE id=?1", [token_id], |row| row.get(0),
-            )?;
             if task_status != "pending_approval"
-                || task_expiry <= now()
+                || task_expiry <= current_now
                 || !plan_matches
-                || task_client != source_client
-                || token_status != "active"
-                || token_expired
-                || !server_scope.split(',').any(|item| item.trim() == alias)
-                || !tool_scope.split(',').any(|item| item.trim() == "request_approval")
+                || task_client != *source_client
+                || !Self::mcp_approval_token_allows_target_in_transaction(
+                    &tx, *token_id, approval.server_id,
+                )?
             {
-                tx.execute(
-                    "UPDATE ai_approvals SET status='failed', finished_at=?2,
-                     result='MCP Token 已撤销、过期或授权/任务状态已变化，未执行命令'
-                     WHERE id=?1 AND status='pending'",
-                    params![id, now()],
+                Self::fail_mcp_approval_rows(
+                    &tx,
+                    id,
+                    current_now,
+                    "MCP Token 已撤销、过期或授权/任务状态已变化，未执行命令",
                 )?;
                 tx.execute(
                     "UPDATE mcp_operation_tasks SET status='failed', updated_at=?2,
@@ -312,7 +351,9 @@ impl Database {
                     params![task_id, now()],
                 )?;
                 tx.commit()?;
-                return Err(AppError::Custom("MCP Token 已撤销、过期或授权/任务状态已变化，已停止执行".into()));
+                return Err(AppError::Custom(
+                    "MCP Token 已撤销、过期或授权/任务状态已变化，已停止执行".into(),
+                ));
             }
         }
         tx.execute(
@@ -320,7 +361,7 @@ impl Database {
             params![id, now()],
         )?;
         tx.commit()?;
-        Ok(approval)
+        Ok((approval, binding))
     }
 
     pub fn finish_ai_approval(&self, id: i64, success: bool, result: &str) -> Result<(), AppError> {
@@ -358,14 +399,18 @@ mod tests {
     fn mcp_approval_db() -> (Database, i64) {
         let db = test_db();
         db.set_ai_lock_until(Some(-1)).expect("unlock");
+        let token_id = db.add_confirmed_mcp_token(
+            crate::database::mcp_asset_scope::McpTokenMetadata {
+                name: "test",
+                client: "custom",
+                server_scope: "display only",
+                tool_scope: "request_approval",
+                expires_at: None,
+                token_hint: "masked",
+            },
+            crate::database::mcp_asset_scope::McpAssetSelection::ServerIds(&[1]),
+        ).expect("token");
         let conn = db.conn.lock().expect("db lock");
-        conn.execute(
-            "INSERT INTO mcp_tokens(name,client,server_scope,tool_scope,token_hint)
-             VALUES('test','custom','test','request_approval','masked')",
-            [],
-        )
-        .expect("token");
-        let token_id = conn.last_insert_rowid();
         let current = now();
         conn.execute(
             "INSERT INTO action_plans
@@ -397,6 +442,12 @@ mod tests {
             params![approval_id, current],
         )
         .expect("approval plan link");
+        conn.execute(
+            "INSERT INTO approval_batches(id,plan_id,status,expires_at,created_at)
+             VALUES('batch-mcp-plan','mcp-plan','pending',?1,?2)",
+            params![current + 900, current],
+        )
+        .expect("batch");
         conn.execute(
             "INSERT INTO mcp_approval_bindings(approval_id,task_id,token_id,source_client,created_at)
              VALUES(?1,'mcp-task',?2,'custom',?3)",
@@ -559,5 +610,317 @@ mod tests {
                 .status,
             "executing"
         );
+    }
+
+    #[test]
+    fn mcp_concurrent_publication_and_claim_keep_binding_atomic() {
+        use std::sync::{Arc, Barrier};
+
+        let (db, old_id) = mcp_approval_db();
+        let mut plan = db
+            .get_action_plan("mcp-plan")
+            .expect("plan query")
+            .expect("plan");
+        plan.id = "fresh-plan".into();
+        plan.conversation_id = Some("mcp:1:mcp-task".into());
+        {
+            let conn = db.conn.lock().expect("database");
+            conn.execute(
+                "DELETE FROM mcp_approval_bindings WHERE approval_id=?1",
+                [old_id],
+            )
+            .expect("binding");
+            conn.execute(
+                "DELETE FROM ai_approval_plans WHERE approval_id=?1",
+                [old_id],
+            )
+            .expect("link");
+            conn.execute("DELETE FROM ai_approvals WHERE id=?1", [old_id])
+                .expect("approval");
+            conn.execute(
+                "UPDATE mcp_operation_tasks SET status='draft', plan_id=NULL",
+                [],
+            )
+            .expect("draft");
+        }
+        let task = db
+            .get_mcp_operation_task(1, "mcp-task")
+            .expect("task query")
+            .expect("draft");
+        let db = Arc::new(db);
+        let gate = Arc::new(Barrier::new(3));
+        let publishers = (0..2)
+            .map(|index| {
+                let (db, gate, task, mut plan) =
+                    (db.clone(), gate.clone(), task.clone(), plan.clone());
+                plan.id.push_str(&index.to_string());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    db.publish_mcp_approval(&task, &plan, 1)
+                })
+            })
+            .collect::<Vec<_>>();
+        gate.wait();
+        let published = publishers
+            .into_iter()
+            .filter_map(|thread| thread.join().expect("publisher").ok())
+            .collect::<Vec<_>>();
+        assert_eq!(published.len(), 1);
+        assert_eq!(db.list_ai_approvals().expect("approvals").len(), 1);
+        let id = published[0].id;
+
+        let gate = Arc::new(Barrier::new(3));
+        let claimers = (0..2)
+            .map(|_| {
+                let (db, gate) = (db.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    db.take_ai_approval(id)
+                })
+            })
+            .collect::<Vec<_>>();
+        gate.wait();
+        let claimed = claimers
+            .into_iter()
+            .filter_map(|thread| thread.join().expect("claimer").ok())
+            .collect::<Vec<_>>();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(
+            claimed[0].1.as_ref().expect("atomic binding").task_id,
+            task.id
+        );
+        let plan = db
+            .get_action_plan_for_approval(id)
+            .expect("plan query")
+            .expect("plan");
+        assert!(db.queue_mcp_approval(id, &plan.id).expect("queued"));
+    }
+
+    #[test]
+    fn mcp_publication_rolls_back_if_the_audit_event_cannot_be_written() {
+        let (db, _) = mcp_approval_db();
+        let mut plan = db
+            .get_action_plan("mcp-plan")
+            .expect("plan query")
+            .expect("plan");
+        plan.id = "rollback-plan".into();
+        plan.conversation_id = Some("mcp:1:mcp-task".into());
+        let snapshot = || {
+            let conn = db.conn.lock().expect("database");
+            let counts = [
+                "SELECT COUNT(*) FROM ai_approvals",
+                "SELECT COUNT(*) FROM action_plans",
+                "SELECT COUNT(*) FROM approval_batches",
+                "SELECT COUNT(*) FROM ai_approval_plans",
+                "SELECT COUNT(*) FROM mcp_approval_bindings",
+                "SELECT COUNT(*) FROM approval_events",
+            ]
+            .map(|sql| {
+                conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+                    .expect("row count")
+            });
+            let task: (String, Option<String>, i64) = conn
+                .query_row(
+                    "SELECT status,plan_id,updated_at FROM mcp_operation_tasks WHERE id='mcp-task'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("task state");
+            (counts, task)
+        };
+        {
+            let conn = db.conn.lock().expect("database");
+            conn.execute_batch(
+                "DELETE FROM mcp_approval_bindings;
+                 UPDATE mcp_operation_tasks SET status='draft', plan_id=NULL WHERE id='mcp-task';
+                 CREATE TEMP TRIGGER fixture_fail_approval_event BEFORE INSERT ON approval_events
+                 BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END;",
+            )
+            .expect("fixture");
+        }
+        let task = db
+            .get_mcp_operation_task(1, "mcp-task")
+            .expect("task query")
+            .expect("draft");
+        let before = snapshot();
+        let error = db
+            .publish_mcp_approval(&task, &plan, 1)
+            .expect_err("audit insert aborts publication");
+        assert!(error.to_string().contains("fixture audit failure"));
+        assert_eq!(snapshot(), before);
+        {
+            let conn = db.conn.lock().expect("database");
+            conn.execute_batch("DROP TRIGGER fixture_fail_approval_event;")
+                .expect("remove fixture trigger");
+        }
+        let approval = db.publish_mcp_approval(&task, &plan, 1).expect("retry");
+        let (_, binding) = db.take_ai_approval(approval.id).expect("claim retry");
+        assert_eq!(binding.expect("binding").task_id, task.id);
+    }
+
+    fn start_mcp_approval_fixture(db: &Database, id: i64) {
+        db.take_ai_approval(id).expect("claim approval");
+        assert!(db.queue_mcp_approval(id, "mcp-plan").expect("queue"));
+        assert!(db.start_queued_mcp_approval(id, "mcp-task", now()).expect("start"));
+        assert!(!db.start_queued_mcp_approval(id, "mcp-task", now()).expect("repeat start"));
+    }
+
+    fn mcp_run_statuses(db: &Database, id: i64) -> [(String, Option<i64>); 4] {
+        let conn = db.conn.lock().expect("database");
+        [
+            ("SELECT status,updated_at FROM mcp_operation_tasks WHERE id='mcp-task' AND token_id=?1", 1),
+            ("SELECT status,finished_at FROM ai_approvals WHERE id=?1", id),
+            ("SELECT p.status,p.updated_at FROM action_plans p JOIN ai_approval_plans l
+              ON l.plan_id=p.id WHERE l.approval_id=?1", id),
+            ("SELECT b.status,b.finished_at FROM approval_batches b JOIN ai_approval_plans l
+              ON l.plan_id=b.plan_id WHERE l.approval_id=?1", id),
+        ].map(|(sql, key)| {
+            conn.query_row(sql, [key], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("run status")
+        })
+    }
+
+    #[test]
+    fn mcp_running_approval_finishes_all_rows_once_with_one_timestamp() {
+        for (success, cancelled, expected_task, expected_approval) in [
+            (true, false, "succeeded", "completed"),
+            (false, false, "failed", "failed"),
+            (true, true, "cancelled", "failed"),
+        ] {
+            let (db, id) = mcp_approval_db();
+            start_mcp_approval_fixture(&db, id);
+            assert!(mcp_run_statuses(&db, id).iter().all(|row| row.0 == "executing"));
+            if cancelled {
+                db.request_mcp_operation_task_cancellation(1, "custom", "mcp-task", now())
+                    .expect("cancel");
+            }
+            assert_eq!(
+                db.finish_running_mcp_approval(id, success, "fixture complete").expect("finish"),
+                (success && !cancelled, cancelled)
+            );
+            let after = mcp_run_statuses(&db, id);
+            let finished_at = after[1].1.expect("approval finished at");
+            assert!(finished_at > 0);
+            assert_eq!(after[0], (expected_task.into(), Some(finished_at)));
+            assert!(after[1..].iter().all(|row| {
+                row.0 == expected_approval && row.1 == Some(finished_at)
+            }));
+            assert!(db.finish_running_mcp_approval(id, true, "repeat").is_err());
+            assert_eq!(mcp_run_statuses(&db, id), after);
+        }
+    }
+
+    #[test]
+    fn mcp_running_approval_rolls_back_if_batch_cannot_finish() {
+        for batch_rejected in [false, true] {
+            let (db, id) = mcp_approval_db();
+            start_mcp_approval_fixture(&db, id);
+            {
+                let conn = db.conn.lock().expect("database");
+                if batch_rejected {
+                    conn.execute("UPDATE approval_batches SET status='rejected'", [])
+                        .expect("batch state");
+                } else {
+                    conn.execute_batch(
+                        "CREATE TEMP TRIGGER fixture_fail_batch_finish BEFORE UPDATE ON approval_batches
+                         WHEN NEW.finished_at IS NOT NULL
+                         BEGIN SELECT RAISE(ABORT, 'fixture batch failure'); END;",
+                    )
+                    .expect("batch failure fixture");
+                }
+            }
+            let before = mcp_run_statuses(&db, id);
+            assert!(db.finish_running_mcp_approval(id, false, "fixture failed").is_err());
+            assert_eq!(mcp_run_statuses(&db, id), before);
+        }
+    }
+
+    #[test]
+    fn mcp_unbound_service_action_cannot_fall_through_to_chat() {
+        let (db, id) = mcp_approval_db();
+        {
+            let conn = db.conn.lock().expect("database");
+            conn.execute(
+                "DELETE FROM mcp_approval_bindings WHERE approval_id=?1",
+                [id],
+            )
+            .expect("binding");
+            conn.execute(
+                "UPDATE action_plans SET conversation_id='mcp:1:mcp-task' WHERE id='mcp-plan'",
+                [],
+            )
+            .expect("source");
+            conn.execute(
+                "UPDATE ai_approvals SET action='restart_nginx' WHERE id=?1",
+                [id],
+            )
+            .expect("action");
+        }
+        assert!(db
+            .take_ai_approval(id)
+            .expect_err("unbound")
+            .to_string()
+            .contains("新的 requestId"));
+        assert_eq!(
+            db.get_ai_approval(id)
+                .expect("query")
+                .expect("approval")
+                .status,
+            "failed"
+        );
+        let task = db
+            .get_mcp_operation_task(1, "mcp-task")
+            .expect("task query")
+            .expect("task");
+        assert_eq!(task.status, crate::models::McpTaskStatus::Failed);
+        assert_eq!(
+            task.error_code.as_deref(),
+            Some(Database::MCP_POLICY_INPUT_INVALIDATED)
+        );
+        assert_eq!(task.result.as_deref(), Some(Database::MCP_NEW_REQUEST_ID));
+        let conn = db.conn.lock().expect("database");
+        let statuses: (String, String) = conn
+            .query_row(
+                "SELECT p.status,b.status FROM action_plans p
+                 JOIN approval_batches b ON b.plan_id=p.id WHERE p.id='mcp-plan'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("statuses");
+        assert_eq!(statuses, ("failed".into(), "failed".into()));
+    }
+
+    #[test]
+    fn mcp_old_pending_approval_is_terminal_with_explicit_retry() {
+        let (db, id) = mcp_approval_db();
+        let (_, binding) = db.take_ai_approval(id).expect("claim");
+        let binding = binding.expect("MCP binding");
+        let task = db
+            .get_mcp_operation_task(binding.token_id, &binding.task_id)
+            .expect("query")
+            .expect("task");
+        let denial = crate::services::copilot::require_current_mcp_policy_inputs(&db, &task)
+            .expect_err("legacy snapshot")
+            .to_string();
+        assert!(denial.contains("新的 requestId"));
+        let task = db
+            .get_mcp_operation_task(binding.token_id, &binding.task_id)
+            .expect("query")
+            .expect("task");
+        assert_eq!(task.status, crate::models::McpTaskStatus::Failed);
+        assert_eq!(
+            task.error_code.as_deref(),
+            Some(Database::MCP_POLICY_INPUT_INVALIDATED)
+        );
+        let approval = db.get_ai_approval(id).expect("query").expect("approval");
+        assert_eq!(approval.status, "failed");
+        assert!(approval.result.contains("新的 requestId"));
+        let conn = db.conn.lock().expect("database");
+        let statuses: (String, String) = conn.query_row(
+            "SELECT p.status,b.status FROM action_plans p JOIN approval_batches b ON b.plan_id=p.id
+             WHERE p.id='mcp-plan'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("statuses");
+        assert_eq!(statuses, ("failed".into(), "failed".into()));
     }
 }

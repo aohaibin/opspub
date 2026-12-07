@@ -175,7 +175,14 @@ mod tests {
         let db = Database::init(":memory:").expect("database");
         db.set_ai_lock_until(Some(-1)).expect("unlock");
         let target = server("readonly");
+        assert!(CopilotPolicyService::authorize_readonly_probe(
+            &db,
+            &target,
+            "cat /var/log/fixture.log"
+        )
+        .is_ok());
         for command in [
+            "cat /var/log/fixture.log & :",
             "docker ps -a --format '{{.id}}' | sh",
             "docker inspect container-1",
             "find / -name '*.log' -exec rm -rf {} +",

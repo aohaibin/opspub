@@ -15,6 +15,15 @@ impl Database {
             .lock()
             .map_err(|error| AppError::Custom(error.to_string()))?;
         let tx = conn.unchecked_transaction()?;
+        Self::insert_action_plan(&tx, plan)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn insert_action_plan(
+        tx: &rusqlite::Connection,
+        plan: &ActionPlan,
+    ) -> Result<(), AppError> {
         let matched_rules = serde_json::to_string(&plan.risk.matched_rules)
             .map_err(|error| AppError::Custom(format!("序列化命中规则失败: {error}")))?;
         tx.execute(
@@ -95,7 +104,6 @@ impl Database {
             )?;
         }
 
-        tx.commit()?;
         Ok(())
     }
 
@@ -269,6 +277,13 @@ impl Database {
             .conn
             .lock()
             .map_err(|error| AppError::Custom(error.to_string()))?;
+        Self::insert_approval_batch(&conn, batch)
+    }
+
+    pub(super) fn insert_approval_batch(
+        conn: &rusqlite::Connection,
+        batch: &ApprovalBatch,
+    ) -> Result<(), AppError> {
         conn.execute(
             "INSERT INTO approval_batches
              (id, plan_id, mode, canary_server_id, status, expires_at, created_at)

@@ -17,14 +17,15 @@ use tauri::Manager;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::database::mcp_asset_scope::{McpAssetSelection, McpTokenMetadata};
+use crate::database::mcp_asset_scope::{
+    expiry_is_current, McpAssetSelection, McpTokenMetadata, TOKEN_TIME_FORMAT,
+};
 use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{
     McpClientConfig, McpClientState, McpStatus, McpTaskStatus, McpToken, McpTokenCreated,
     McpTokenInput, McpTokenScopeInput, McpTokenScopePreview, McpTokenTest, McpToolDefinition,
-    NewMcpOperationTask, NewMcpTaskStep,
-    WorkbenchCommandRequest,
+    NewMcpOperationTask, NewMcpTaskStep, WorkbenchCommandRequest,
 };
 use crate::services::audit::AuditService;
 use crate::services::copilot::{emit_approval_changed, CopilotService};
@@ -35,7 +36,6 @@ use crate::services::sensitive::SensitiveService;
 use crate::services::workbench::WorkbenchService;
 
 const TOKEN_SERVICE: &str = "com.opsentr.yunwei.mcp";
-const TOKEN_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 #[cfg(test)]
 const MCP_CONFIG_KEY: &str = "opspub";
 #[cfg(test)]
@@ -2294,7 +2294,17 @@ fn submit_mcp_deployment_plan(
     submit_mcp_plan(app, auth, id, &plan_args)
 }
 
+fn mcp_plan_command_text(value: Option<&Value>, max_len: usize) -> Option<&str> {
+    value.and_then(Value::as_str).filter(|command| {
+        !command.trim().is_empty()
+            && command.len() <= max_len
+            && !command.chars().any(char::is_control)
+    })
+}
+
 fn submit_mcp_plan(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &Value) -> Value {
+    use crate::services::copilot::mcp_policy_input_sha256;
+
     let Some(object) = args.as_object() else {
         return rpc_error(id, -32602, "arguments 必须是对象");
     };
@@ -2371,18 +2381,8 @@ fn submit_mcp_plan(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &Valu
         {
             return rpc_error(id.clone(), -32602, "计划步骤包含未知字段");
         }
-        let command = match step_object
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::trim)
-        {
-            Some(command)
-                if !command.is_empty()
-                    && command.len() <= 2048
-                    && !command.chars().any(char::is_control) =>
-            {
-                command
-            }
+        let command = match mcp_plan_command_text(step_object.get("command"), 2048) {
+            Some(command) => command,
             _ => {
                 return rpc_error(
                     id.clone(),
@@ -2419,31 +2419,31 @@ fn submit_mcp_plan(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &Valu
             sequence: (index * 2) as i64,
             kind: "command".into(),
             target_server_id: Some(server_id),
-            input_sha256: sha256(normalized_command.as_bytes()),
+            input_sha256: mcp_policy_input_sha256(command),
         });
         let controlled_verification =
             crate::services::copilot::mcp_action_for_command(&normalized_command)
                 .and_then(|(_, verification)| verification);
-        let verification = match step_object.get("verificationCommand") {
-            None | Some(Value::Null) => {
+        let verification = match step_object
+            .get("verificationCommand")
+            .filter(|value| !value.is_null() && value.as_str() != Some(""))
+        {
+            None => {
                 if let Some(command) = controlled_verification {
                     task_steps.push(NewMcpTaskStep {
                         id: uuid::Uuid::new_v4().to_string(),
                         sequence: (index * 2 + 1) as i64,
                         kind: "verification".into(),
                         target_server_id: Some(server_id),
-                        input_sha256: sha256(command.as_bytes()),
+                        input_sha256: mcp_policy_input_sha256(&command),
                     });
                     Some(command)
                 } else {
                     None
                 }
             }
-            Some(value) => match value.as_str().map(str::trim) {
-                Some(command) if command.is_empty() => None,
-                Some(command)
-                    if command.len() <= 1024 && !command.chars().any(char::is_control) =>
-                {
+            Some(value) => match mcp_plan_command_text(Some(value), 1024) {
+                Some(command) => {
                     let assessment = match CopilotPolicyService::assess_command(&state.db, command)
                     {
                         Ok(assessment) => assessment,
@@ -2459,15 +2459,14 @@ fn submit_mcp_plan(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &Valu
                     if !reasons.contains(&assessment.reason) {
                         reasons.push(assessment.reason);
                     }
-                    let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
                     task_steps.push(NewMcpTaskStep {
                         id: uuid::Uuid::new_v4().to_string(),
                         sequence: (index * 2 + 1) as i64,
                         kind: "verification".into(),
                         target_server_id: Some(server_id),
-                        input_sha256: sha256(normalized.as_bytes()),
+                        input_sha256: mcp_policy_input_sha256(command),
                     });
-                    Some(normalized)
+                    Some(command.to_owned())
                 }
                 _ => {
                     return rpc_error(
@@ -2482,7 +2481,7 @@ fn submit_mcp_plan(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &Valu
             "id":step_id,
             "sequence":index + 1,
             "label":label,
-            "command":normalized_command,
+            "command":command,
             "risk":risk_name(&assessment.level),
             "riskReason":assessment.reason,
             "matchedRules":assessment.matched_rules,
@@ -2555,10 +2554,17 @@ fn submit_mcp_plan(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &Valu
             .collect(),
         steps: task_steps,
     };
-    let task = match state.db.create_mcp_operation_task(&task) {
-        Ok((task, _is_new)) => task,
+    let (task, is_new) = match state.db.create_mcp_operation_task(&task) {
+        Ok(task) => task,
         Err(error) => return tool_failure(id, &error.to_string()),
     };
+    if !is_new {
+        if let Err(error) =
+            crate::services::copilot::require_current_mcp_policy_inputs(&state.db, &task)
+        {
+            return tool_failure(id, &error.to_string());
+        }
+    }
     let stored_preview = task
         .result
         .as_deref()
@@ -2716,21 +2722,17 @@ fn normalize_expiry(value: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    let expiry = chrono::NaiveDateTime::parse_from_str(value, TOKEN_TIME_FORMAT).map_err(|_| {
+    chrono::NaiveDateTime::parse_from_str(value, TOKEN_TIME_FORMAT).map_err(|_| {
         AppError::InvalidInput(format!("令牌有效期格式无效，应为 YYYY-MM-DD HH:MM:SS"))
     })?;
-    if expiry <= chrono::Local::now().naive_local() {
+    if !expiry_is_current(Some(value)) {
         return Err(AppError::InvalidInput("令牌有效期必须晚于当前时间".into()));
     }
     Ok(Some(value.to_string()))
 }
 
 fn token_is_current(expires_at: &Option<String>) -> bool {
-    expires_at.as_deref().map_or(true, |value| {
-        chrono::NaiveDateTime::parse_from_str(value, TOKEN_TIME_FORMAT)
-            .map(|expiry| expiry > chrono::Local::now().naive_local())
-            .unwrap_or(false)
-    })
+    expiry_is_current(expires_at.as_deref())
 }
 
 fn stdio_launcher_path(app: &tauri::AppHandle) -> String {
@@ -3230,6 +3232,34 @@ mod tests {
             Some("search_skills")
         );
         assert_eq!(mcp_test_probe_tool(&["system_info".into()]), None);
+    }
+
+    #[test]
+    fn mcp_plan_preview_assesses_original_whitespace() {
+        use crate::services::copilot_policy_engine::RiskLevel;
+
+        let db = Database::init(":memory:").expect("database");
+        let canonical = "cat /var/log/fixture.log";
+        for (raw, expected) in [
+            (canonical, Some(RiskLevel::LowReadOnly)),
+            (" cat /var/log/fixture.log", Some(RiskLevel::Unknown)),
+            ("cat /var/log/fixture.log ", Some(RiskLevel::Unknown)),
+            ("cat  /var/log/fixture.log", Some(RiskLevel::Unknown)),
+            ("cat \t/var/log/fixture.log", None),
+            ("\tcat /var/log/fixture.log", None),
+            ("cat /var/log/fixture.log\t", None),
+        ] {
+            let value = serde_json::json!(raw);
+            for limit in [2048, 1024] {
+                let assessment = mcp_plan_command_text(Some(&value), limit).map(|command| {
+                    assert_eq!(command, raw);
+                    CopilotPolicyService::assess_command(&db, command)
+                        .expect("assessment")
+                        .level
+                });
+                assert_eq!(assessment, expected, "{raw:?}");
+            }
+        }
     }
 
     #[test]

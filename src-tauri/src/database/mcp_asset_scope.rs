@@ -12,7 +12,7 @@ use crate::{
     },
 };
 
-const TOKEN_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+pub(crate) const TOKEN_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 pub(crate) enum McpAssetSelection<'a> {
     ServerIds(&'a [i64]),
@@ -269,7 +269,6 @@ impl Database {
     }
 
     /// 供审批或任务的现有事务调用。判定与依赖该判定的写入应处于同一写事务。
-    #[allow(dead_code)] // 供后续事务内授权调用方复用。
     pub(crate) fn mcp_asset_allowed_in_transaction(
         tx: &Transaction<'_>,
         token_id: i64,
@@ -279,6 +278,39 @@ impl Database {
             read_scope(tx, token_id, Some(server_id))?
                 .is_some_and(|scope| !scope.grants.is_empty()),
         )
+    }
+
+    pub(crate) fn mcp_approval_token_allows_target(
+        &self,
+        token_id: i64,
+        server_id: i64,
+    ) -> Result<bool, AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|error| AppError::Custom(error.to_string()))?;
+        let tx = conn.transaction()?;
+        let allowed = Self::mcp_approval_token_allows_target_in_transaction(
+            &tx, token_id, server_id,
+        )?;
+        tx.commit()?;
+        Ok(allowed)
+    }
+
+    pub(super) fn mcp_approval_token_allows_target_in_transaction(
+        tx: &Transaction<'_>,
+        token_id: i64,
+        server_id: i64,
+    ) -> Result<bool, AppError> {
+        if !Self::mcp_asset_allowed_in_transaction(tx, token_id, server_id)? {
+            return Ok(false);
+        }
+        let tool_scope: String = tx.query_row(
+            "SELECT tool_scope FROM mcp_tokens WHERE id=?1",
+            [token_id],
+            |row| row.get(0),
+        )?;
+        Ok(tool_scope.split(',').any(|tool| tool.trim() == "request_approval"))
     }
 }
 
@@ -327,7 +359,7 @@ pub(super) fn insert_mcp_token_metadata(
     Ok(conn.last_insert_rowid())
 }
 
-fn expiry_is_current(expires_at: Option<&str>) -> bool {
+pub(crate) fn expiry_is_current(expires_at: Option<&str>) -> bool {
     expires_at.map_or(true, |value| {
         NaiveDateTime::parse_from_str(value, TOKEN_TIME_FORMAT)
             .is_ok_and(|expiry| expiry > Local::now().naive_local())

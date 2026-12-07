@@ -79,16 +79,237 @@ pub fn recover_mcp_tasks_on_startup(app: &AppHandle) -> Result<usize, AppError> 
     Ok(count)
 }
 
-/// Re-check the immutable MCP draft snapshot immediately before execution.
-///
-/// The preview contains client-provided risk labels, so this function only
-/// trusts the normalized commands, hashes, and target IDs persisted by the
-/// backend. Risk is assessed again by the policy service after this check.
+pub(crate) fn mcp_policy_input_sha256(command: &str) -> String {
+    // A legacy hash binds normalized text and cannot prove the original input.
+    let digest = Sha256::new()
+        .chain_update(b"mcp-policy-input-v1\0")
+        .chain_update(command.as_bytes())
+        .finalize();
+    format!("{digest:x}")
+}
+
+struct McpPolicyInputs {
+    command: String,
+    verification: Option<String>,
+}
+
+fn bound_mcp_policy_inputs(
+    snapshot: &Value,
+    command_step: &crate::models::McpTaskStep,
+    verification_step: Option<&crate::models::McpTaskStep>,
+) -> Result<McpPolicyInputs, AppError> {
+    let command = snapshot["command"]
+        .as_str()
+        .ok_or_else(|| AppError::InvalidInput("MCP snapshot command is missing".into()))?;
+    if command_step.input_sha256 != mcp_policy_input_sha256(command) {
+        return Err(AppError::InvalidInput(
+            "MCP original command binding is missing or changed; resubmit the plan".into(),
+        ));
+    }
+    let verification = match (&snapshot["verificationCommand"], verification_step) {
+        (Value::Null, None) => None,
+        (Value::String(command), Some(step))
+            if step.kind == "verification"
+                && step.status == crate::models::McpTaskStepStatus::Pending
+                && step.input_sha256 == mcp_policy_input_sha256(command) =>
+        {
+            Some(command.clone())
+        }
+        _ => {
+            return Err(AppError::InvalidInput(
+                "MCP original verification binding is missing or changed; resubmit the plan".into(),
+            ))
+        }
+    };
+    Ok(McpPolicyInputs {
+        command: command.to_owned(),
+        verification,
+    })
+}
+
+fn normalize_mcp_command(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn require_current_mcp_policy_inputs(
+    db: &Database,
+    task: &crate::models::McpOperationTask,
+) -> Result<(), AppError> {
+    use crate::models::McpTaskStatus;
+
+    if task.error_code.as_deref() == Some(Database::MCP_POLICY_INPUT_INVALIDATED) {
+        return Err(AppError::InvalidInput(Database::MCP_NEW_REQUEST_ID.into()));
+    }
+    let snapshot = task
+        .result
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let pending = matches!(
+        task.status,
+        McpTaskStatus::Draft | McpTaskStatus::PendingApproval | McpTaskStatus::Queued
+    );
+    if !pending
+        && !snapshot
+            .as_ref()
+            .is_some_and(|value| value["executionState"] == "not_executed")
+    {
+        return Ok(());
+    }
+    let commands = task
+        .steps
+        .iter()
+        .filter(|step| step.kind == "command")
+        .collect::<Vec<_>>();
+    let valid = snapshot
+        .as_ref()
+        .and_then(|value| value["steps"].as_array())
+        .is_some_and(|steps| {
+            !steps.is_empty()
+                && steps.len() == commands.len()
+                && steps
+                    .iter()
+                    .zip(commands)
+                    .enumerate()
+                    .all(|(index, (snapshot, command))| {
+                        let verification = task.steps.iter().find(|step| {
+                            step.kind == "verification" && step.sequence == index as i64 * 2 + 1
+                        });
+                        bound_mcp_policy_inputs(snapshot, command, verification).is_ok()
+                    })
+        });
+    if !valid {
+        db.invalidate_mcp_policy_input(task)?;
+        return Err(AppError::InvalidInput(Database::MCP_NEW_REQUEST_ID.into()));
+    }
+    Ok(())
+}
+
+fn assess_mcp_command_step(
+    db: &Database,
+    command: &str,
+    action: &str,
+    server_policy: &str,
+) -> Result<crate::services::copilot_policy_engine::RiskAssessment, AppError> {
+    let assessment = CopilotPolicyService::assess_command(db, command)?;
+    if assessment.blocked || assessment.level == RiskLevel::Extreme {
+        return Err(AppError::InvalidInput(
+            "MCP 命令命中不可审批的阻断策略".into(),
+        ));
+    }
+    if action == "mcp_readonly"
+        && (assessment.level != RiskLevel::LowReadOnly
+            || assessment.requires_approval
+            || !matches!(server_policy, "approval" | "strict"))
+    {
+        return Err(AppError::InvalidInput(
+            "MCP 只读步骤必须通过低风险策略且目标须逐次审批".into(),
+        ));
+    }
+    Ok(assessment)
+}
+
+fn reassess_mcp_approval_steps(
+    db: &Database,
+    server: &crate::models::Server,
+    plan: &ActionPlan,
+    inputs: &[McpPolicyInputs],
+) -> Result<(), AppError> {
+    for (step, input) in plan.execution_steps.iter().zip(inputs) {
+        CopilotPolicyService::authorize_mcp_plan(db, server, step.action != "mcp_readonly")?;
+        if step.action != "mcp_readonly" && server.ai_policy == "allowlist" {
+            return Err(AppError::InvalidInput(
+                "服务器策略不允许计划中的变更动作".into(),
+            ));
+        }
+        assess_mcp_command_step(db, &input.command, &step.action, &server.ai_policy)?;
+        if let Some(verification) = input.verification.as_deref() {
+            CopilotPolicyService::authorize_plan_verification(
+                db,
+                server.id,
+                &server.alias,
+                verification,
+            )?;
+        }
+        if DeploymentService::is_mcp_deployment_command(&step.command) {
+            let verification = step
+                .verification_command
+                .as_deref()
+                .ok_or_else(|| AppError::InvalidInput("部署计划缺少健康验证命令".into()))?;
+            validate_mcp_deployment_target(db, &step.command, verification, server.id)?;
+        }
+    }
+    Ok(())
+}
+
+struct McpApprovalAuthorization<'a> {
+    db: &'a Database,
+    token_id: i64,
+    server_id: i64,
+    server_alias: &'a str,
+    has_changes: bool,
+}
+
+impl McpApprovalAuthorization<'_> {
+    fn check_current(&self) -> Result<Server, AppError> {
+        let server = self.db
+            .get_server_by_id(self.server_id)?
+            .ok_or_else(|| AppError::NotFound("MCP 审批目标不存在".into()))?;
+        if server.alias != self.server_alias {
+            return Err(AppError::InvalidInput("MCP 审批目标已变化".into()));
+        }
+        CopilotPolicyService::authorize_mcp_plan(self.db, &server, self.has_changes)?;
+        if self.has_changes && server.ai_policy == "allowlist" {
+            return Err(AppError::InvalidInput("服务器策略不允许计划中的变更动作".into()));
+        }
+        if mcp_requires_unavailable_second_approver(self.db, &server)? {
+            return Err(AppError::InvalidInput(
+                "该生产目标启用了双人审批，但当前 MCP 接入尚未配置第二审批人".into(),
+            ));
+        }
+        if !self.db.mcp_approval_token_allows_target(self.token_id, server.id)? {
+            return Err(AppError::InvalidInput(
+                "MCP Token 已失效或授权范围不匹配".into(),
+            ));
+        }
+        Ok(server)
+    }
+
+    fn check_plan(&self, plan: &ActionPlan, task_expires_at: i64) -> Result<Server, AppError> {
+        let now = chrono::Utc::now().timestamp();
+        if task_expires_at <= now
+            || plan.expires_at <= now
+            || plan.rule_version != policy_snapshot_version(&self.db.list_policy_rules(false)?)
+        {
+            return Err(AppError::InvalidInput(
+                "MCP 审批有效期或规则版本已变化".into(),
+            ));
+        }
+        if !matches!(plan.targets.as_slice(), [target] if target.server_id == self.server_id) {
+            return Err(AppError::InvalidInput("MCP 审批与计划目标不匹配".into()));
+        }
+        self.check_current()
+    }
+
+    fn check_step(
+        &self,
+        plan: &ActionPlan,
+        task_expires_at: i64,
+        step: &PlanExecutionStep,
+        inputs: &McpPolicyInputs,
+    ) -> Result<(), AppError> {
+        let server = self.check_plan(plan, task_expires_at)?;
+        assess_mcp_command_step(self.db, &inputs.command, &step.action, &server.ai_policy)?;
+        Ok(())
+    }
+}
+
+/// Binds each original policy input and its normalized execution text to the
+/// stored steps. Preview risk labels have no authority at approval or execution.
 fn validate_mcp_approval_snapshot(
     task: &crate::models::McpOperationTask,
     plan: &ActionPlan,
     approval_command: &str,
-) -> Result<(), AppError> {
+) -> Result<Vec<McpPolicyInputs>, AppError> {
     let snapshot_text = task
         .result
         .as_deref()
@@ -151,7 +372,6 @@ fn validate_mcp_approval_snapshot(
             "MCP task contains unbound command or verification steps".into(),
         ));
     }
-    let normalize = |command: &str| command.split_whitespace().collect::<Vec<_>>().join(" ");
     if task.steps.iter().any(|step| {
         !matches!(step.kind.as_str(), "command" | "verification")
             || step.status != crate::models::McpTaskStepStatus::Pending
@@ -175,22 +395,23 @@ fn validate_mcp_approval_snapshot(
         .iter()
         .map(|step| (step.sequence, step))
         .collect::<std::collections::HashMap<_, _>>();
+    let mut policy_inputs = Vec::with_capacity(command_steps.len());
     for (index, (snapshot_step, command_step)) in
         snapshot_steps.iter().zip(command_steps).enumerate()
     {
         let approved_step = &plan.execution_steps[index];
-        let snapshot_command = snapshot_step
-            .get("command")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AppError::InvalidInput("MCP snapshot command is missing".into()))?;
-        let normalized = normalize(snapshot_command);
+        let inputs = bound_mcp_policy_inputs(
+            snapshot_step,
+            command_step,
+            task_steps_by_sequence.get(&(index as i64 * 2 + 1)).copied(),
+        )?;
+        let normalized = normalize_mcp_command(&inputs.command);
         let hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
         let (expected_action, controlled_verification) = mcp_action_for_command(&normalized)
             .ok_or_else(|| AppError::InvalidInput("MCP command step is not supported".into()))?;
         if command_step.sequence != (index as i64) * 2
             || approved_step.command != normalized
             || approved_step.command_sha256 != hash
-            || command_step.input_sha256 != hash
             || approved_step.id
                 != snapshot_step
                     .get("id")
@@ -202,53 +423,19 @@ fn validate_mcp_approval_snapshot(
                 "MCP command step hash/order does not match approval".into(),
             ));
         }
-        let snapshot_verification = snapshot_step
-            .get("verificationCommand")
-            .and_then(Value::as_str)
-            .filter(|command| !command.trim().is_empty())
-            .map(normalize);
-        match (
-            &approved_step.verification_command,
-            &approved_step.verification_sha256,
-            snapshot_verification,
-        ) {
-            (Some(verification), Some(verification_hash), Some(snapshot_verification)) => {
-                let task_verification =
-                    task_steps_by_sequence.get(&(index as i64 * 2 + 1)).copied();
-                if *verification != snapshot_verification
-                    || *verification_hash
-                        != format!("{:x}", Sha256::digest(snapshot_verification.as_bytes()))
-                    || task_verification.is_none_or(|step| {
-                        step.kind != "verification" || step.input_sha256 != *verification_hash
-                    })
-                {
-                    return Err(AppError::InvalidInput(
-                        "MCP verification snapshot hash/order mismatch".into(),
-                    ));
-                }
-            }
-            (Some(verification), Some(verification_hash), None) => {
-                if controlled_verification.as_deref() != Some(verification.as_str())
-                    || *verification_hash
-                        != format!("{:x}", Sha256::digest(verification.as_bytes()))
-                    || task_steps_by_sequence
-                        .get(&(index as i64 * 2 + 1))
-                        .is_none_or(|step| {
-                            step.kind != "verification" || step.input_sha256 != *verification_hash
-                        })
-                {
-                    return Err(AppError::InvalidInput(
-                        "MCP generated verification does not match a controlled action".into(),
-                    ));
-                }
-            }
-            (None, None, None) => {}
-            _ => {
-                return Err(AppError::InvalidInput(
-                    "MCP verification snapshot does not match approval".into(),
-                ))
-            }
+        let verification = inputs.verification.as_deref().map(normalize_mcp_command);
+        let verification_hash = verification
+            .as_ref()
+            .map(|command| format!("{:x}", Sha256::digest(command.as_bytes())));
+        if approved_step.verification_command != verification
+            || approved_step.verification_sha256 != verification_hash
+            || controlled_verification.is_some_and(|expected| Some(expected) != verification)
+        {
+            return Err(AppError::InvalidInput(
+                "MCP verification snapshot does not match approval".into(),
+            ));
         }
+        policy_inputs.push(inputs);
     }
     if plan.normalized_command != plan.execution_steps[0].command
         || plan.command_sha256 != plan.execution_steps[0].command_sha256
@@ -275,7 +462,7 @@ fn validate_mcp_approval_snapshot(
         ));
     }
 
-    Ok(())
+    Ok(policy_inputs)
 }
 
 impl CopilotService {
@@ -291,11 +478,12 @@ impl CopilotService {
         let task = db
             .get_mcp_operation_task(token_id, task_id)?
             .ok_or_else(|| AppError::NotFound("MCP 草稿不存在或不属于当前 Token".into()))?;
-        if task.status != crate::models::McpTaskStatus::Draft || task.expires_at <= now {
-            return Err(AppError::InvalidInput("MCP 草稿已处理或过期".into()));
-        }
         if task.source_client != source_client {
             return Err(AppError::InvalidInput("MCP 调用来源与草稿不匹配".into()));
+        }
+        require_current_mcp_policy_inputs(db, &task)?;
+        if task.status != crate::models::McpTaskStatus::Draft || task.expires_at <= now {
+            return Err(AppError::InvalidInput("MCP 草稿已处理或过期".into()));
         }
         let preview: Value = serde_json::from_str(
             task.result
@@ -340,38 +528,26 @@ impl CopilotService {
                 "MCP 审批仅支持 Linux SSH 服务器".into(),
             ));
         }
-        let normalize = |command: &str| command.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut execution_steps = Vec::with_capacity(steps.len());
         let mut verification_steps = Vec::new();
         let mut primary_assessment = None;
+        let mut primary_command = None;
         let mut max_risk_level = RiskLevel::LowReadOnly;
         for (index, (snapshot_step, task_step)) in steps.iter().zip(&command_steps).enumerate() {
-            let command = snapshot_step["command"]
-                .as_str()
-                .ok_or_else(|| AppError::InvalidInput("MCP 计划命令无效".into()))?;
-            let normalized = normalize(command);
+            let task_verification = task
+                .steps
+                .iter()
+                .find(|step| step.kind == "verification" && step.sequence == index as i64 * 2 + 1);
+            let inputs = bound_mcp_policy_inputs(snapshot_step, task_step, task_verification)?;
+            let normalized = normalize_mcp_command(&inputs.command);
             let command_hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
             if task_step.sequence != index as i64 * 2
                 || task_step.status != crate::models::McpTaskStepStatus::Pending
-                || task_step.input_sha256 != command_hash
                 || snapshot_step["id"].as_str() != Some(task_step.id.as_str())
             {
                 return Err(AppError::InvalidInput(
                     "MCP 计划命令哈希或顺序不匹配".into(),
                 ));
-            }
-            let assessment = CopilotPolicyService::assess_command(db, &normalized)?;
-            if risk_level_rank(assessment.level) > risk_level_rank(max_risk_level) {
-                max_risk_level = assessment.level;
-            }
-            if assessment.blocked || matches!(assessment.level, RiskLevel::Extreme) {
-                return Err(AppError::InvalidInput(format!(
-                    "计划第 {} 步命中不可审批的阻断策略",
-                    index + 1
-                )));
-            }
-            if primary_assessment.is_none() {
-                primary_assessment = Some(assessment.clone());
             }
             let (action, controlled_verification) = mcp_action_for_command(&normalized)
                 .ok_or_else(|| {
@@ -380,80 +556,29 @@ impl CopilotService {
                         index + 1
                     ))
                 })?;
-            let is_controlled = action != "mcp_readonly";
-            if !is_controlled
-                && (assessment.level != RiskLevel::LowReadOnly
-                    || !matches!(server.ai_policy.as_str(), "approval" | "strict"))
-            {
+            let assessment =
+                assess_mcp_command_step(db, &inputs.command, &action, &server.ai_policy)?;
+            if risk_level_rank(assessment.level) > risk_level_rank(max_risk_level) {
+                max_risk_level = assessment.level;
+            }
+            if index == 0 {
+                primary_assessment = Some(assessment);
+                primary_command = Some(inputs.command);
+            }
+            if let Some(command) = inputs.verification.as_deref() {
+                CopilotPolicyService::authorize_plan_verification(
+                    db,
+                    server_id,
+                    &server.alias,
+                    command,
+                )?;
+            }
+            let verification = inputs.verification.as_deref().map(normalize_mcp_command);
+            if controlled_verification.is_some_and(|expected| Some(expected) != verification) {
                 return Err(AppError::InvalidInput(
-                    "只读 MCP 查询仅在逐次审批服务器上进入审批中心".into(),
+                    "MCP 后置验证内容与受控动作不匹配".into(),
                 ));
             }
-            if is_controlled && matches!(server.ai_policy.as_str(), "readonly" | "allowlist") {
-                return Err(AppError::InvalidInput(
-                    "服务器策略不允许计划中的变更动作".into(),
-                ));
-            }
-            let supplied_verification = snapshot_step["verificationCommand"]
-                .as_str()
-                .filter(|value| !value.trim().is_empty());
-            let task_verification = task
-                .steps
-                .iter()
-                .find(|step| step.kind == "verification" && step.sequence == index as i64 * 2 + 1);
-            let verification = match (
-                controlled_verification.as_deref(),
-                supplied_verification,
-                task_verification,
-            ) {
-                (Some(expected), Some(actual), Some(task_verification))
-                    if expected == normalize(actual)
-                        && task_verification.status
-                            == crate::models::McpTaskStepStatus::Pending
-                        && task_verification.input_sha256
-                            == format!("{:x}", Sha256::digest(normalize(actual).as_bytes())) =>
-                {
-                    Some(expected.to_owned())
-                }
-                (Some(expected), None, None) => Some(expected.to_owned()),
-                (Some(expected), None, Some(task_verification))
-                    if task_verification.status == crate::models::McpTaskStepStatus::Pending
-                        && task_verification.input_sha256
-                            == format!("{:x}", Sha256::digest(expected.as_bytes())) =>
-                {
-                    Some(expected.to_owned())
-                }
-                (Some(_), _, _)
-                    if supplied_verification.is_some() || task_verification.is_some() =>
-                {
-                    return Err(AppError::InvalidInput(
-                        "MCP 后置验证内容与受控动作不匹配".into(),
-                    ));
-                }
-                (None, Some(actual), Some(task_verification)) => {
-                    let normalized = normalize(actual);
-                    if task_verification.status != crate::models::McpTaskStepStatus::Pending
-                        || task_verification.input_sha256
-                            != format!("{:x}", Sha256::digest(normalized.as_bytes()))
-                    {
-                        return Err(AppError::InvalidInput("MCP 后置验证内容哈希不匹配".into()));
-                    }
-                    let check = CopilotPolicyService::assess_command(db, &normalized)?;
-                    if check.blocked
-                        || check.requires_approval
-                        || check.level != RiskLevel::LowReadOnly
-                    {
-                        return Err(AppError::InvalidInput("验证命令不是受控只读查询".into()));
-                    }
-                    Some(normalized)
-                }
-                (None, None, None) => None,
-                _ => {
-                    return Err(AppError::InvalidInput(
-                        "MCP 后置验证步骤与计划快照不匹配".into(),
-                    ))
-                }
-            };
             if action == "mcp_readonly" && verification.is_none() {
                 return Err(AppError::InvalidInput(
                     "只读 MCP 审批必须提供后置验证命令".into(),
@@ -495,38 +620,13 @@ impl CopilotService {
         let normalized = first.command.clone();
         let assessment = primary_assessment
             .ok_or_else(|| AppError::InvalidInput("MCP 计划没有可评估命令".into()))?;
-        if db.get_ai_lock()?.locked {
-            return Err(AppError::InvalidInput("AI 操作已锁定，未创建审批".into()));
-        }
-        if mcp_requires_unavailable_second_approver(db, &server)? {
-            return Err(AppError::InvalidInput(
-                "该生产目标启用了双人审批，但当前 MCP 接入尚未配置第二审批人，已阻断申请".into(),
-            ));
-        }
-        let token = db
-            .get_mcp_token(token_id)?
-            .ok_or_else(|| AppError::NotFound("MCP Token 不存在".into()))?;
-        let token_expired = token.expires_at.as_deref().is_some_and(|value| {
-            chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
-                .map(|time| time.and_utc().timestamp() <= now)
-                .unwrap_or(true)
-        });
-        if token.status != "active"
-            || token_expired
-            || !token
-                .tool_scope
-                .split(',')
-                .any(|tool| tool.trim() == "request_approval")
-            || !token
-                .server_scope
-                .split(',')
-                .any(|alias| alias.trim() == server.alias)
-        {
-            return Err(AppError::InvalidInput(
-                "MCP Token 已失效或授权范围不匹配".into(),
-            ));
-        }
-        let approval = db.create_ai_approval(server_id, &action, &normalized)?;
+        let server = McpApprovalAuthorization {
+            db,
+            token_id,
+            server_id,
+            server_alias: &server.alias,
+            has_changes: execution_steps.iter().any(|step| step.action != "mcp_readonly"),
+        }.check_current()?;
         let plan_id = uuid::Uuid::new_v4().to_string();
         let risk_level = match max_risk_level {
             RiskLevel::Extreme => ActionRiskLevel::Extreme,
@@ -544,7 +644,8 @@ impl CopilotService {
                 "MCP 客户端 {} / Token #{} 提交任务 {}",
                 source_client, token_id, task_id
             ),
-            original_command: normalized.clone(),
+            original_command: primary_command
+                .ok_or_else(|| AppError::InvalidInput("MCP 计划缺少原始命令".into()))?,
             normalized_command: normalized.clone(),
             command_sha256: format!("{:x}", Sha256::digest(normalized.as_bytes())),
             rule_version: policy_snapshot_version(&db.list_policy_rules(false)?),
@@ -570,56 +671,10 @@ impl CopilotService {
             execution_steps,
             verification_steps,
             status: "pending_approval".into(),
-            expires_at: task.expires_at.min(approval.expires_at),
+            expires_at: task.expires_at,
             created_at: now,
         };
-        let persist = (|| {
-            db.create_action_plan(&plan)?;
-            db.create_approval_batch(&ApprovalBatch {
-                id: format!("batch-{plan_id}"),
-                plan_id: plan_id.clone(),
-                mode: "single".into(),
-                canary_server_id: None,
-                status: "pending".into(),
-                expires_at: plan.expires_at,
-                created_at: now,
-            })?;
-            let details = format!(
-                "approval_id={} task_id={} token_id={} client={}",
-                approval.id, task_id, token_id, source_client
-            );
-            let event_hash = format!(
-                "{:x}",
-                Sha256::digest(format!("{plan_id}|created|mcp|{details}|{now}").as_bytes())
-            );
-            db.append_approval_event(
-                &plan_id,
-                Some(&format!("batch-{plan_id}")),
-                "created",
-                "mcp",
-                &details,
-                "",
-                &event_hash,
-                now,
-            )?;
-            db.link_ai_approval_to_plan(approval.id, &plan_id)?;
-            if !db.attach_mcp_task_approval(
-                task_id,
-                &plan_id,
-                approval.id,
-                token_id,
-                source_client,
-                now,
-            )? {
-                return Err(AppError::InvalidInput("MCP 草稿已被处理或过期".into()));
-            }
-            Ok::<(), AppError>(())
-        })();
-        if let Err(error) = persist {
-            let _ = db.reject_ai_approval(approval.id, "MCP 审批记录创建失败");
-            let _ = db.delete_pending_action_plan(&plan_id);
-            return Err(error);
-        }
+        let approval = db.publish_mcp_approval(&task, &plan, server_id)?;
         emit_approval_changed(app);
         AuditService::add_log(
             db,
@@ -867,7 +922,7 @@ impl CopilotService {
     pub fn approve_and_execute(app: AppHandle, id: i64) -> Result<AiApproval, AppError> {
         let state = app.state::<crate::state::AppState>();
         let db = &state.db;
-        let approval = match db.take_ai_approval(id) {
+        let (approval, mcp_binding) = match db.take_ai_approval(id) {
             Ok(approval) => approval,
             Err(error) => {
                 if let Ok(Some(item)) = db.get_ai_approval(id) {
@@ -885,76 +940,21 @@ impl CopilotService {
         let plan = match db.get_action_plan_for_approval(id)? {
             Some(plan) => plan,
             None => {
-                db.finish_ai_approval(id, false, "缺少关联操作计划，未执行命令")?;
+                if mcp_binding.is_some() {
+                    db.fail_mcp_approval(
+                        id,
+                        Database::MCP_POLICY_INPUT_INVALIDATED,
+                        Database::MCP_NEW_REQUEST_ID,
+                    )?;
+                } else {
+                    db.finish_ai_approval(id, false, "缺少关联操作计划，未执行命令")?;
+                }
                 return Err(AppError::Custom("审批缺少关联操作计划".into()));
             }
         };
         let now = chrono::Utc::now().timestamp();
-        if let Some(binding) = db.get_mcp_approval_binding(id)? {
-            let token = db
-                .get_mcp_token(binding.token_id)?
-                .ok_or_else(|| AppError::Custom("MCP Token 不存在，已停止执行".into()))?;
-            let token_expired = token.expires_at.as_deref().is_some_and(|value| {
-                chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
-                    .map(|time| time.and_utc().timestamp() <= now)
-                    .unwrap_or(true)
-            });
-            if token.status != "active" || token_expired {
-                db.finish_ai_approval(id, false, "MCP Token 已撤销或过期，未执行命令")?;
-                let _ = db.update_action_plan_status(&plan.id, "failed");
-                return Err(AppError::Custom(
-                    "MCP Token 已撤销或过期，未执行命令".into(),
-                ));
-            }
-            let task = db
-                .get_mcp_operation_task(binding.token_id, &binding.task_id)?
-                .ok_or_else(|| AppError::Custom("MCP 任务不存在或不属于当前 Token".into()))?;
-            if task.status != crate::models::McpTaskStatus::PendingApproval
-                || task.plan_id.as_deref() != Some(plan.id.as_str())
-                || task.expires_at <= now
-                || !token
-                    .server_scope
-                    .split(',')
-                    .map(str::trim)
-                    .any(|alias| alias == approval.server_alias)
-            {
-                db.finish_ai_approval(id, false, "MCP 任务状态、目标或授权已变化，未执行命令")?;
-                let _ = db.update_action_plan_status(&plan.id, "failed");
-                return Err(AppError::Custom(
-                    "MCP 任务状态、目标或授权已变化，未执行命令".into(),
-                ));
-            }
-            if let Err(error) = validate_mcp_approval_snapshot(&task, &plan, &approval.command) {
-                db.finish_ai_approval(id, false, "MCP 计划快照校验失败，未执行命令")?;
-                let _ = db.update_action_plan_status(&plan.id, "failed");
-                let _ = db.transition_mcp_operation_task(
-                    &binding.task_id,
-                    crate::models::McpTaskStatus::PendingApproval,
-                    crate::models::McpTaskStatus::Failed,
-                    now,
-                    Some("MCP 计划快照校验失败"),
-                    Some("plan_snapshot_mismatch"),
-                );
-                return Err(error);
-            }
-            for step in &plan.execution_steps {
-                if DeploymentService::is_mcp_deployment_command(&step.command) {
-                    let verification = step
-                        .verification_command
-                        .as_deref()
-                        .ok_or_else(|| AppError::InvalidInput("部署计划缺少健康验证命令".into()))?;
-                    if let Err(error) = validate_mcp_deployment_target(
-                        db,
-                        &step.command,
-                        verification,
-                        approval.server_id,
-                    ) {
-                        db.finish_ai_approval(id, false, "部署目标配置已变化，审批已失效")?;
-                        let _ = db.update_action_plan_status(&plan.id, "failed");
-                        return Err(error);
-                    }
-                }
-            }
+        if let Some(binding) = mcp_binding {
+            return Self::approve_bound_mcp(app.clone(), db, &approval, &plan, &binding);
         }
         if plan.expires_at <= now || plan.status != "pending_approval" {
             db.finish_ai_approval(id, false, "操作计划已过期或状态不可执行")?;
@@ -987,11 +987,7 @@ impl CopilotService {
             return Err(AppError::Custom("当前策略已阻断该操作".into()));
         }
         // 数据库存储的动作仍须按后端白名单复核，绝不从前端接收可执行命令。
-        let readonly_approval = approval.action == "mcp_readonly"
-            && current_assessment.level == RiskLevel::LowReadOnly
-            && !current_assessment.blocked
-            && !current_assessment.requires_approval;
-        if !is_controlled_action(&approval.action, &approval.command) && !readonly_approval {
+        if !is_controlled_action(&approval.action, &approval.command) {
             db.finish_ai_approval(id, false, "动作不在受控白名单")?;
             let _ = db.update_action_plan_status(&plan.id, "failed");
             let _ = db.update_approval_batch_status(&format!("batch-{}", plan.id), "failed");
@@ -1010,49 +1006,10 @@ impl CopilotService {
             return Err(error);
         }
 
-        if db.get_mcp_approval_binding(id)?.is_none() && !plan.execution_steps.is_empty() {
+        if !plan.execution_steps.is_empty() {
             db.update_action_plan_status(&plan.id, "executing")?;
             db.update_approval_batch_status(&format!("batch-{}", plan.id), "executing")?;
             execute_approved_chat_plan(&app, id, &approval, &plan)?;
-            return db
-                .get_ai_approval(id)?
-                .ok_or_else(|| AppError::NotFound("审批记录不存在".into()));
-        }
-
-        // MCP approvals are durable jobs.  Queue them before returning so an
-        // external client never has to hold an IPC/HTTP request open for SSH.
-        if let Some(binding) = db.get_mcp_approval_binding(id)? {
-            let queued = db.transition_mcp_operation_task(
-                &binding.task_id,
-                crate::models::McpTaskStatus::PendingApproval,
-                crate::models::McpTaskStatus::Queued,
-                chrono::Utc::now().timestamp(),
-                None,
-                None,
-            )?;
-            if !queued {
-                db.finish_ai_approval(id, false, "MCP task is no longer pending approval")?;
-                let _ = db.update_action_plan_status(&plan.id, "failed");
-                return Err(AppError::Custom(
-                    "MCP task state changed before queueing".into(),
-                ));
-            }
-            db.update_action_plan_status(&plan.id, "approved")?;
-            db.update_approval_batch_status(&format!("batch-{}", plan.id), "approved")?;
-            emit(
-                &app,
-                "mcp-task",
-                "MCP task queued for background execution",
-                Some(&approval.server_alias),
-                false,
-            );
-            let worker_app = app.clone();
-            let task_id = binding.task_id.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Err(error) = execute_queued_mcp_approval(worker_app, id, task_id) {
-                    log::error!("MCP 后台任务执行失败: {}", error);
-                }
-            });
             return db
                 .get_ai_approval(id)?
                 .ok_or_else(|| AppError::NotFound("审批记录不存在".into()));
@@ -1149,20 +1106,6 @@ impl CopilotService {
         let final_status = if success { "completed" } else { "failed" };
         db.update_action_plan_status(&plan.id, final_status)?;
         db.update_approval_batch_status(&format!("batch-{}", plan.id), final_status)?;
-        if let Some(binding) = db.get_mcp_approval_binding(id)? {
-            let _ = db.transition_mcp_operation_task(
-                &binding.task_id,
-                crate::models::McpTaskStatus::PendingApproval,
-                if success {
-                    crate::models::McpTaskStatus::Succeeded
-                } else {
-                    crate::models::McpTaskStatus::Failed
-                },
-                chrono::Utc::now().timestamp(),
-                Some(&detail),
-                (!success).then_some("approval_execution_failed"),
-            );
-        }
         let event_details = format!(
             "approval_id={} success={} detail={}",
             approval.id, success, detail
@@ -1191,6 +1134,83 @@ impl CopilotService {
             "copilot",
             if success { "success" } else { "failed" },
         )?;
+        db.get_ai_approval(id)?
+            .ok_or_else(|| AppError::NotFound("审批记录不存在".into()))
+    }
+
+    fn approve_bound_mcp(
+        app: AppHandle,
+        db: &Database,
+        approval: &AiApproval,
+        plan: &ActionPlan,
+        binding: &crate::models::McpApprovalBinding,
+    ) -> Result<AiApproval, AppError> {
+        let result = (|| {
+            let task = db
+                .get_mcp_operation_task(binding.token_id, &binding.task_id)?
+                .ok_or_else(|| AppError::NotFound("MCP 审批任务不存在".into()))?;
+            require_current_mcp_policy_inputs(db, &task)?;
+            let inputs = match validate_mcp_approval_snapshot(&task, plan, &approval.command) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    db.invalidate_mcp_policy_input(&task)?;
+                    return Err(error);
+                }
+            };
+            if task.plan_id.as_deref() != Some(&plan.id)
+                || task.status != crate::models::McpTaskStatus::PendingApproval
+                || plan.status != "pending_approval"
+            {
+                return Err(AppError::InvalidInput(
+                    "MCP 审批状态、有效期或规则版本已变化".into(),
+                ));
+            }
+            let server = McpApprovalAuthorization {
+                db,
+                token_id: binding.token_id,
+                server_id: approval.server_id,
+                server_alias: &approval.server_alias,
+                has_changes: plan.execution_steps.iter().any(|step| step.action != "mcp_readonly"),
+            }.check_plan(plan, task.expires_at)?;
+            reassess_mcp_approval_steps(db, &server, plan, &inputs)?;
+            AuditService::add_log(
+                db,
+                &approval.server_alias,
+                &approval.command,
+                "human",
+                "approved",
+            )?;
+            if !db.queue_mcp_approval(approval.id, &plan.id)? {
+                return Err(AppError::InvalidInput(
+                    "MCP 审批状态已变化，未进入执行队列".into(),
+                ));
+            }
+            Ok::<(), AppError>(())
+        })();
+        if let Err(error) = result {
+            db.fail_mcp_approval(
+                approval.id,
+                "approval_preflight_failed",
+                &redact_output(&error.to_string()),
+            )?;
+            emit_approval_changed(&app);
+            return Err(error);
+        }
+
+        emit(
+            &app,
+            "mcp-task",
+            "MCP task queued for background execution",
+            Some(&approval.server_alias),
+            false,
+        );
+        let task_id = binding.task_id.clone();
+        let id = approval.id;
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = execute_queued_mcp_approval(app, id, task_id) {
+                log::error!("MCP 后台任务执行失败: {}", error);
+            }
+        });
         db.get_ai_approval(id)?
             .ok_or_else(|| AppError::NotFound("审批记录不存在".into()))
     }
@@ -3566,7 +3586,7 @@ fn execute_queued_mcp_approval(
     if binding.task_id != task_id {
         return Err(AppError::InvalidInput("MCP task binding changed".into()));
     }
-    if !db.claim_mcp_operation_task(&task_id, chrono::Utc::now().timestamp())? {
+    if !db.start_queued_mcp_approval(approval_id, &task_id, chrono::Utc::now().timestamp())? {
         return Ok(());
     }
     emit(
@@ -3586,70 +3606,25 @@ fn execute_queued_mcp_approval(
     let plan = db
         .get_action_plan_for_approval(approval_id)?
         .ok_or_else(|| AppError::NotFound("approval plan not found".into()))?;
-    if let Some(plan_id) = task.plan_id.as_deref() {
-        db.update_action_plan_status(plan_id, "executing")?;
-        db.update_approval_batch_status(&format!("batch-{plan_id}"), "executing")?;
-    }
-
+    let authorization = McpApprovalAuthorization {
+        db,
+        token_id: binding.token_id,
+        server_id: approval.server_id,
+        server_alias: &approval.server_alias,
+        has_changes: plan.execution_steps.iter().any(|step| step.action != "mcp_readonly"),
+    };
     let result = (|| -> Result<(bool, String), AppError> {
-        let token = db
-            .get_mcp_token(binding.token_id)?
-            .ok_or_else(|| AppError::InvalidInput("MCP token was revoked".into()))?;
-        let now = chrono::Utc::now().timestamp();
-        let token_expired = token.expires_at.as_deref().is_some_and(|value| {
-            chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
-                .map(|time| time.and_utc().timestamp() <= now)
-                .unwrap_or(true)
-        });
-        if token.status != "active"
-            || token_expired
-            || !token
-                .tool_scope
-                .split(',')
-                .any(|tool| tool.trim() == "request_approval")
-        {
+        if plan.status != "executing" {
             return Err(AppError::InvalidInput(
-                "MCP token is revoked, expired, or out of scope".into(),
+                "MCP 审批计划未进入执行状态".into(),
             ));
         }
-        let server = db
-            .get_server_by_id(approval.server_id)?
-            .ok_or_else(|| AppError::NotFound("approval target no longer exists".into()))?;
-        if !token
-            .server_scope
-            .split(',')
-            .any(|alias| alias.trim() == server.alias)
-            || db.get_ai_lock()?.locked
-        {
-            return Err(AppError::InvalidInput(
-                "MCP authorization or AI lock changed".into(),
-            ));
-        }
-        CopilotPolicyService::authorize_mcp_plan(db, &server, approval.action != "mcp_readonly")?;
-        validate_mcp_approval_snapshot(&task, &plan, &approval.command)?;
-        if plan.expires_at <= now
-            || plan.status != "approved"
-            || plan.rule_version != policy_snapshot_version(&db.list_policy_rules(false)?)
-        {
-            return Err(AppError::InvalidInput(
-                "approved plan expired or policy rules changed".into(),
-            ));
-        }
-        let assessment = CopilotPolicyService::assess_command(db, &approval.command)?;
-        if assessment.blocked || matches!(assessment.level, RiskLevel::Extreme) {
-            return Err(AppError::InvalidInput(
-                "current policy blocks this command".into(),
-            ));
-        }
-
-        if plan.execution_steps.is_empty() {
-            return Err(AppError::InvalidInput(
-                "MCP task has no approved execution steps".into(),
-            ));
-        }
+        let policy_inputs = validate_mcp_approval_snapshot(&task, &plan, &approval.command)?;
         let mut detail = String::new();
         let mut success = true;
-        for (index, execution_step) in plan.execution_steps.iter().enumerate() {
+        for (index, (execution_step, inputs)) in
+            plan.execution_steps.iter().zip(&policy_inputs).enumerate()
+        {
             if db.mcp_operation_task_cancel_requested(&task_id)? {
                 detail.push_str("cancelled before next command step; remote commands already completed remain effective");
                 db.skip_pending_mcp_operation_steps(
@@ -3660,78 +3635,36 @@ fn execute_queued_mcp_approval(
                 success = false;
                 break;
             }
-            let token = db
-                .get_mcp_token(binding.token_id)?
-                .ok_or_else(|| AppError::InvalidInput("MCP token was revoked".into()))?;
-            let current_time = chrono::Utc::now().timestamp();
-            let token_expired = token.expires_at.as_deref().is_some_and(|value| {
-                chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
-                    .map(|time| time.and_utc().timestamp() <= current_time)
-                    .unwrap_or(true)
-            });
             let current_task = db
                 .get_mcp_operation_task(binding.token_id, &task_id)?
                 .ok_or_else(|| AppError::NotFound("MCP task not found".into()))?;
-            if token.status != "active"
-                || token_expired
-                || current_task.expires_at <= current_time
-                || plan.expires_at <= current_time
-                || !token
-                    .tool_scope
-                    .split(',')
-                    .any(|tool| tool.trim() == "request_approval")
-                || !token
-                    .server_scope
-                    .split(',')
-                    .any(|alias| alias.trim() == approval.server_alias)
-                || db.get_ai_lock()?.locked
-            {
-                return Err(AppError::InvalidInput(
-                    "MCP authorization or AI lock changed before the next step".into(),
-                ));
-            }
-            let server = db
-                .get_server_by_id(approval.server_id)?
-                .ok_or_else(|| AppError::NotFound("approval target no longer exists".into()))?;
-            CopilotPolicyService::authorize_mcp_plan(
-                db,
-                &server,
-                execution_step.action != "mcp_readonly",
-            )?;
-            let current_rules = db.list_policy_rules(false)?;
-            if plan.rule_version != policy_snapshot_version(&current_rules) {
-                return Err(AppError::InvalidInput(
-                    "policy rules changed before the next MCP step".into(),
-                ));
-            }
-            let assessment = CopilotPolicyService::assess_command(db, &execution_step.command)?;
-            if assessment.blocked || matches!(assessment.level, RiskLevel::Extreme) {
-                return Err(AppError::InvalidInput(
-                    "current policy blocks a later MCP command step".into(),
-                ));
-            }
+            authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
             let (current_action, _) =
                 mcp_action_for_command(&execution_step.command).ok_or_else(|| {
                     AppError::InvalidInput("MCP command step is no longer supported".into())
                 })?;
-            if current_action != execution_step.action
-                || (current_action == "mcp_readonly"
-                    && (assessment.level != RiskLevel::LowReadOnly
-                        || !matches!(server.ai_policy.as_str(), "approval" | "strict")))
-            {
+            if current_action != execution_step.action {
                 return Err(AppError::InvalidInput(
                     "MCP step action or server policy changed".into(),
                 ));
             }
-            let command_step = task
+            let command_step = current_task
                 .steps
                 .iter()
                 .find(|step| step.kind == "command" && step.sequence == index as i64 * 2)
                 .ok_or_else(|| AppError::InvalidInput("MCP command step is missing".into()))?;
-            if command_step.input_sha256 != execution_step.command_sha256 {
+            if command_step.input_sha256 != mcp_policy_input_sha256(&inputs.command) {
                 return Err(AppError::InvalidInput(
                     "MCP command step hash changed".into(),
                 ));
+            }
+            if let Some(command) = inputs.verification.as_deref() {
+                CopilotPolicyService::authorize_plan_verification(
+                    db,
+                    approval.server_id,
+                    &approval.server_alias,
+                    command,
+                )?;
             }
             if !db.transition_mcp_operation_step(
                 &task_id,
@@ -3746,8 +3679,9 @@ fn execute_queued_mcp_approval(
                     "MCP command step was already processed".into(),
                 ));
             }
-            let deployment_run_id = DeploymentService::is_mcp_deployment_command(&execution_step.command)
-                .then(uuid::Uuid::new_v4);
+            let deployment_run_id =
+                DeploymentService::is_mcp_deployment_command(&execution_step.command)
+                    .then(uuid::Uuid::new_v4);
             let output = if let Some(run_id) = deployment_run_id {
                 let verification = execution_step
                     .verification_command
@@ -3759,6 +3693,7 @@ fn execute_queued_mcp_approval(
                     verification,
                     approval.server_id,
                 )?;
+                authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
                 DeploymentService::execute_mcp_command(
                     app.clone(),
                     &execution_step.command,
@@ -3769,6 +3704,8 @@ fn execute_queued_mcp_approval(
             } else {
                 run_service_preflight(db, approval.server_id, &execution_step.command).and_then(
                     |()| {
+                        // 服务预检可能等待远端响应，分派主命令前重新读取授权。
+                        authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
                         WorkbenchService::execute_with_timeout(
                             db,
                             WorkbenchCommandRequest {
@@ -3843,44 +3780,43 @@ fn execute_queued_mcp_approval(
                     success = false;
                     break;
                 }
-                db.transition_mcp_operation_task(
-                    &task_id,
-                    crate::models::McpTaskStatus::Executing,
-                    crate::models::McpTaskStatus::Verifying,
-                    chrono::Utc::now().timestamp(),
-                    None,
-                    None,
-                )?;
+                let current_task = db
+                    .get_mcp_operation_task(binding.token_id, &task_id)?
+                    .ok_or_else(|| AppError::NotFound("MCP task not found".into()))?;
+                authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
                 CopilotPolicyService::authorize_plan_verification(
                     db,
                     approval.server_id,
                     &approval.server_alias,
-                    verification_command,
+                    inputs.verification.as_deref().ok_or_else(|| {
+                        AppError::InvalidInput("MCP original verification is missing".into())
+                    })?,
                 )?;
-                let verification_step = task.steps.iter().find(|step| {
+                let verification_step = current_task.steps.iter().find(|step| {
                     step.kind == "verification" && step.sequence == index as i64 * 2 + 1
                 });
-                if verification_step.is_some_and(|step| {
-                    step.input_sha256
-                        != execution_step
-                            .verification_sha256
-                            .as_deref()
-                            .unwrap_or_default()
+                if verification_step.is_none_or(|step| {
+                    inputs
+                        .verification
+                        .as_deref()
+                        .is_none_or(|command| step.input_sha256 != mcp_policy_input_sha256(command))
                 }) {
                     return Err(AppError::InvalidInput(
                         "MCP verification step hash changed".into(),
                     ));
                 }
-                if let Some(step) = verification_step {
-                    db.transition_mcp_operation_step(
-                        &task_id,
-                        &step.id,
-                        crate::models::McpTaskStepStatus::Pending,
-                        crate::models::McpTaskStepStatus::Running,
-                        chrono::Utc::now().timestamp(),
-                        None,
-                        None,
-                    )?;
+                let step = verification_step.ok_or_else(|| {
+                    AppError::InvalidInput("MCP verification step is missing".into())
+                })?;
+                if !db.claim_mcp_verification_step(
+                    &task_id,
+                    &step.id,
+                    &step.input_sha256,
+                    chrono::Utc::now().timestamp(),
+                )? {
+                    return Err(AppError::InvalidInput(
+                        "MCP verification step could not be claimed; verification was not dispatched".into(),
+                    ));
                 }
                 let verification = WorkbenchService::execute_with_timeout(
                     db,
@@ -3978,46 +3914,7 @@ fn execute_queued_mcp_approval(
         Ok(result) => result,
         Err(error) => (false, redact_output(&error.to_string())),
     };
-    let cancelled = db
-        .mcp_operation_task_cancel_requested(&task_id)
-        .unwrap_or(false);
-    let final_status = if cancelled {
-        crate::models::McpTaskStatus::Cancelled
-    } else if success {
-        crate::models::McpTaskStatus::Succeeded
-    } else {
-        crate::models::McpTaskStatus::Failed
-    };
-    let current_status = db
-        .get_mcp_operation_task(binding.token_id, &task_id)?
-        .map(|task| task.status)
-        .unwrap_or(crate::models::McpTaskStatus::Unknown);
-    if matches!(
-        current_status,
-        crate::models::McpTaskStatus::Executing | crate::models::McpTaskStatus::Verifying
-    ) {
-        db.transition_mcp_operation_task(
-            &task_id,
-            current_status,
-            final_status,
-            chrono::Utc::now().timestamp(),
-            Some(&detail),
-            (!success && !cancelled).then_some("approval_execution_failed"),
-        )?;
-    }
-    let completed = success && !cancelled;
-    db.finish_ai_approval(approval_id, completed, &detail)?;
-    let plan_status = if cancelled {
-        "failed"
-    } else if completed {
-        "completed"
-    } else {
-        "failed"
-    };
-    if let Some(plan_id) = task.plan_id.as_deref() {
-        db.update_action_plan_status(plan_id, plan_status)?;
-        db.update_approval_batch_status(&format!("batch-{plan_id}"), plan_status)?;
-    }
+    let (completed, cancelled) = db.finish_running_mcp_approval(approval_id, success, &detail)?;
     emit_approval_changed(&app);
     AuditService::add_log(
         db,
@@ -4916,7 +4813,10 @@ mod tests {
 
 #[cfg(test)]
 mod mcp_approval_snapshot_tests {
-    use super::{validate_mcp_approval_snapshot, validate_mcp_deployment_target};
+    use super::{
+        assess_mcp_command_step, bound_mcp_policy_inputs, mcp_policy_input_sha256,
+        validate_mcp_approval_snapshot, validate_mcp_deployment_target, CopilotPolicyService,
+    };
     use crate::database::Database;
     use crate::models::DeployTargetInput;
     use crate::models::{
@@ -4967,7 +4867,7 @@ mod mcp_approval_snapshot_tests {
                     kind: "command".into(),
                     target_server_id: Some(7),
                     status: McpTaskStepStatus::Pending,
-                    input_sha256: hash(command),
+                    input_sha256: mcp_policy_input_sha256(command),
                     result: None,
                     exit_code: None,
                     started_at: None,
@@ -4979,7 +4879,7 @@ mod mcp_approval_snapshot_tests {
                     kind: "verification".into(),
                     target_server_id: Some(7),
                     status: McpTaskStepStatus::Pending,
-                    input_sha256: hash(verification),
+                    input_sha256: mcp_policy_input_sha256(verification),
                     result: None,
                     exit_code: None,
                     started_at: None,
@@ -5039,6 +4939,176 @@ mod mcp_approval_snapshot_tests {
     }
 
     #[test]
+    fn mcp_approval_and_execution_assess_bound_original_whitespace() {
+        let canonical = "cat /var/log/fixture.log";
+        let db = Database::init(":memory:").expect("database");
+        db.set_ai_lock_until(Some(-1)).expect("unlock");
+        let server_id = db
+            .add_server(
+                "fixture",
+                "192.0.2.1",
+                22,
+                "fixture",
+                "password",
+                "[]",
+                "test",
+                "approval",
+                "linux",
+                "",
+                false,
+                false,
+                None,
+                "",
+            )
+            .expect("server");
+        for (raw, allowed) in [
+            (canonical, true),
+            (" cat /var/log/fixture.log", false),
+            ("cat /var/log/fixture.log ", false),
+            ("cat  /var/log/fixture.log", false),
+            ("cat \t/var/log/fixture.log", false),
+        ] {
+            let (mut task, mut plan) = fixture();
+            let mut snapshot: serde_json::Value =
+                serde_json::from_str(task.result.as_deref().expect("snapshot")).expect("JSON");
+            snapshot["steps"][0]["command"] = json!(raw);
+            snapshot["steps"][0]["verificationCommand"] = json!(raw);
+            task.steps[0].input_sha256 = mcp_policy_input_sha256(raw);
+            task.steps[1].input_sha256 = mcp_policy_input_sha256(raw);
+            let creation_inputs = bound_mcp_policy_inputs(
+                &snapshot["steps"][0],
+                &task.steps[0],
+                Some(&task.steps[1]),
+            )
+            .expect("bound approval inputs");
+            task.result = Some(snapshot.to_string());
+            let step = &mut plan.execution_steps[0];
+            step.action = "mcp_readonly".into();
+            step.command = canonical.into();
+            step.command_sha256 = hash(canonical);
+            step.verification_command = Some(canonical.into());
+            step.verification_sha256 = Some(hash(canonical));
+            plan.normalized_command = canonical.into();
+            plan.command_sha256 = hash(canonical);
+            plan.verification_steps[0].command = canonical.into();
+
+            let execution_inputs = validate_mcp_approval_snapshot(&task, &plan, canonical)
+                .expect("bound execution inputs");
+            for inputs in [&creation_inputs, &execution_inputs[0]] {
+                assert_eq!(inputs.command, raw);
+                assert_eq!(inputs.verification.as_deref(), Some(raw));
+                assert_eq!(
+                    assess_mcp_command_step(&db, &inputs.command, "mcp_readonly", "approval")
+                        .is_ok(),
+                    allowed,
+                    "{raw:?}"
+                );
+                assert_eq!(
+                    CopilotPolicyService::authorize_plan_verification(
+                        &db,
+                        server_id,
+                        "fixture",
+                        inputs.verification.as_deref().expect("verification"),
+                    )
+                    .is_ok(),
+                    allowed,
+                    "{raw:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_approval_rejects_legacy_hash_and_whitespace_tampering() {
+        let (mut task, plan) = fixture();
+        let mut snapshot: serde_json::Value =
+            serde_json::from_str(task.result.as_deref().expect("snapshot")).expect("JSON");
+        snapshot["steps"][0]["verificationCommand"] = json!("systemctl is-active nginx ");
+        let mut changed = task.clone();
+        changed.result = Some(snapshot.to_string());
+        assert!(validate_mcp_approval_snapshot(&changed, &plan, &plan.normalized_command).is_err());
+
+        task.steps[0].input_sha256 = plan.command_sha256.clone();
+        assert!(validate_mcp_approval_snapshot(&task, &plan, &plan.normalized_command).is_err());
+    }
+
+    #[test]
+    fn human_mcp_approval_reassesses_later_commands_and_verifications() {
+        let db = Database::init(":memory:").expect("database");
+        db.set_ai_lock_until(Some(-1)).expect("unlock");
+        let id = db
+            .add_server(
+                "fixture",
+                "192.0.2.1",
+                22,
+                "fixture",
+                "password",
+                "[]",
+                "test",
+                "approval",
+                "linux",
+                "",
+                false,
+                false,
+                None,
+                "",
+            )
+            .expect("server");
+        let server = db.get_server_by_id(id).expect("query").expect("server");
+        let (_, mut plan) = fixture();
+        plan.execution_steps[0].action = "mcp_readonly".into();
+        plan.execution_steps[0].command = "df -h".into();
+        plan.execution_steps.push(plan.execution_steps[0].clone());
+        let mut inputs = (0..2)
+            .map(|_| super::McpPolicyInputs {
+                command: "df -h".into(),
+                verification: Some("uptime".into()),
+            })
+            .collect::<Vec<_>>();
+        assert!(super::reassess_mcp_approval_steps(&db, &server, &plan, &inputs).is_ok());
+        inputs[1].command = "cat  /var/log/fixture.log".into();
+        assert!(super::reassess_mcp_approval_steps(&db, &server, &plan, &inputs).is_err());
+        inputs[1].command = "df -h".into();
+        inputs[1].verification = Some("cat /var/log/fixture.log ".into());
+        assert!(super::reassess_mcp_approval_steps(&db, &server, &plan, &inputs).is_err());
+    }
+
+    #[test]
+    fn mcp_mutation_rechecks_allowlist_and_token_contract() {
+        let db = Database::init(":memory:").expect("database");
+        db.set_ai_lock_until(Some(-1)).expect("unlock");
+        let server_id = db
+            .add_server(
+                "fixture",
+                "192.0.2.1",
+                22,
+                "fixture",
+                "password",
+                "[]",
+                "test",
+                "allowlist",
+                "linux",
+                "",
+                false,
+                false,
+                None,
+                "",
+            )
+            .expect("server");
+        let server = db.get_server_by_id(server_id).expect("query").expect("server");
+        let (_, mut plan) = fixture();
+        plan.execution_steps[0].action = "mcp_deployment_restart".into();
+        plan.execution_steps[0].command = "systemctl restart nginx".into();
+        plan.execution_steps[0].verification_command = Some("systemctl is-active nginx".into());
+        plan.execution_steps[0].verification_sha256 = Some(hash("systemctl is-active nginx"));
+        let inputs = vec![super::McpPolicyInputs {
+            command: "systemctl restart nginx".into(),
+            verification: Some("systemctl is-active nginx".into()),
+        }];
+        assert!(super::reassess_mcp_approval_steps(&db, &server, &plan, &inputs).is_err());
+    }
+
+    #[test]
     fn changed_snapshot_command_or_target_fails_closed() {
         let (task, plan) = fixture();
         assert!(validate_mcp_approval_snapshot(&task, &plan, "systemctl restart sshd").is_err());
@@ -5074,7 +5144,7 @@ mod mcp_approval_snapshot_tests {
                 kind: "command".into(),
                 target_server_id: Some(7),
                 status: McpTaskStepStatus::Pending,
-                input_sha256: hash(command),
+                input_sha256: mcp_policy_input_sha256(command),
                 result: None,
                 exit_code: None,
                 started_at: None,
@@ -5086,7 +5156,7 @@ mod mcp_approval_snapshot_tests {
                 kind: "verification".into(),
                 target_server_id: Some(7),
                 status: McpTaskStepStatus::Pending,
-                input_sha256: hash(verification),
+                input_sha256: mcp_policy_input_sha256(verification),
                 result: None,
                 exit_code: None,
                 started_at: None,

@@ -44,9 +44,9 @@
 | GaussDB | 计划资源。 | 需明确具体产品、模式、驱动与版本。 | 未验证。 | 写入未开放/未验证。 | 计划。 |
 | CockroachDB | 计划按 PostgreSQL 兼容路线评估。 | 事务和错误语义、方言、真实版本未测。 | 未验证。 | 写入未开放/未验证。 | 计划。 |
 | H2 | 计划资源。 | 连接模式、文件隔离和兼容未验。 | 未验证。 | 写入未开放/未验证。 | 计划。 |
-| 达梦 DM | 驱动包离线导入、SHA-256 校验和回滚服务层有 Windows NTFS 复验。 | 数据库互操作、桌面入口、驱动可用性及 Agent 生产链路未验证。 | 驱动包写入证据仅本机 Windows NTFS；其他平台未验证。 | 数据库操作审批未验；Agent 生产入口关闭。 | 本机 Windows NTFS 服务层夹具；见 `.agent-pipeline/db-step-37-review-rework-1-result.md`。 |
-| KingbaseES | 仅有长尾数据库目标和协议/宿主准备。 | 无独立驱动与数据库互操作验收。 | 未验证。 | 写入未开放/未验证；Agent 生产入口关闭。 | 计划/静态。 |
-| DB2 | 仅有长尾数据库目标和协议/宿主准备。 | 无独立驱动与数据库互操作验收。 | 未验证。 | 写入未开放/未验证；Agent 生产入口关闭。 | 计划/静态。 |
+| 达梦 DM | 已登记 DM JDBC 驱动候选、专有协议边界、许可/分发风险和宿主 Broker 只读计划。驱动包离线导入、SHA-256 校验和回滚服务层有 Windows NTFS 复验。 | 数据库互操作、桌面入口、JDBC 运行时、只读取消/错误映射及 Agent 生产链路未验证；不能按协议或静态驱动包记录宣称已接入。 | 驱动包写入证据仅本机 Windows NTFS；JVM、DM 驱动和正式安装包的 Windows/Linux/macOS 组合待验证。 | 只读能力计划默认由宿主 Broker 执行，Agent 生产入口关闭；写入、DDL、过程和管理操作不支持。 | 第38静态资料批次完成；生产接入待安装包验证/当前不支持。详见 `docs/database-jdbc-agent-compatibility-matrix.md` 与 `.agent-pipeline/db-step-37-review-rework-1-result.md`。 |
+| KingbaseES | 已登记 Kingbase JDBC 驱动候选、PostgreSQL 兼容协议的非承诺边界、许可/分发风险和宿主 Broker 只读计划。 | 无独立驱动、目标版本、数据库互操作、取消/错误映射或 Agent 生产链路验收；不能由 PostgreSQL 证据推定兼容。 | JVM、驱动包和正式安装包的 Windows/Linux/macOS 组合未验证。 | 只读能力仅为计划，默认由宿主 Broker 执行；写入、DDL、扩展和管理操作不支持，Agent 生产入口关闭。 | 第38静态资料批次完成；生产接入待安装包验证/当前不支持。详见 `docs/database-jdbc-agent-compatibility-matrix.md`。 |
+| DB2 | 已登记 IBM Db2 JCC JDBC 驱动候选、DB2 协议/版本边界、许可/分发风险和宿主 Broker 只读计划。 | 无独立驱动、目标版本、数据库互操作、取消/错误映射或 Agent 生产链路验收；不能由 JDBC 候选或协议名称宣称已接入。 | JVM、驱动包和正式安装包的 Windows/Linux/macOS 组合未验证。 | 只读能力仅为计划，默认由宿主 Broker 执行；写入、DDL、过程、包和管理操作不支持，Agent 生产入口关闭。 | 第38静态资料批次完成；生产接入待安装包验证/当前不支持。详见 `docs/database-jdbc-agent-compatibility-matrix.md`。 |
 | 后续 JDBC | 尚无逐驱动支持声明。 | 每个 JDBC 驱动需独立确认许可证、版本、平台、TLS/SSH、超时和恢复。 | 未验证。 | 默认不声明写能力；审批未验证。 | 计划。 |
 | Kafka | 无已验收用户能力。 | 第 28–33 项暂停；依赖审批闭环和资源接入。 | 未验证。 | 发布、删除等审批依赖 27；生产 Agent 入口关闭。 | 目标范围，未接入验收。 |
 | RabbitMQ | 无已验收用户能力。 | 第 28–33 项暂停；队列/交换机和消息边界未验。 | 未验证。 | 发布、确认、删除依赖 27；生产 Agent 入口关闭。 | 目标范围，未接入验收。 |
@@ -62,6 +62,7 @@
 - **23 挂起**，MongoDB 导出受限于本机 Windows NTFS，MongoDB 跨平台导出阻断。
 - **27 挂起**，旧缺少 MCP 绑定的审批未能同步终结关联任务，逐资源危险操作审批不能整体宣称通过。
 - **36B 挂起**，正式安装/桌面接线和生产调用审计未完成；三平台 Agent 生产入口保持关闭。
+- **38 静态批次完成但生产接入挂起**，DB2、达梦 DM、KingbaseES 仅有候选驱动/协议、许可分发、平台边界和宿主 Broker 只读计划；正式安装包、JVM/驱动组合、真实数据库互操作和生产审计未验证。详见 `docs/database-jdbc-agent-compatibility-matrix.md`。
 - **42E4B 挂起**，旧凭据封套恢复失败时可能遗留新主槽/新分块，旧绑定可读与重试未证。
 - **28–33 暂停**，Kafka、RabbitMQ、MQTT、NATS、Consul、ZooKeeper 未进入可发布支持范围。
 - MinIO 返工后 Rust 定向测试未能运行，运行时结果仍为未验证。

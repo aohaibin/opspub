@@ -371,5 +371,28 @@
                 ],
     "currentStep":  null,
     "phase":  "completed",
-    "attention":  "迁移编排已结束。Windows 安装包实测由用户负责，结果待确认。"
+    "attention":  "迁移编排已结束。Windows 安装包实测由用户负责，结果待确认。",
+    "databaseExpansion": {
+        "completed": [
+            "第 41 项 MinIO Rust 定向复测通过独立验收，无阻断项。Windows 本机 14 项测试通过。"
+        ],
+        "remainingIssues": [
+            "第 41 项非阻断：现有用例未在同一会话内实际命中重复 continuation token 的专门分支。",
+            "第 41 项非阻断：下载完整性校验失败且已有目标文件的组合未直测。",
+            "第 41 项非阻断：真实 MinIO 及 Linux/macOS 运行路径未验证。"
+        ],
+        "status": "step_41_minio_rust_retest_passed",
+        "currentStep": {
+            "id": "41-MINIO-RUST-RETEST",
+            "title": "MinIO bounded pagination and download Rust retest after moving Cargo target to E drive",
+            "risk": "high",
+            "status": "passed_after_independent_review",
+            "purpose": "Resolve the independent-review runtime verification gap for step 25 using the configured E:/huancun/codex/opspub/target cache.",
+            "result": ".agent-pipeline/db-step-41-minio-rust-retest-result.md",
+            "review": ".agent-pipeline/db-step-41-minio-rust-review-result.md",
+            "verdict": "第 41 项 MinIO Rust 定向复测通过独立验收，无阻断项。Windows 本机 14 项测试通过。",
+            "doNotAlterBusinessCode": true
+        },
+        "lastVerdict": "第 41 项 MinIO Rust 定向复测通过独立验收，无阻断项。Windows 本机 14 项测试通过。"
+    }
 }

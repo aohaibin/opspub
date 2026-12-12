@@ -36,25 +36,41 @@ import {
   Activity,
   ChevronsUpDown,
   Star,
+  Radio,
+  Network,
 } from "lucide-react";
 import { getErrorMessage } from "@/lib/api/client";
-import { databaseApi, type DatabaseColumnItem, type DatabaseConnection, type DatabaseQueryResult, type DatabaseTableItem, type MongoCollectionItem, type RedisKeyDetail, type RedisKeyPage, type RedisScanPosition } from "@/lib/api/database";
+import { databaseApi, type DatabaseColumnItem, type DatabaseConnection, type DatabaseQueryResult, type DatabaseTableItem, type RedisKeyDetail, type RedisKeyPage, type RedisScanPosition } from "@/lib/api/database";
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
 import DatabaseDriverPackages from "@/pages/database/DatabaseDriverPackages";
 import ConnectionDialog from "@/pages/database/ConnectionDialog";
+import MongoBrowser from "@/pages/database/MongoBrowser";
 import SearchBrowser from "@/pages/database/SearchBrowser";
-import { agentUnavailable, connectionIssue, engineOption, filterConnections, tlsLabel, type ConnectionFilter, type ConnectionIssue } from "@/pages/database/connection-model";
 import MinioBrowser from "@/pages/database/MinioBrowser";
+import { executeDatabaseSql } from "@/pages/database/database-sql-access";
+import { agentUnavailable, connectionEngineLabel, connectionIssue, connectionWorkspace, databaseMutationState, engineOption, filterConnections, hasDatabaseWorkspace, tlsLabel, type ConnectionFilter, type ConnectionIssue, type DatabaseWorkspace } from "@/pages/database/connection-model";
 import { modulePath } from "@/navigation/modules";
 import { resourceConnectionApi } from "@/lib/api/resource-connection";
 import { fileApi } from "@/lib/api/file";
 import { serverApi } from "@/lib/api/server";
 import { useWorkbenchRuntime } from "../context";
 
-export type DatabaseSubTab = "sql" | "redis" | "mongodb" | "search" | "minio";
+export type DatabaseSubTab = DatabaseWorkspace;
+
+const WORKSPACES = [
+  { key: "sql", label: "SQL 数据库", icon: Database },
+  { key: "redis", label: "Redis", icon: Key },
+  { key: "mongodb", label: "MongoDB", icon: Leaf },
+  { key: "search", label: "搜索引擎", icon: Search },
+  { key: "minio", label: "MinIO", icon: HardDrive },
+  { key: "messaging", label: "消息中间件", icon: Radio },
+  { key: "infrastructure", label: "基础设施", icon: Network },
+  { key: "unsupported", label: "其他资源", icon: Inbox },
+] as const satisfies ReadonlyArray<{ key: DatabaseSubTab; label: string; icon: typeof Database }>;
 
 interface DbConnectionItem {
   record: DatabaseConnection;
+  workspace: DatabaseSubTab;
   id: string;
   serverId: number;
   name: string;
@@ -73,6 +89,7 @@ interface DbConnectionItem {
 
 interface RedisConnectionItem {
   record: DatabaseConnection;
+  workspace: DatabaseSubTab;
   id: string;
   serverId: number;
   name: string;
@@ -100,7 +117,6 @@ interface DatabaseObjectGroup {
   items: DatabaseTableItem[];
 }
 
-type QueryRow = Record<string, string>;
 type ExportKind = "queryCsv" | "tableCsv" | "tableSql" | "databaseSql";
 
 function DatabaseError({ label, error, retry, retryLabel = "重试", edit, create }: {
@@ -154,10 +170,6 @@ function getSqlSuggestions(sql: string, caret: number, tableNames: string[]) {
     .filter((item) => item.toLowerCase().startsWith(prefix) && item.toLowerCase() !== prefix)
     .slice(0, 8);
   return { start, items, tableContext };
-}
-
-function displayEngineName(engine: string): string {
-  return engineOption(engine)?.label ?? engine;
 }
 
 const SQL_ENGINE_GROUP_ORDER = ["MySQL", "PostgreSQL", "Oracle", "SQLite", "Microsoft SQL Server", "MariaDB", "ClickHouse"];
@@ -242,12 +254,8 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const subTabRef = useRef(subTab);
 
   // 连接列表
-  const [sqlConnections, setSqlConnections] = useState<DbConnectionItem[]>([]);
-  const sqlConnectionsRef = useRef(sqlConnections);
-  const [redisConnections, setRedisConnections] = useState<RedisConnectionItem[]>([]);
-  const [mongoConnections, setMongoConnections] = useState<DbConnectionItem[]>([]);
-  const [searchConnections, setSearchConnections] = useState<DbConnectionItem[]>([]);
-  const [minioConnections, setMinioConnections] = useState<DbConnectionItem[]>([]);
+  const [connections, setConnections] = useState<ConnectionItem[]>([]);
+  const connectionsRef = useRef(connections);
   const [filterText, setFilterText] = useState("");
   const [listAttempt, setListAttempt] = useState(0);
   const [listLoading, setListLoading] = useState(true);
@@ -322,23 +330,29 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const tableTarget = useRef<{ table: DatabaseTableItem | null }>({ table: null });
   const exportRequests = useRef(new Map<ExportKind, symbol>());
 
-  useLayoutEffect(() => {
-    subTabRef.current = subTab;
-    sqlConnectionsRef.current = sqlConnections;
-  }, [sqlConnections, subTab]);
-
-  useLayoutEffect(() => {
-    const requests = exportRequests.current;
-    return () => requests.clear();
-  }, []);
-
   const [redisPage, setRedisPage] = useState<RedisKeyPage | null>(null);
   const [redisPattern, setRedisPattern] = useState("*");
   const [redisDetail, setRedisDetail] = useState<{ key: string; detail: RedisKeyDetail } | null>(null);
-  const [mongoCollections, setMongoCollections] = useState<MongoCollectionItem[]>([]);
-  const [mongoDocuments, setMongoDocuments] = useState<QueryRow[]>([]);
   const [browserError, setBrowserError] = useState<{ label: string; issue: ConnectionIssue; retry: () => void } | null>(null);
   const browserRequest = useRef(0);
+
+  const mounted = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    mounted.current = Symbol();
+    return () => {
+      mounted.current = null;
+      // 更换选择记录的引用，使旧回调在卸载和 StrictMode 重跑时都失效。
+      target.current = { ...target.current };
+      tableTarget.current = { ...tableTarget.current };
+      queryRequest.current += 1;
+      tableRequest.current += 1;
+      browserRequest.current += 1;
+      probeRequests.current.clear();
+      databaseRequests.current.clear();
+      objectRequests.current.clear();
+      exportRequests.current.clear();
+    };
+  }, []);
 
   const [connectionDialog, setConnectionDialog] = useState<{ preset: string; editing?: DatabaseConnection; defaultServerId?: number } | null>(null);
   const [detailConnection, setDetailConnection] = useState<DbConnectionItem | RedisConnectionItem | null>(null);
@@ -346,6 +360,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const mapConnection = (connection: DatabaseConnection, aliases = serverNames): DbConnectionItem | RedisConnectionItem => {
     const base = {
       record: connection,
+      workspace: connectionWorkspace(connection),
       id: String(connection.id),
       serverId: connection.serverId,
       name: connection.name,
@@ -357,7 +372,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       aiTier: connection.aiTier,
       createdAt: connection.createdAt,
     };
-    if (displayEngineName(connection.engine) === "Redis") {
+    if (base.workspace === "redis") {
       return {
         ...base,
         type: "Redis",
@@ -367,11 +382,29 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     }
     return {
       ...base,
-      type: displayEngineName(connection.engine),
+      type: connectionEngineLabel(connection.engine),
       user: connection.username,
       database: connection.namespace || connection.databaseName,
       prodDatabases: connection.prodDatabases,
     };
+  };
+
+  const replaceConnections = (items: ConnectionItem[]) => {
+    connectionsRef.current = items;
+    setConnections(items);
+  };
+
+  // 异步回调仍可能持有旧选择，发出 SQL IPC 前按连接 ID 重新检查当前列表和工作区。
+  const getSqlConnection = (id: string | null) => mounted.current && subTabRef.current === "sql"
+    ? connectionsRef.current.find((item) => item.id === id && item.workspace === "sql")
+    : undefined;
+
+  // 异步表单和确认框提交前用当前连接能力重新校验结构修改。
+  const canMutateSqlSchema = (connection: ConnectionItem) => {
+    const mutation = databaseMutationState(connection.record.capabilities);
+    if (mutation.executeWrite && mutation.schemaMutation) return true;
+    message.warning(mutation.message);
+    return false;
   };
 
   useEffect(() => {
@@ -388,15 +421,20 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   }));
 
   useEffect(() => {
+    const lifecycle = mounted.current;
+    if (lifecycle === null) return;
     let cancelled = false;
+    // 布局清理先于普通副作用清理，重新挂载也不能恢复旧分页。
+    const isCurrent = () => !cancelled && mounted.current === lifecycle;
     setListLoading(true);
     setListError("");
     const listConnections = async () => {
       const connections: DatabaseConnection[] = [];
       let cursor: number | null = null;
       do {
+        if (!isCurrent()) return connections;
         const page = await resourceConnectionApi.list({ cursor });
-        if (cancelled) return connections;
+        if (!isCurrent()) return connections;
         connections.push(...page.items);
         cursor = page.nextCursor;
       } while (cursor !== null);
@@ -405,24 +443,25 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     // 服务器别名暂时不可用时，仍保留所有连接的访问入口。
     void Promise.all([listConnections(), serverApi.list().catch(() => null)])
       .then(([connections, servers]) => {
-        if (cancelled) return;
+        if (!isCurrent()) return;
         const aliases = servers ? Object.fromEntries(servers.map((item) => [item.id, item.alias])) : serverNames;
         if (servers) {
           setServerNames(aliases);
           setAvailableServers(servers.map((item) => ({ id: item.id, alias: item.alias, hostname: item.hostname, port: item.port })));
         }
         const mapped = connections.map((connection) => mapConnection(connection, aliases));
-        setSqlConnections(mapped.filter((connection): connection is DbConnectionItem => connection.type !== "Redis" && connection.type !== "MongoDB" && connection.record.category !== "search" && connection.record.engine !== "minio"));
-        setRedisConnections(mapped.filter((connection): connection is RedisConnectionItem => connection.type === "Redis"));
-        setMongoConnections(mapped.filter((connection): connection is DbConnectionItem => connection.type === "MongoDB"));
-        setSearchConnections(mapped.filter((connection): connection is DbConnectionItem => connection.record.category === "search"));
-        setMinioConnections(mapped.filter((connection): connection is DbConnectionItem => connection.record.engine === "minio"));
+        replaceConnections(mapped);
+        const selectedId = target.current.connectionId;
+        if (selectedId && !mapped.some((item) => item.id === selectedId && item.workspace === subTabRef.current)) {
+          clearConnectionStatus(selectedId);
+          selectTarget(null);
+        }
       })
       .catch((error) => {
-          if (!cancelled) setListError(connectionIssue(error, "无法读取本地连接列表。请重试。")?.text ?? "");
+        if (isCurrent()) setListError(connectionIssue(error, "无法读取本地连接列表。请重试。")?.text ?? "");
       })
       .finally(() => {
-        if (!cancelled) setListLoading(false);
+        if (isCurrent()) setListLoading(false);
       });
     return () => { cancelled = true; };
   }, [listAttempt]);
@@ -440,16 +479,10 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     };
   }, []);
 
-  const activeConnections = useMemo(() => {
-    if (subTab === "redis") return redisConnections;
-    if (subTab === "mongodb") return mongoConnections;
-    if (subTab === "search") return searchConnections;
-    if (subTab === "minio") return minioConnections;
-    return sqlConnections;
-  }, [minioConnections, mongoConnections, redisConnections, searchConnections, sqlConnections, subTab]);
-
-  const canAccessSqlSchema = (connection: ConnectionItem | null | undefined) =>
-    subTabRef.current === "sql" && connection?.record.category === "sql";
+  const activeConnections = useMemo(
+    () => connections.filter((connection) => connection.workspace === subTab),
+    [connections, subTab],
+  );
 
   const treeSearch = filterText.trim().toLowerCase();
   const matchesTreeSearch = (...values: string[]) =>
@@ -462,13 +495,13 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     matchesTreeSearch(name) || (databaseObjects[`${connectionId}:${name}`] ?? []).some(matchesObject);
   const filteredConnections = filterConnections<ConnectionItem>(activeConnections.filter((connection) =>
     (serverFilter === "all" || String(connection.serverId) === serverFilter) &&
-    (matchesConnection(connection) || (databaseOptions[connection.id] ?? []).some((name) => matchesDatabase(connection.id, name))),
+    (matchesConnection(connection) || (subTab === "sql" && (databaseOptions[connection.id] ?? []).some((name) => matchesDatabase(connection.id, name)))),
   ), treeQuickFilter, treePreferences.favorites, treePreferences.recent);
 
-  const sqlConnectionGroups = (() => {
+  const connectionGroups = (() => {
     const groups = new Map<string, Array<DbConnectionItem | RedisConnectionItem>>();
     filteredConnections.forEach((connection) => {
-      const engine = displayEngineName(connection.type);
+      const engine = connectionEngineLabel(connection.type);
       groups.set(engine, [...(groups.get(engine) ?? []), connection]);
     });
     const entries = [...groups.entries()];
@@ -529,11 +562,12 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     setStructureLoading(false);
     setStructureTables([]);
     setStructureError(null);
+    setContextMenu(null);
+    setCreateTableOpen(false);
+    setColumnModalOpen(false);
     setSqlSuggestions([]);
     setRedisPage(null);
     setRedisDetail(null);
-    setMongoCollections([]);
-    setMongoDocuments([]);
     setBrowserError(null);
     browserRequest.current += 1;
   };
@@ -542,6 +576,10 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     if (engine === subTab) return;
     selectTarget(null);
     setFilterText("");
+    if (!hasDatabaseWorkspace(engine)) {
+      setHistoryOpen(false);
+      setSnippetsOpen(false);
+    }
     subTabRef.current = engine;
     setSubTab(engine);
   };
@@ -555,18 +593,20 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     exportRequests.current.set(kind, request);
     // 比较选择记录的身份，即使切走后又选回同一个库表，旧导出也应作废。
     return () => exportRequests.current.get(kind) === request
+      && Boolean(getSqlConnection(selection.connectionId))
       && target.current === selection
       && tableTarget.current === table
       && (!requiresCurrentQuery || queryRequest.current === query);
   };
 
   const selectConnection = (connection: ConnectionItem, loadObjects = true) => {
+    if (connection.workspace !== subTabRef.current || !connectionsRef.current.includes(connection)) return;
     rememberConnection(connection.id);
     if (target.current.connectionId !== connection.id) {
       selectTarget(connection.id, "database" in connection ? connection.database ?? "" : "");
     }
     setExpandedConnectionIds((current) => ({ ...current, [connection.id]: true }));
-    if (loadObjects && connection.type !== "MongoDB" && connection.type !== "Redis" && connection.record.category !== "search" && connection.record.engine !== "minio" && connection.record.capabilities?.listNamespaces !== false) {
+    if (loadObjects && connection.workspace === "sql") {
       void handleLoadSqlDatabases(connection.id, true);
     }
   };
@@ -588,9 +628,15 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     setDatabaseObjectLoading(withoutObjects);
   };
 
+  const canDiagnoseConnection = (connection: ConnectionItem) =>
+    hasDatabaseWorkspace(connection.workspace) && connection.record.capabilities?.testConnection !== false;
+
   const diagnoseConnection = async (connection: ConnectionItem) => {
-    const { id, record } = connection;
-    if (record.capabilities?.testConnection === false || probeRequests.current.has(id)) return false;
+    if (!mounted.current) return false;
+    const { id } = connection;
+    const current = connectionsRef.current.find((item) => item.id === id && item.workspace === subTabRef.current);
+    if (!current || !canDiagnoseConnection(current) || probeRequests.current.has(id)) return false;
+    const { record } = current;
     const request = Symbol();
     probeRequests.current.set(id, request);
     setDiagnosis((current) => ({ ...current, [id]: { status: "running" } }));
@@ -622,9 +668,11 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     selectFirst = false,
     force = false,
   ) => {
+    const connection = getSqlConnection(connectionId);
+    if (!connection || connection.record.capabilities?.listNamespaces === false) return;
     const selection = target.current;
     const selectDefault = (names: string[]) => {
-      if (!selectFirst || selection.connectionId !== connectionId || target.current !== selection || !names.length) return;
+      if (!getSqlConnection(connectionId) || !selectFirst || selection.connectionId !== connectionId || target.current !== selection || !names.length) return;
       const name = names.includes(selection.databaseName) ? selection.databaseName : names[0];
       selectTarget(connectionId, name);
       setExpandedDatabaseKeys((current) => ({ ...current, [`${connectionId}:${name}`]: true }));
@@ -657,8 +705,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleLoadDatabaseObjects = async (connectionId: string, databaseName: string, force = false) => {
-    const connection = sqlConnectionsRef.current.find((item) => item.id === connectionId);
-    if (!canAccessSqlSchema(connection)) return false;
+    if (!getSqlConnection(connectionId)) return false;
 
     const key = `${connectionId}:${databaseName}`;
     if (objectRequests.current.has(key)) return false;
@@ -687,15 +734,20 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleCreateTable = async () => {
-    if (!selectedConnectionId || !selectedDb) return;
+    const selection = target.current;
+    const connection = getSqlConnection(selectedConnectionId);
+    if (!selectedConnectionId || !selectedDb || !connection || !canMutateSqlSchema(connection)) return;
     try {
       const values = await createTableForm.validateFields();
+      const currentConnection = getSqlConnection(selectedConnectionId);
+      if (target.current !== selection || !currentConnection || !canMutateSqlSchema(currentConnection)) return;
       const tableName = String(values.name).trim();
       const columns = String(values.columns).trim();
       if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(tableName)) {
         throw new Error("表名只能包含字母、数字、下划线或 $，且不能以数字开头");
       }
       await databaseApi.query(Number(selectedConnectionId), `CREATE TABLE ${tableName} (${columns});`, selectedDb);
+      if (target.current !== selection || !getSqlConnection(selectedConnectionId)) return;
       message.success(`表 ${tableName} 已创建`);
       setCreateTableOpen(false);
       createTableForm.resetFields();
@@ -713,6 +765,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleRunSqlFile = async (connectionId: string, databaseName: string) => {
+    if (!getSqlConnection(connectionId)) return;
     const selection = target.current;
     const request = queryRequest.current;
     try {
@@ -723,9 +776,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
         filters: [{ name: "SQL 文件", extensions: ["sql", "txt"] }],
       });
       const path = Array.isArray(selected) ? selected[0] : selected;
-      if (!path) return;
+      if (!path || target.current !== selection || queryRequest.current !== request || !getSqlConnection(connectionId)) return;
       const sql = await fileApi.readText(path);
-      if (target.current !== selection || queryRequest.current !== request) return;
+      if (target.current !== selection || queryRequest.current !== request || !getSqlConnection(connectionId)) return;
       if (!sql.trim()) {
         message.warning("SQL 文件为空");
         return;
@@ -741,8 +794,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleDumpDatabaseSql = async (connectionId: string, databaseName: string) => {
-    const connection = activeConnections.find((item) => item.id === connectionId);
-    if (!canAccessSqlSchema(connection)) return;
+    if (!getSqlConnection(connectionId)) return;
     if (target.current.connectionId !== connectionId || target.current.databaseName !== databaseName) return;
     const isCurrent = beginExport("databaseSql");
     setSchemaExportError("");
@@ -783,11 +835,12 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const handleDbContextAction = async (action: string) => {
     const current = contextMenu;
     setContextMenu(null);
-    if (!current) return;
+    if (!mounted.current || !current) return;
     const connectionId = current.connection.id;
     if (current.kind === "connection") {
       if (action === "reconnect" || action === "test") {
-        if (await diagnoseConnection(current.connection) && action === "reconnect" && current.connection.record.capabilities?.listNamespaces !== false) {
+        const selection = target.current;
+        if (await diagnoseConnection(current.connection) && action === "reconnect" && target.current === selection) {
           await handleLoadSqlDatabases(connectionId, true, true);
         }
       } else if (action === "edit") {
@@ -806,7 +859,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     }
 
     const databaseName = current.databaseName;
-    if (!databaseName) return;
+    if (!databaseName || !getSqlConnection(connectionId)) return;
     if (action === "search") {
       clearTable();
       const engine = current.connection.type.toLowerCase();
@@ -820,9 +873,19 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       updateCurrentTabSql(`-- 在数据库 ${databaseName} 中查询\n${searchSql}`);
       message.info("已将数据库搜索语句放入 SQL 编辑器");
     } else if (action === "createTable") {
+      const mutation = databaseMutationState(current.connection.record.capabilities);
+      if (!mutation.executeWrite || !mutation.schemaMutation) {
+        message.warning(mutation.message);
+        return;
+      }
       createTableForm.resetFields();
       setCreateTableOpen(true);
     } else if (action === "runSql") {
+      const mutation = databaseMutationState(current.connection.record.capabilities);
+      if (!mutation.executeWrite) {
+        message.warning(mutation.message);
+        return;
+      }
       await handleRunSqlFile(connectionId, databaseName);
     } else if (action === "dumpSql") {
       await handleDumpDatabaseSql(connectionId, databaseName);
@@ -840,10 +903,16 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     } else if (action === "refresh") {
       if (await handleLoadDatabaseObjects(connectionId, databaseName, true)) message.success("数据库对象已刷新");
     } else if (action === "delete") {
+      const mutation = databaseMutationState(current.connection.record.capabilities);
+      if (!mutation.executeWrite || !mutation.schemaMutation) {
+        message.warning(mutation.message);
+        return;
+      }
       if (current.connection.type === "SQLite") {
         message.warning("SQLite 不支持删除数据库节点，请直接管理数据库文件");
         return;
       }
+      const selection = target.current;
       Modal.confirm({
         title: `删除数据库“${databaseName}”？`,
         content: "该操作会执行 DROP DATABASE，数据库中的表和数据将永久删除。",
@@ -851,8 +920,11 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
         okButtonProps: { danger: true },
         cancelText: "取消",
         onOk: async () => {
+          const currentConnection = getSqlConnection(connectionId);
+          if (target.current !== selection || !currentConnection || !canMutateSqlSchema(currentConnection)) return;
           try {
             await databaseApi.query(Number(connectionId), `DROP DATABASE ${databaseName};`, databaseName);
+            if (!mounted.current) return;
             setDatabaseOptions((current) => ({ ...current, [connectionId]: (current[connectionId] ?? []).filter((item) => item !== databaseName) }));
             if (target.current.connectionId === connectionId && target.current.databaseName === databaseName) {
               selectTarget(connectionId);
@@ -867,8 +939,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleSelectTable = async (connectionId: string, databaseName: string, table: DatabaseTableItem) => {
-    const connection = sqlConnections.find((item) => item.id === connectionId);
-    if (!connection || table.tableType.toLowerCase().includes("view") === false && table.tableType.toLowerCase() !== "table" && table.tableType.toLowerCase() !== "base table") {
+    if (!getSqlConnection(connectionId) || table.tableType.toLowerCase().includes("view") === false && table.tableType.toLowerCase() !== "table" && table.tableType.toLowerCase() !== "base table") {
       return;
     }
     selectTarget(connectionId, databaseName);
@@ -895,9 +966,14 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleAddColumn = async () => {
-    if (!selectedConnectionId || !selectedDb || !selectedTable) return;
+    const selection = target.current;
+    const table = tableTarget.current;
+    const connection = getSqlConnection(selectedConnectionId);
+    if (!selectedConnectionId || !selectedDb || !selectedTable || !connection || !canMutateSqlSchema(connection)) return;
     try {
       const values = await columnForm.validateFields();
+      const currentConnection = getSqlConnection(selectedConnectionId);
+      if (target.current !== selection || tableTarget.current !== table || !currentConnection || !canMutateSqlSchema(currentConnection)) return;
       await databaseApi.addColumn({
         connectionId: Number(selectedConnectionId),
         databaseName: selectedDb,
@@ -907,6 +983,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
         nullable: values.nullable !== false,
         defaultValue: values.defaultValue?.trim() || undefined,
       });
+      if (target.current !== selection || tableTarget.current !== table || !getSqlConnection(selectedConnectionId)) return;
       message.success("字段已创建");
       setColumnModalOpen(false);
       columnForm.resetFields();
@@ -918,11 +995,14 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleDropColumn = (column: DatabaseColumnItem) => {
-    if (!selectedConnectionId || !selectedDb || !selectedTable) return;
+    const connection = getSqlConnection(selectedConnectionId);
+    if (!selectedConnectionId || !selectedDb || !selectedTable || !connection || !canMutateSqlSchema(connection)) return;
     if (column.primaryKey) {
       message.warning("主键字段不能直接删除，请先调整表约束");
       return;
     }
+    const selection = target.current;
+    const table = tableTarget.current;
     Modal.confirm({
       title: `删除字段“${column.name}”？`,
       content: "删除字段会直接修改远端表结构，请确认已备份数据。",
@@ -930,8 +1010,11 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       okButtonProps: { danger: true },
       cancelText: "取消",
       onOk: async () => {
+        const currentConnection = getSqlConnection(selectedConnectionId);
+        if (target.current !== selection || tableTarget.current !== table || !currentConnection || !canMutateSqlSchema(currentConnection)) return;
         try {
           await databaseApi.dropColumn(Number(selectedConnectionId), selectedDb, selectedTable.name, column.name);
+          if (target.current !== selection || tableTarget.current !== table || !getSqlConnection(selectedConnectionId)) return;
           message.success("字段已删除");
           await refreshSelectedTable();
         } catch (error) {
@@ -944,7 +1027,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const handleExportTableCsv = async () => {
     const { connectionId, databaseName } = target.current;
     const { table } = tableTarget.current;
-    if (!connectionId || !databaseName || !table) return;
+    if (!connectionId || !databaseName || !table || !getSqlConnection(connectionId)) return;
     const isCurrent = beginExport("tableCsv");
     try {
       const result = await databaseApi.query(Number(connectionId), `SELECT * FROM ${table.name};`, databaseName);
@@ -969,7 +1052,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const handleExportTableSql = async () => {
     const { connectionId, databaseName } = target.current;
     const { table } = tableTarget.current;
-    if (!connectionId || !databaseName || !table) return;
+    if (!connectionId || !databaseName || !table || !getSqlConnection(connectionId)) return;
     const isCurrent = beginExport("tableSql");
     try {
       const ddl = await databaseApi.tableDdl(Number(connectionId), databaseName, table.name);
@@ -988,6 +1071,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const toggleDatabaseNode = (connection: DbConnectionItem, databaseName: string) => {
+    if (!getSqlConnection(connection.id)) return;
     const key = `${connection.id}:${databaseName}`;
     const nextExpanded = !expandedDatabaseKeys[key];
     setExpandedDatabaseKeys((current) => ({ ...current, [key]: nextExpanded }));
@@ -1109,11 +1193,23 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const runSql = async (connectionId: string, databaseName: string, sql: string) => {
+    const connection = getSqlConnection(connectionId);
+    if (!connection) {
+      message.warning("请先选择有效的数据库连接");
+      return;
+    }
     clearQueryResult();
     const request = queryRequest.current;
     setExecuting(true);
     try {
-      const result = await databaseApi.query(Number(connectionId), sql, databaseName);
+      const execution = await executeDatabaseSql(
+        connection.record.capabilities,
+        sql,
+        () => databaseApi.query(Number(connectionId), sql, databaseName),
+        (reason) => message.warning(reason),
+      );
+      if (!execution.executed) return;
+      const result = execution.value;
       if (request === queryRequest.current) setQueryResult(result);
     } catch (error) {
       if (request === queryRequest.current) setQueryError(objectIssue(connectionId, error, "SQL 执行失败。请检查语句和执行权限。"));
@@ -1129,7 +1225,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       message.warning("⚠️ 请输入或由 AI 生成要执行的 SQL 语句");
       return;
     }
-    if (!selectedConnection) {
+    if (!selectedConnection || !getSqlConnection(selectedConnection.id)) {
       message.warning("请先在左侧连接树选择数据库连接");
       return;
     }
@@ -1151,7 +1247,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       message.warning("⚠️ 请输入要分析解释的 SQL 语句");
       return;
     }
-    if (!selectedConnection || selectedConnection.type === "Redis" || selectedConnection.type === "MongoDB") {
+    if (!selectedConnection || !getSqlConnection(selectedConnection.id)) {
       message.warning("请先选择 SQL 数据库连接");
       return;
     }
@@ -1177,23 +1273,17 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleSavedConnection = (connection: DatabaseConnection) => {
+    if (!mounted.current) return;
     const mapped = mapConnection(connection);
-    const replaceOrAppend = <T extends { id: string },>(items: T[], item: T) =>
-      items.some(({ id }) => id === item.id) ? items.map((entry) => entry.id === item.id ? item : entry) : [...items, item];
-    const category: DatabaseSubTab = "dbIndex" in mapped ? "redis" : mapped.type === "MongoDB" ? "mongodb" : mapped.record.category === "search" ? "search" : mapped.record.engine === "minio" ? "minio" : "sql";
-    if ("dbIndex" in mapped) setRedisConnections((items) => replaceOrAppend(items, mapped));
-    else if (mapped.type === "MongoDB") setMongoConnections((items) => replaceOrAppend(items, mapped));
-    else if (mapped.record.category === "search") setSearchConnections((items) => replaceOrAppend(items, mapped));
-    else if (mapped.record.engine === "minio") setMinioConnections((items) => replaceOrAppend(items, mapped));
-    else {
-      const nextSqlConnections = replaceOrAppend(sqlConnectionsRef.current, mapped);
-      sqlConnectionsRef.current = nextSqlConnections;
-      setSqlConnections(nextSqlConnections);
-    }
+    const items = connectionsRef.current;
+    replaceConnections(items.some(({ id }) => id === mapped.id)
+      ? items.map((item) => item.id === mapped.id ? mapped : item)
+      : [...items, mapped]);
+    const workspace = mapped.workspace;
 
     if (serverFilter !== "all" && serverFilter !== String(mapped.serverId)) setServerFilter("all");
-    subTabRef.current = category;
-    setSubTab(category);
+    subTabRef.current = workspace;
+    setSubTab(workspace);
     setTreeQuickFilter("all");
     setFilterText("");
     setExpandedEngineGroups((current) => ({ ...current, [mapped.type]: true }));
@@ -1201,12 +1291,13 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     selectTarget(mapped.id, "database" in mapped ? mapped.database ?? "" : "", true);
     rememberConnection(mapped.id);
     setExpandedConnectionIds((current) => ({ ...current, [mapped.id]: true }));
-    if (category === "sql" && connection.capabilities?.listNamespaces !== false) void handleLoadSqlDatabases(mapped.id, true, true);
+    if (workspace === "sql") void handleLoadSqlDatabases(mapped.id, true, true);
     setConnectionDialog(null);
     message.success("连接已保存");
   };
 
   const handleDeleteConnection = (connection: DbConnectionItem | RedisConnectionItem) => {
+    const selection = target.current;
     Modal.confirm({
       title: "删除数据库连接？",
       content: `将删除连接“${connection.name}”，系统凭据也会一并移除。`,
@@ -1214,18 +1305,16 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       okButtonProps: { danger: true },
       cancelText: "取消",
       onOk: async () => {
+        if (!mounted.current || target.current !== selection || !connectionsRef.current.includes(connection)) return;
         try {
           await resourceConnectionApi.remove(Number(connection.id));
+          if (!mounted.current) return;
           clearConnectionStatus(connection.id);
           setTreePreferences(({ favorites, recent }) => ({
             favorites: favorites.filter((id) => id !== connection.id),
             recent: recent.filter((id) => id !== connection.id),
           }));
-          setSqlConnections((items) => items.filter((item) => item.id !== connection.id));
-          setRedisConnections((items) => items.filter((item) => item.id !== connection.id));
-          setMongoConnections((items) => items.filter((item) => item.id !== connection.id));
-          setSearchConnections((items) => items.filter((item) => item.id !== connection.id));
-          setMinioConnections((items) => items.filter((item) => item.id !== connection.id));
+          replaceConnections(connectionsRef.current.filter((item) => item.id !== connection.id));
           if (target.current.connectionId === connection.id) selectTarget(null);
           message.success("数据库连接已删除");
         } catch (error) {
@@ -1240,14 +1329,14 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     const selection = target.current;
     if (!await diagnoseConnection(selectedConnection) || target.current !== selection) return;
     if (selectedConnection.type === "Redis") await handleLoadRedisKeys();
-    else if (selectedConnection.type === "MongoDB") await handleLoadMongoCollections();
   };
 
   const loadBrowserData = async (
     label: string,
     load: (apply: (update: () => void) => void) => Promise<void>,
   ) => {
-    if (!selectedConnection) return;
+    if (!mounted.current || !selectedConnection || target.current.connectionId !== selectedConnection.id) return;
+    const selection = target.current;
     const request = ++browserRequest.current;
     const apply = (update: () => void) => {
       if (browserRequest.current === request) update();
@@ -1258,7 +1347,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       await load(apply);
     } catch (error) {
       const issue = objectIssue(selectedConnection.id, error, "对象读取失败。请重试加载。");
-      if (issue) apply(() => setBrowserError({ label, issue, retry: () => void loadBrowserData(label, load) }));
+      if (issue) apply(() => setBrowserError({ label, issue, retry: () => {
+        if (target.current === selection) void loadBrowserData(label, load);
+      } }));
     } finally {
       apply(() => setExecuting(false));
     }
@@ -1289,35 +1380,6 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     });
   };
 
-  const handleLoadMongoCollections = async () => {
-    if (!selectedConnection || selectedConnection.type !== "MongoDB") return;
-    await loadBrowserData("无法加载 MongoDB 集合", async (apply) => {
-      const collections = await databaseApi.mongoCollections(Number(selectedConnection.id));
-      apply(() => {
-        setMongoCollections(collections);
-        setMongoDocuments([]);
-      });
-    });
-  };
-
-  const handleReadMongoCollection = async (collection: string) => {
-    if (!selectedConnection || selectedConnection.type !== "MongoDB") return;
-    setMongoDocuments([]);
-    await loadBrowserData("无法读取 MongoDB 集合文档", async (apply) => {
-      const raw = await databaseApi.mongoQuery(Number(selectedConnection.id), collection);
-      const parsed: unknown = JSON.parse(raw || "[]");
-      if (!Array.isArray(parsed)) throw new Error("MongoDB 返回的数据格式无效");
-      const rows = parsed.map((document) => {
-        if (!document || typeof document !== "object") return { value: String(document) };
-        return Object.fromEntries(Object.entries(document).map(([key, value]) => [
-          key,
-          typeof value === "string" ? value : JSON.stringify(value),
-        ]));
-      });
-      apply(() => setMongoDocuments(rows));
-    });
-  };
-
   // 查询结果按服务端返回的列名动态生成，避免把结果强行映射成演示用户表。
   const resultColumns = queryResult?.columns.map((column, index) => ({
     title: column,
@@ -1326,7 +1388,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   }));
 
   const handleExportCsv = async () => {
-    if (!queryResult?.columns.length || exporting) return;
+    if (!queryResult?.columns.length || exporting || !getSqlConnection(target.current.connectionId)) return;
     const { columns, rows } = queryResult;
     const isCurrent = beginExport("queryCsv");
     const csv = [
@@ -1352,7 +1414,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleCopyJson = async () => {
-    if (!queryResult?.rows.length) return;
+    if (!queryResult?.rows.length || !getSqlConnection(target.current.connectionId)) return;
     try {
       const { columns, rows } = queryResult;
       // 重名列无法映射到 JSON 对象，保留有序列与值以免丢失数据。
@@ -1367,7 +1429,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const handleShowStructure = async () => {
-    if (!selectedConnection || !canAccessSqlSchema(selectedConnection)) {
+    if (!selectedConnection || !getSqlConnection(selectedConnection.id)) {
       message.warning("请先选择 SQL 数据库连接");
       return;
     }
@@ -1406,19 +1468,24 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     })
     : [];
   const selectedDatabaseKey = `${selectedConnectionId}:${selectedDb}`;
+  const selectedMutation = databaseMutationState(selectedConnection?.record.capabilities);
+  const contextMutation = contextMenu?.kind === "database"
+    ? databaseMutationState(contextMenu.connection.record.capabilities)
+    : undefined;
   const connectionListState = listLoading
     ? <div role="status" className="p-2 text-xs text-[var(--text-secondary)]">正在加载已保存连接…</div>
     : listError && <DatabaseError label="无法加载已保存连接" error={listError} retry={() => setListAttempt((count) => count + 1)} />;
-  const engineOptions = [
-    { key: "sql", label: "SQL 数据库", icon: Database, connections: sqlConnections },
-    { key: "redis", label: "Redis", icon: Key, connections: redisConnections },
-    { key: "mongodb", label: "MongoDB", icon: Leaf, connections: mongoConnections },
-    { key: "search", label: "搜索引擎", icon: Search, connections: searchConnections },
-    { key: "minio", label: "MinIO", icon: HardDrive, connections: minioConnections },
-  ] as const;
-  const treeEngines = sqlConnectionGroups.map(({ engine }) => engine);
-  const selectedDiagnosis = selectedConnection ? diagnosis[selectedConnection.id] : undefined;
-  const selectedAgentUnavailable = selectedConnection?.record.connectionMode === "agent"
+  const workspace = WORKSPACES.find(({ key }) => key === subTab) ?? WORKSPACES[0];
+  const workspaceIsDatabase = hasDatabaseWorkspace(subTab);
+  const visibleWorkspaces = WORKSPACES.filter(({ key }) => key !== "unsupported" || subTab === key
+    || connections.some((connection) => connection.workspace === key));
+  const workspaceConnections = connections.filter((connection) => serverFilter === "all" || String(connection.serverId) === serverFilter);
+  const treeEngines = subTab === "sql" || !workspaceIsDatabase
+    ? connectionGroups.map(({ engine }) => engine)
+    : filteredConnections.length ? [workspace.label] : [];
+  const selectedCanUseSql = selectedConnection?.workspace === "sql";
+  const selectedDiagnosis = workspaceIsDatabase && selectedConnection ? diagnosis[selectedConnection.id] : undefined;
+  const selectedAgentUnavailable = workspaceIsDatabase && selectedConnection?.record.connectionMode === "agent"
     && selectedConnection.record.capabilities?.testConnection === false ? agentUnavailable : null;
   const editSelectedConnection = selectedConnection ? () => handleEditDbConnection(selectedConnection) : undefined;
   const createSupportedConnection = selectedConnection ? () => setConnectionDialog({
@@ -1433,8 +1500,10 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const redisCanScan = redisCanRead && selectedConnection?.record.capabilities?.listObjects !== false;
   const redisCanInspect = redisCanRead && selectedConnection?.record.capabilities?.inspectObject !== false;
 
-  const diagnosticLabel = (id: string) => {
-    const result = diagnosis[id];
+  const diagnosticLabel = (connection: ConnectionItem) => {
+    if (!hasDatabaseWorkspace(connection.workspace)) return "当前版本不支持连接操作";
+    if (!canDiagnoseConnection(connection)) return "诊断未启用";
+    const result = diagnosis[connection.id];
     if (result?.status === "running") return "诊断中";
     if (result?.status === "error") return "诊断失败";
     if (result?.status === "ok") return result.latencyMs == null ? "连接可用" : `${result.latencyMs} ms`;
@@ -1449,21 +1518,23 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   };
 
   const diagnosisButton = (connection: ConnectionItem) => (
-    <Button size="small" type="text" title={`连接诊断 · ${diagnosticLabel(connection.id)}`} aria-label={`诊断 ${connection.name}`}
-      disabled={connection.record.capabilities?.testConnection === false}
+    <Button size="small" type="text" title={`连接诊断 · ${diagnosticLabel(connection)}`} aria-label={`诊断 ${connection.name}`}
+      disabled={!canDiagnoseConnection(connection)}
       loading={diagnosis[connection.id]?.status === "running"}
       icon={<Activity size={13} className={diagnosis[connection.id]?.status === "error" ? "text-[var(--danger)]" : ""} />}
       onClick={() => { selectConnection(connection, false); void diagnoseConnection(connection); }} />
   );
 
-  const treeTools = (preset: string) => (
+  const treeTools = (preset?: string) => (
     <>
       <div className="flex shrink-0 items-center gap-1">
-        <Button block size="small" disabled={listLoading} icon={<Plus size={14} />} onClick={() => handleOpenDbModal(preset)}>新建连接</Button>
-        <Button size="small" title="诊断当前连接" aria-label="诊断当前连接" icon={<Activity size={14} />}
-          loading={selectedDiagnosis?.status === "running"}
-          disabled={!selectedConnection || selectedConnection.record.capabilities?.testConnection === false}
-          onClick={() => { if (selectedConnection) void diagnoseConnection(selectedConnection); }} />
+        {preset && <>
+          <Button block size="small" disabled={listLoading} icon={<Plus size={14} />} onClick={() => handleOpenDbModal(preset)}>新建连接</Button>
+          <Button size="small" title="诊断当前连接" aria-label="诊断当前连接" icon={<Activity size={14} />}
+            loading={selectedDiagnosis?.status === "running"}
+            disabled={!selectedConnection || !canDiagnoseConnection(selectedConnection)}
+            onClick={() => { if (selectedConnection) void diagnoseConnection(selectedConnection); }} />
+        </>}
         <Button size="small" title="折叠或展开全部分组" aria-label="折叠或展开全部分组" icon={<ChevronsUpDown size={14} />}
           disabled={!treeEngines.length || Boolean(treeSearch)} onClick={() => setExpandedEngineGroups((current) => {
             const expand = treeEngines.every((engine) => current[engine] === false);
@@ -1481,41 +1552,53 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     </>
   );
 
-  const simpleConnectionTree = (engine: "Redis" | "MongoDB" | "搜索引擎" | "MinIO", Icon: typeof Key, preset: string = engine) => {
-    const expanded = Boolean(treeSearch || expandedEngineGroups[engine] !== false);
+  const simpleConnectionTree = (label: string, Icon: typeof Key, preset?: string) => {
+    const groups = preset ? [{ engine: label, connections: filteredConnections }] : connectionGroups;
     return (
-      <aside aria-label={`${engine} 连接树`} className="glass-card flex min-h-0 flex-col space-y-2 rounded-lg border border-[var(--border)] p-3">
+      <aside aria-label={`${label} 连接树`} className="glass-card flex min-h-0 flex-col space-y-2 rounded-lg border border-[var(--border)] p-3">
         {treeTools(preset)}
         <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
           {connectionListState || (filteredConnections.length === 0 ? (
             <div role="status" className="p-4 text-center text-xs text-[var(--text-secondary)]">没有匹配的连接</div>
-          ) : (
-            <>
-              <Button block size="small" aria-expanded={expanded} icon={<ChevronRight size={13} className={expanded ? "rotate-90" : ""} />}
-                onClick={() => setExpandedEngineGroups((current) => ({ ...current, [engine]: !expanded }))}>
-                {engine} · {filteredConnections.length}
-              </Button>
-              {expanded && filteredConnections.map((connection) => (
-                <div key={connection.id} className="flex min-w-0 items-center gap-0.5 rounded-md border border-[var(--border)] px-1 py-1">
-                  <button type="button" aria-pressed={selectedConnectionId === connection.id}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-1 text-left text-xs aria-pressed:bg-[var(--nav-active-bg)]"
-                    onClick={() => selectConnection(connection)}>
-                    <Icon size={13} className="shrink-0" /><span className="truncate" title={connection.name}>{connection.name}</span>
-                  </button>
-                  {favoriteButton(connection)}
-                  {diagnosisButton(connection)}
-                  <Dropdown trigger={["click"]} menu={{
-                    items: [{ key: "detail", label: "查看详情" }, { key: "edit", label: "编辑连接" }, { key: "delete", label: "删除连接", danger: true }],
-                    onClick: ({ key }) => {
-                      if (key === "detail") setDetailConnection(connection);
-                      else if (key === "edit") handleEditDbConnection(connection);
-                      else handleDeleteConnection(connection);
-                    },
-                  }}><Button type="text" size="small" title="连接操作" aria-label={`${connection.name} 操作`} icon={<Settings2 size={13} />} /></Dropdown>
-                </div>
-              ))}
-            </>
-          ))}
+          ) : groups.map(({ engine, connections: items }) => {
+            const expanded = Boolean(treeSearch || expandedEngineGroups[engine] !== false);
+            return (
+              <React.Fragment key={engine}>
+                <Button block size="small" aria-expanded={expanded} icon={<ChevronRight size={13} className={expanded ? "rotate-90" : ""} />}
+                  onClick={() => setExpandedEngineGroups((current) => ({ ...current, [engine]: !expanded }))}>
+                  {engine} · {items.length}
+                </Button>
+                {expanded && items.map((connection) => (
+                  <div key={connection.id} className="flex min-w-0 items-center gap-0.5 rounded-md border border-[var(--border)] px-1 py-1">
+                    <button type="button" aria-pressed={selectedConnectionId === connection.id}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-1 text-left text-xs aria-pressed:bg-[var(--nav-active-bg)]"
+                      onClick={() => selectConnection(connection)}>
+                      <Icon size={13} className="shrink-0" /><span className="truncate" title={connection.name}>{connection.name}</span>
+                    </button>
+                    {favoriteButton(connection)}
+                    {preset && diagnosisButton(connection)}
+                    {preset ? (
+                      <Dropdown trigger={["click"]} menu={{
+                        items: [
+                          { key: "detail", label: "查看详情" },
+                          { key: "edit", label: "编辑连接" },
+                          { key: "delete", label: "删除连接", danger: true },
+                        ],
+                        onClick: ({ key }) => {
+                          if (key === "detail") setDetailConnection(connection);
+                          else if (key === "edit") handleEditDbConnection(connection);
+                          else if (key === "delete") handleDeleteConnection(connection);
+                        },
+                      }}><Button type="text" size="small" title="连接操作" aria-label={`${connection.name} 操作`} icon={<Settings2 size={13} />} /></Dropdown>
+                    ) : (
+                      <Button type="text" size="small" title="查看详情" aria-label={`查看详情 ${connection.name}`}
+                        icon={<Eye size={13} />} onClick={() => setDetailConnection(connection)} />
+                    )}
+                  </div>
+                ))}
+              </React.Fragment>
+            );
+          }))}
         </div>
       </aside>
     );
@@ -1525,9 +1608,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
     <div className="h-full min-h-0 flex flex-col gap-2.5 overflow-hidden select-none">
       {!hostScoped && (
         <WorkspaceSidebarSlot>
-          <nav aria-label="数据库引擎" className="space-y-1 border-t border-[var(--border)] px-2 pt-2">
-            <h3 className="px-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">数据库引擎</h3>
-            {engineOptions.map(({ key, label, icon: Icon, connections }) => (
+          <nav aria-label="资源类别" className="space-y-1 border-t border-[var(--border)] px-2 pt-2">
+            <h3 className="px-1.5 text-[11px] font-semibold text-[var(--text-secondary)]">资源类别</h3>
+            {visibleWorkspaces.map(({ key, label, icon: Icon }) => (
               <button
                 key={key}
                 type="button"
@@ -1537,69 +1620,22 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
               >
                 <Icon size={14} aria-hidden />
                 {label}
-                <span className="ml-auto tabular-nums">{connections.filter((item) => serverFilter === "all" || String(item.serverId) === serverFilter).length}</span>
+                <span className="ml-auto tabular-nums">{workspaceConnections.filter((item) => item.workspace === key).length}</span>
               </button>
             ))}
           </nav>
         </WorkspaceSidebarSlot>
       )}
-      {/* 顶部横条工具栏 (截图 1) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-slate-800">
-        <div className="flex items-center space-x-2">
-          {/* 子标签按钮组 */}
-          <div className="flex items-center space-x-1 p-0.5 rounded-lg bg-surface-950 border border-slate-800 text-xs">
-            <button
-              type="button"
-              aria-pressed={subTab === "sql"}
-              onClick={() => selectEngine("sql")}
-              className={`px-3 py-1 rounded font-medium flex items-center space-x-1.5 transition cursor-pointer ${
-                subTab === "sql" ? "bg-surface-800 text-white" : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <Database className={`w-3.5 h-3.5 ${subTab === "sql" ? "text-teal-400" : ""}`} />
-              <span>SQL 数据库</span>
+      <div className="flex shrink-0 flex-wrap items-start justify-between gap-2">
+        <nav aria-label="切换资源类别" className="flex min-w-0 flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-surface-950 p-0.5 text-xs">
+          {visibleWorkspaces.map(({ key, label, icon: Icon }) => (
+            <button key={key} type="button" aria-pressed={subTab === key} onClick={() => selectEngine(key)}
+              className="flex items-center gap-1.5 rounded px-2 py-1 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--nav-active-bg)] aria-pressed:text-[var(--nav-active-text)]">
+              <Icon size={14} aria-hidden />
+              <span>{label}</span>
             </button>
-            <button
-              type="button"
-              aria-pressed={subTab === "redis"}
-              onClick={() => selectEngine("redis")}
-              className={`px-3 py-1 rounded font-medium flex items-center space-x-1.5 transition cursor-pointer ${
-                subTab === "redis" ? "bg-surface-800 text-white" : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <Key className={`w-3.5 h-3.5 ${subTab === "redis" ? "text-teal-400" : ""}`} />
-              <span>Redis</span>
-            </button>
-            <button
-              type="button"
-              aria-pressed={subTab === "mongodb"}
-              onClick={() => selectEngine("mongodb")}
-              className={`px-3 py-1 rounded font-medium flex items-center space-x-1.5 transition cursor-pointer ${
-                subTab === "mongodb" ? "bg-surface-800 text-white" : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <Leaf className={`w-3.5 h-3.5 ${subTab === "mongodb" ? "text-teal-400" : ""}`} />
-              <span>MongoDB</span>
-            </button>
-            <button
-              type="button"
-              aria-pressed={subTab === "search"}
-              onClick={() => selectEngine("search")}
-              className={`px-3 py-1 rounded font-medium flex items-center space-x-1.5 transition cursor-pointer ${
-                subTab === "search" ? "bg-surface-800 text-white" : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <Search className={`w-3.5 h-3.5 ${subTab === "search" ? "text-teal-400" : ""}`} />
-              <span>搜索引擎</span>
-            </button>
-            <button type="button" aria-pressed={subTab === "minio"} onClick={() => selectEngine("minio")}
-              className={`px-3 py-1 rounded font-medium flex items-center space-x-1.5 transition cursor-pointer ${subTab === "minio" ? "bg-surface-800 text-white" : "text-slate-400 hover:text-white"}`}>
-              <HardDrive className={`w-3.5 h-3.5 ${subTab === "minio" ? "text-teal-400" : ""}`} />
-              <span>MinIO</span>
-            </button>
-          </div>
-
-        </div>
+          ))}
+        </nav>
 
         {/* 右侧服务器筛选 */}
         <div className="flex items-center space-x-2 text-xs">
@@ -1615,7 +1651,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
             className="rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none cursor-pointer"
           >
             <option value="all">全部服务器</option>
-            {sqlConnections.some((connection) => connection.serverId === 0) && <option value="0">本机</option>}
+            {connections.some((connection) => connection.serverId === 0) && <option value="0">本机</option>}
             {Object.entries(serverNames).map(([id, alias]) => (
               <option key={id} value={id}>{alias}{availableServers.find((item) => String(item.id) === id) ? ` (${availableServers.find((item) => String(item.id) === id)?.hostname})` : ""}</option>
             ))}
@@ -1633,22 +1669,29 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
               <div className="min-w-0 leading-tight">
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span className={`font-medium truncate ${selectedConnection.type === "Redis" ? "text-rose-400" : selectedConnection.type === "MongoDB" ? "text-emerald-400" : "text-teal-400"}`} title={selectedConnection.name}>
-                    {selectedConnection.name || `${displayEngineName(selectedConnection.type)} @ ${selectedConnection.server}`}
+                    {selectedConnection.name || `${connectionEngineLabel(selectedConnection.type)} @ ${selectedConnection.server}`}
                   </span>
                   <span className="shrink-0 rounded border border-slate-700 bg-surface-950/70 px-1 py-0.5 font-mono text-[9px] text-slate-500">
-                    {displayEngineName(selectedConnection.type)}
+                    {connectionEngineLabel(selectedConnection.type)}
                   </span>
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500" title={`${selectedConnection.server} · ${selectedConnectionEndpoint}`}>
                   {selectedConnection.server} · {selectedConnectionEndpoint}
                 </div>
               </div>
-              <span className="text-slate-500 mx-1">/</span>
-              <span className="text-slate-200 font-medium truncate">
-                {"dbIndex" in selectedConnection ? `DB${selectedConnection.dbIndex}` : selectedConnection.type === "MongoDB" ? (selectedConnection.database || "admin") : (selectedDb || "未选库")}
-              </span>
-              {canAccessSqlSchema(selectedConnection) && (
+              {workspaceIsDatabase && <>
+                <span className="text-slate-500 mx-1">/</span>
+                <span className="text-slate-200 font-medium truncate">
+                  {"dbIndex" in selectedConnection ? `DB${selectedConnection.dbIndex}` : selectedConnection.type === "MongoDB" ? (selectedConnection.database || "admin") : (selectedDb || "未选库")}
+                </span>
+              </>}
+              {selectedCanUseSql && (
                 <div className="flex items-center gap-2 ml-1">
+                  {selectedMutation.status === "unsupported" && (
+                    <span role="status" className="text-[11px] text-amber-400" title={selectedMutation.message}>
+                      只读 · 不支持写入/DDL
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleShowStructure()}
@@ -1677,25 +1720,24 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
           )}
         </div>
 
-        {/* 历史与片段按钮 */}
-        <div className="flex items-center space-x-1.5 text-xs shrink-0">
-          <button
-            type="button"
-            onClick={() => setHistoryOpen(true)}
-            className="px-2.5 py-1 rounded-lg bg-surface-900 hover:bg-surface-800 text-slate-300 hover:text-white border border-slate-800 flex items-center space-x-1.5 transition cursor-pointer"
-          >
-            <History className="w-3.5 h-3.5" />
-            <span>历史</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSnippetsOpen(true)}
-            className="px-2.5 py-1 rounded-lg bg-surface-900 hover:bg-surface-800 text-slate-300 hover:text-white border border-slate-800 flex items-center space-x-1.5 transition cursor-pointer"
-          >
-            <Code2 className="w-3.5 h-3.5" />
-            <span>片段</span>
-          </button>
-        </div>
+        {workspaceIsDatabase && <div className="flex items-center space-x-1.5 text-xs shrink-0">
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+              className="px-2.5 py-1 rounded-lg bg-surface-900 hover:bg-surface-800 text-slate-300 hover:text-white border border-slate-800 flex items-center space-x-1.5 transition cursor-pointer"
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>历史</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSnippetsOpen(true)}
+              className="px-2.5 py-1 rounded-lg bg-surface-900 hover:bg-surface-800 text-slate-300 hover:text-white border border-slate-800 flex items-center space-x-1.5 transition cursor-pointer"
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              <span>片段</span>
+            </button>
+        </div>}
       </div>
 
       {/* 视图 1: SQL 数据库 (截图 1) */}
@@ -1719,7 +1761,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
             ) : (
               /* 连接树列表 */
               <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar pr-1 space-y-2 text-xs">
-                {sqlConnectionGroups.map(({ engine, connections }) => {
+                {connectionGroups.map(({ engine, connections }) => {
                   const isEngineExpanded = Boolean(treeSearch || (expandedEngineGroups[engine] ?? true));
                   const engineStyle = SQL_ENGINE_GROUP_STYLES[engine] ?? {
                     icon: "text-slate-400",
@@ -1779,7 +1821,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                       </button>
                       {conn.type === "SQLite" ? <div className="w-5 h-5 rounded-md border border-sky-400/50 bg-sky-500/10 text-sky-300 flex items-center justify-center text-[10px] font-bold shrink-0">S</div> : <Database className={`w-4 h-4 shrink-0 ${engineStyle.icon}`} />}
                       <button type="button" aria-pressed={isSelected} className="min-w-0 flex-1 text-left" onClick={() => selectConnection(conn)}>
-                        <span className={`block truncate text-xs font-semibold ${isSelected ? "text-[var(--nav-active-text)]" : "text-[var(--text-primary)]"}`} title={conn.name}>{conn.name || `${displayEngineName(conn.type)} @ ${conn.server}`}</span>
+                        <span className={`block truncate text-xs font-semibold ${isSelected ? "text-[var(--nav-active-text)]" : "text-[var(--text-primary)]"}`} title={conn.name}>{conn.name || `${connectionEngineLabel(conn.type)} @ ${conn.server}`}</span>
                       </button>
                       <div className="flex shrink-0 items-center gap-1.5">
                         {conn.sshTunnel && <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-300">SSH</span>}
@@ -2068,12 +2110,12 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                       <span className="font-medium truncate">{selectedTable.name}</span>
                       <span className="text-[10px] text-slate-500">{selectedDb}</span>
                     </div>
-                    <div className="mt-0.5 text-[10px] text-slate-500">{tableColumns.length} 个字段 · {displayEngineName(selectedConnection.type)}</div>
+                    <div className="mt-0.5 text-[10px] text-slate-500">{tableColumns.length} 个字段 · {connectionEngineLabel(selectedConnection.type)}</div>
                   </div>
                   <Button size="small" onClick={clearTable}>返回表列表</Button>
                   <Button size="small" icon={<Table2 className="w-3 h-3" />} onClick={() => void refreshSelectedTable()}>查看结构</Button>
                   <Button size="small" icon={<RefreshCw className="w-3 h-3" />} loading={tableColumnsLoading} onClick={() => void refreshSelectedTable()}>刷新</Button>
-                  <Button size="small" icon={<Plus className="w-3 h-3" />} onClick={() => { columnForm.resetFields(); setColumnModalOpen(true); }}>新建字段</Button>
+                  <Button size="small" icon={<Plus className="w-3 h-3" />} disabled={!selectedMutation.executeWrite || !selectedMutation.schemaMutation} title={selectedMutation.message} onClick={() => { columnForm.resetFields(); setColumnModalOpen(true); }}>新建字段</Button>
                   <Button size="small" icon={<Download className="w-3 h-3" />} onClick={() => void handleExportTableCsv()}>导出 CSV</Button>
                   <Button size="small" icon={<Download className="w-3 h-3" />} onClick={() => void handleExportTableSql()}>导出 SQL</Button>
                 </div>
@@ -2092,7 +2134,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                         { title: "类型", dataIndex: "dataType", key: "dataType", render: (value: string) => <span className="font-mono text-slate-300">{value}</span> },
                         { title: "可空", dataIndex: "nullable", key: "nullable", render: (value: boolean) => <span className={value ? "text-emerald-400" : "text-rose-300"}>{value ? "是" : "否"}</span> },
                         { title: "默认值", dataIndex: "defaultValue", key: "defaultValue", render: (value: string | null) => <span className="font-mono text-slate-400">{value || "-"}</span> },
-                        { title: "操作", key: "action", width: 72, render: (_: unknown, column) => <Button type="link" danger size="small" disabled={column.primaryKey} onClick={() => handleDropColumn(column)}>删除</Button> },
+                        { title: "操作", key: "action", width: 72, render: (_: unknown, column) => <Button type="link" danger size="small" disabled={column.primaryKey || !selectedMutation.executeWrite || !selectedMutation.schemaMutation} title={selectedMutation.status === "unsupported" ? selectedMutation.message : undefined} onClick={() => handleDropColumn(column)}>删除</Button> },
                       ]}
                     />
                   )}
@@ -2209,7 +2251,9 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                       size="small"
                       columns={resultColumns}
                       dataSource={queryResult.rows}
-                      pagination={false}
+                      pagination={selectedConnection?.record.engine === "tidb"
+                        ? { pageSize: 50, showSizeChanger: false, hideOnSinglePage: true }
+                        : false}
                       scroll={{ x: "max-content" }}
                       locale={{ emptyText: "查询未返回记录" }}
                       className="ops-table text-xs"
@@ -2232,7 +2276,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       {/* 视图 2: Redis (截图 4: media_1790640343145.png) */}
       {subTab === "redis" && (
         <div className="flex-1 min-h-0 grid grid-cols-[minmax(230px,27%)_minmax(0,1fr)] gap-3 overflow-hidden">
-          {simpleConnectionTree("Redis", Key)}
+          {simpleConnectionTree("Redis", Key, "redis")}
           <div className="glass-card rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden">
             <div className="px-3 py-2 border-b border-slate-800 bg-surface-900/80 flex flex-wrap items-center gap-2 text-xs">
               <span className="text-slate-300 mr-auto">Redis 浏览器</span>
@@ -2313,27 +2357,17 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       {/* 视图 3: MongoDB */}
       {subTab === "mongodb" && (
         <div className="flex-1 min-h-0 grid grid-cols-[minmax(230px,27%)_minmax(0,1fr)] gap-3 overflow-hidden">
-          {simpleConnectionTree("MongoDB", Leaf)}
+          {simpleConnectionTree("MongoDB", Leaf, "mongodb")}
           <div className="glass-card rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col min-h-0 overflow-hidden">
             <div className="px-3 py-2 border-b border-slate-800 bg-surface-900/80 flex items-center gap-2 text-xs">
               <span className="text-slate-300 mr-auto">MongoDB 浏览器</span>
+              <span className="text-[var(--text-secondary)]">只读</span>
               <Button size="small" loading={selectedDiagnosis?.status === "running"} disabled={!selectedConnection || selectedConnection.record.capabilities?.testConnection === false} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
-              <Button size="small" loading={executing} disabled={!selectedConnection || selectedConnection.record.capabilities?.listObjects === false} onClick={() => void handleLoadMongoCollections()}>刷新集合</Button>
             </div>
-            {browserIssue}
-            {!selectedConnection ? (
-              <div className="flex-1 flex items-center justify-center text-center text-xs text-slate-500"><Inbox className="w-8 h-8 mr-2" />请先选择 MongoDB 连接</div>
+            {selectedConnection?.workspace === "mongodb" ? (
+              <MongoBrowser key={`${selectedConnection.id}:${selectedConnection.record.updatedAt}`} connection={selectedConnection.record} />
             ) : (
-              <div className="flex-1 min-h-0 grid grid-cols-3 divide-x divide-slate-800">
-                <div className="overflow-y-auto custom-scrollbar p-2 space-y-1">
-                  {mongoCollections.length === 0 ? <div className="p-4 text-center text-xs text-slate-500">暂无集合，点击“刷新集合”加载</div> : mongoCollections.map((item) => (
-                    <button key={item.name} type="button" onClick={() => void handleReadMongoCollection(item.name)} className="w-full text-left px-2 py-1.5 rounded hover:bg-surface-800 text-xs text-slate-300 font-mono truncate">{item.name}</button>
-                  ))}
-                </div>
-                <div className="col-span-2 overflow-auto p-2">
-                  <Table rowKey={(_, index) => `${index}`} size="small" pagination={false} dataSource={mongoDocuments} columns={Object.keys(mongoDocuments[0] ?? {}).map((column) => ({ title: column, dataIndex: column, key: column }))} className="ops-table text-xs" />
-                </div>
-              </div>
+              <div className="flex-1 flex items-center justify-center text-center text-xs text-slate-500"><Inbox className="w-8 h-8 mr-2" />请先选择 MongoDB 连接</div>
             )}
           </div>
         </div>
@@ -2348,7 +2382,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
               <span className="text-[var(--text-secondary)]">只读</span>
               <Button size="small" loading={selectedDiagnosis?.status === "running"} disabled={!selectedConnection || selectedConnection.record.capabilities?.testConnection === false} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
             </div>
-            {selectedConnection?.record.category === "search" ? (
+            {selectedConnection?.workspace === "search" ? (
               <SearchBrowser key={`${selectedConnection.id}:${selectedConnection.record.updatedAt}`} connection={selectedConnection.record} />
             ) : (
               <div className="flex-1 flex items-center justify-center text-center text-xs text-slate-500"><Inbox className="w-8 h-8 mr-2" />请先选择 Elasticsearch / OpenSearch 连接</div>
@@ -2365,7 +2399,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
               <span className="mr-auto">MinIO 对象存储</span>
               <Button size="small" loading={selectedDiagnosis?.status === "running"} disabled={!selectedConnection || selectedConnection.record.capabilities?.testConnection === false} onClick={() => void handleProbeSelectedConnection()}>测试连接</Button>
             </div>
-            {selectedConnection?.record.engine === "minio" ? (
+            {selectedConnection?.workspace === "minio" ? (
               <MinioBrowser key={`${selectedConnection.id}:${selectedConnection.record.updatedAt}`} connection={selectedConnection.record} />
             ) : (
               <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[var(--text-secondary)]"><Inbox size={20} />请选择 MinIO 连接</div>
@@ -2374,25 +2408,47 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
         </div>
       )}
 
+      {!workspaceIsDatabase && (
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(230px,27%)_minmax(0,1fr)] gap-3 overflow-hidden">
+          {simpleConnectionTree(workspace.label, workspace.icon)}
+          <section className="glass-card flex min-h-0 flex-col overflow-auto rounded-lg border border-[var(--border)]"
+            aria-label={workspace.label}>
+            {selectedConnection ? (
+              <p className="p-4 text-xs text-[var(--text-secondary)]">
+                {subTab === "unsupported"
+                  ? "无法识别此连接的引擎，当前仅可查看已保存的配置。"
+                  : "当前版本尚未启用此引擎的连接测试、资源浏览、写入和导出。"}
+              </p>
+            ) : (
+              <div className="flex flex-1 items-center justify-center gap-2 p-4 text-xs text-[var(--text-secondary)]">
+                <Inbox size={20} aria-hidden />请选择已保存的连接
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
       {/* 底部全局状态栏固定在工作台底部 */}
       <div className="px-3 py-1.5 rounded-lg bg-surface-950/80 border border-slate-800 flex items-center justify-between text-[11px] text-slate-400 shrink-0">
         <div className="flex items-center space-x-3 font-mono min-w-0">
           <span className="flex items-center space-x-1.5 text-slate-300 truncate">
             <span className={`w-1.5 h-1.5 rounded-full ${selectedDiagnosis?.status === "ok" ? "bg-emerald-400" : "bg-slate-600"}`} />
-            <span className="truncate" title={selectedConnection?.name}>{selectedConnection ? selectedConnection.name || `${displayEngineName(selectedConnection.type)} @ ${selectedConnection.server}` : "未选择数据库连接"}</span>
+            <span className="truncate" title={selectedConnection?.name}>{selectedConnection ? selectedConnection.name || `${connectionEngineLabel(selectedConnection.type)} @ ${selectedConnection.server}` : "未选择连接"}</span>
           </span>
           {selectedConnection && <>
             <span>·</span>
-            <span role="status">{diagnosticLabel(selectedConnection.id)}</span>
+            <span role="status">{diagnosticLabel(selectedConnection)}</span>
             <span className="text-slate-400">{selectedConnection.type.toLowerCase()}</span>
-            <span className="text-teal-400 bg-teal-500/10 px-1.5 py-0.5 rounded border border-teal-500/20 font-sans">支持 写操作记审计</span>
+            {selectedCanUseSql && <span className={`px-1.5 py-0.5 rounded border font-sans ${selectedMutation.status === "allowed" ? "text-teal-400 bg-teal-500/10 border-teal-500/20" : "text-amber-400 bg-amber-500/10 border-amber-500/20"}`} title={selectedMutation.message}>
+              {selectedMutation.status === "allowed" ? "支持写操作 · 受策略与审批控制" : "只读 · 写入/DDL 不支持"}
+            </span>}
             {selectedConnection.sshTunnel && <span className="text-slate-500 font-sans">SSH 隧道</span>}
           </>}
         </div>
-        <div className="flex items-center space-x-2 text-slate-400 font-sans shrink-0">
+        {workspaceIsDatabase && <div className="flex items-center space-x-2 text-slate-400 font-sans shrink-0">
           <span>自动提交</span>
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-        </div>
+        </div>}
       </div>
 
       {contextMenu && (
@@ -2419,15 +2475,15 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
             <>
               <button type="button" onClick={() => void handleDbContextAction("search")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800"><Search className="h-3.5 w-3.5 text-slate-400" />在此库中查询...</button>
               <div className="my-1 border-t border-slate-800/80" />
-              <button type="button" onClick={() => void handleDbContextAction("createTable")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800"><Plus className="h-3.5 w-3.5 text-blue-400" />新建表</button>
-              <button type="button" onClick={() => void handleDbContextAction("runSql")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800"><FileCode className="h-3.5 w-3.5 text-emerald-400" />运行 SQL 文件...</button>
+              <button type="button" disabled={!contextMutation?.executeWrite || !contextMutation.schemaMutation} title={contextMutation?.message} onClick={() => void handleDbContextAction("createTable")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800 disabled:cursor-not-allowed disabled:opacity-45"><Plus className="h-3.5 w-3.5 text-blue-400" />新建表</button>
+              <button type="button" disabled={contextMutation?.executeWrite === false} title={contextMutation?.message} onClick={() => void handleDbContextAction("runSql")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800 disabled:cursor-not-allowed disabled:opacity-45"><FileCode className="h-3.5 w-3.5 text-emerald-400" />运行 SQL 文件...</button>
               <button type="button" onClick={() => void handleDbContextAction("dumpSql")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800"><Download className="h-3.5 w-3.5 text-amber-400" />导出 SQL 文件...</button>
               <button type="button" onClick={() => void handleDbContextAction("tableList")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800"><List className="h-3.5 w-3.5 text-purple-400" />打开表清单</button>
               <div className="my-1 border-t border-slate-800/80" />
               <button type="button" onClick={() => void handleDbContextAction("copy")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800"><Copy className="h-3.5 w-3.5 text-slate-400" />复制数据库名</button>
               <button type="button" onClick={() => void handleDbContextAction("refresh")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-800"><RefreshCw className="h-3.5 w-3.5 text-teal-400" />刷新</button>
               <div className="my-1 border-t border-slate-800/80" />
-              <button type="button" onClick={() => void handleDbContextAction("delete")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 hover:bg-rose-500/10"><Trash2 className="h-3.5 w-3.5" />删除数据库</button>
+              <button type="button" disabled={!contextMutation?.executeWrite || !contextMutation.schemaMutation} title={contextMutation?.message} onClick={() => void handleDbContextAction("delete")} className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 hover:bg-rose-500/10 disabled:cursor-not-allowed disabled:opacity-45"><Trash2 className="h-3.5 w-3.5" />删除数据库</button>
             </>
           )}
         </div>
@@ -2435,7 +2491,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
       <Modal
         open={Boolean(detailConnection)}
-        title="数据库连接详情"
+        title="连接详情"
         footer={null}
         onCancel={() => setDetailConnection(null)}
         width={480}
@@ -2443,7 +2499,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
         {detailConnection && <div className="space-y-3 py-2 text-xs">
           {[
             ["连接名称", detailConnection.name],
-            ["数据库类型", displayEngineName(detailConnection.type)],
+            ["引擎类型", connectionEngineLabel(detailConnection.type)],
             ["归属服务器", detailConnection.server],
             [detailConnection.type === "SQLite" ? "数据库文件" : "主机地址", detailConnection.type === "SQLite" ? detailConnection.host : `${detailConnection.host}:${detailConnection.port}`],
             ["SSH 隧道", detailConnection.sshTunnel ? "已启用" : "未启用"],
@@ -2453,17 +2509,17 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
           ].map(([label, value]) => <div key={label} className="grid grid-cols-[96px_1fr] gap-3 border-b border-slate-800 pb-2">
             <span className="text-slate-500">{label}</span><span className="text-slate-200 break-all">{value}</span>
           </div>)}
-          <div className="flex justify-end pt-1">
+          {hasDatabaseWorkspace(detailConnection.workspace) && <div className="flex justify-end pt-1">
             <Button size="small" onClick={() => {
-              if (detailConnection) handleEditDbConnection(detailConnection);
+              handleEditDbConnection(detailConnection);
               setDetailConnection(null);
             }}>编辑连接</Button>
-          </div>
+          </div>}
         </div>}
       </Modal>
 
       <Modal
-        open={canAccessSqlSchema(selectedConnection) && structureOpen}
+        open={selectedCanUseSql && structureOpen}
         title={`数据库结构${selectedDb ? ` · ${selectedDb}` : ""}`}
         footer={null}
         onCancel={() => setStructureOpen(false)}
@@ -2497,9 +2553,10 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
       {/* 查询历史 */}
       <Modal
-        open={createTableOpen}
+        open={selectedCanUseSql && createTableOpen}
         title={`新建表${selectedDb ? ` · ${selectedDb}` : ""}`}
         okText="创建表"
+        okButtonProps={{ disabled: !selectedMutation.executeWrite || !selectedMutation.schemaMutation, title: selectedMutation.message }}
         cancelText="取消"
         onCancel={() => setCreateTableOpen(false)}
         onOk={() => void handleCreateTable()}
@@ -2518,9 +2575,10 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       </Modal>
 
       <Modal
-        open={columnModalOpen}
+        open={selectedCanUseSql && columnModalOpen}
         title={`新建字段${selectedTable ? ` · ${selectedTable.name}` : ""}`}
         okText="创建字段"
+        okButtonProps={{ disabled: !selectedMutation.executeWrite || !selectedMutation.schemaMutation, title: selectedMutation.message }}
         cancelText="取消"
         onCancel={() => setColumnModalOpen(false)}
         onOk={() => void handleAddColumn()}
@@ -2544,7 +2602,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
       </Modal>
 
       <Modal
-        open={historyOpen}
+        open={workspaceIsDatabase && historyOpen}
         title="SQL 执行历史"
         footer={null}
         onCancel={() => setHistoryOpen(false)}
@@ -2569,7 +2627,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
       {/* 常用 SQL 片段 */}
       <Modal
-        open={snippetsOpen}
+        open={workspaceIsDatabase && snippetsOpen}
         title="SQL 常用片段"
         footer={null}
         onCancel={() => setSnippetsOpen(false)}

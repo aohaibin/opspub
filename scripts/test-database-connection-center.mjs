@@ -4,12 +4,16 @@ import { afterEach, test } from "node:test";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { databaseApi } from "../src/lib/api/database.ts";
 import { resourceConnectionApi } from "../src/lib/api/resource-connection.ts";
+import { classifyDatabaseSql, executeDatabaseSql } from "../src/pages/database/database-sql-access.ts";
 import {
   CONNECTION_ENGINES,
   connectionDefaults,
+  connectionEngineLabel,
+  connectionWorkspace,
   connectionEditFields,
   connectionInput,
   connectionIssue,
+  databaseMutationState,
   engineOption,
   filterConnections,
   matchesSavedTarget,
@@ -39,10 +43,11 @@ function editForm(saved, fields) {
 
 test("all existing engines have a category and the correct connection defaults", () => {
   assert.deepEqual(Object.fromEntries(CONNECTION_ENGINES.map(({ value, port }) => [value, port])), {
-    mysql: 3306, mariadb: 3306, postgresql: 5432, sqlite: 0, oracle: 1521,
-    elasticsearch: 9200, opensearch: 9200, minio: 9000,
+    mysql: 3306, mariadb: 3306, tidb: 4000, postgresql: 5432, sqlite: 0, oracle: 1521,
     sqlserver: 1433, clickhouse: 8123, redis: 6379, mongodb: 27017,
+    elasticsearch: 9200, opensearch: 9200, minio: 9000,
   });
+  assert.equal(connectionDefaults("TiDB", 12).engine, "tidb");
   assert.equal(connectionDefaults("mssql", 12).engine, "sqlserver");
   assert.equal(connectionDefaults("Redis", 12).category, "key-value");
   assert.equal(connectionDefaults("MongoDB", 12).category, "document");
@@ -51,6 +56,186 @@ test("all existing engines have a category and the correct connection defaults",
   assert.equal(connectionDefaults("SQLite", 12).serverId, 0);
 });
 
+test("read-only capability matrix blocks TiDB mutations without changing MySQL approval flow", () => {
+  const tidb = databaseMutationState({ executeWrite: false, schemaMutation: false });
+  assert.deepEqual(tidb, {
+    executeWrite: false,
+    schemaMutation: false,
+    status: "unsupported",
+    message: "当前连接为只读，不支持写入、DDL、结构修改或数据库删除。需要审批的变更请使用具备写权限的连接。",
+  });
+  assert.equal(databaseMutationState({ executeWrite: true, schemaMutation: true }).status, "allowed");
+  assert.equal(databaseMutationState({ executeWrite: false, schemaMutation: true }).status, "unsupported");
+  assert.equal(databaseMutationState({ executeWrite: true, schemaMutation: false }).status, "unsupported");
+  assert.equal(databaseMutationState(undefined).status, "allowed");
+});
+
+test("TiDB SQL access denies writes and unknown syntax before IPC while SELECT and MySQL reach IPC", async () => {
+  const tidbCapabilities = { executeRead: true, executeWrite: false, schemaMutation: false };
+  const invoked = [];
+  const blocked = [];
+  mockIPC((command, args) => {
+    invoked.push({ command, args });
+    return { columns: ["value"], rows: [["1"]], affectedRows: 0, timeMs: 1 };
+  });
+  const run = (capabilities, sql) => executeDatabaseSql(
+    capabilities,
+    sql,
+    () => databaseApi.query(31, sql, "fixture"),
+    (reason) => blocked.push({ sql, reason }),
+  );
+
+  for (const sql of [
+    "INSERT INTO fixture_table VALUES (1)",
+    "UPDATE fixture_table SET value = 1",
+    "DELETE FROM fixture_table",
+    "CREATE TABLE fixture_table (id INT)",
+    "ALTER TABLE fixture_table ADD COLUMN value INT",
+    "SELECT 1; DELETE FROM fixture_table",
+    "PRAGMA user_version",
+    "SELECT FROM",
+  ]) {
+    const result = await run(tidbCapabilities, sql);
+    assert.deepEqual(result, { executed: false }, sql);
+  }
+  assert.equal(invoked.length, 0);
+  assert.equal(blocked.length, 8);
+  assert.match(blocked.find(({ sql }) => sql.startsWith("INSERT"))?.reason ?? "", /不支持执行写入/);
+  assert.match(blocked.find(({ sql }) => sql.startsWith("CREATE"))?.reason ?? "", /不支持执行 DDL/);
+  assert.equal(blocked.at(-1).reason.includes("无法确认"), true);
+
+  assert.equal(classifyDatabaseSql("SELECT 'DELETE FROM fixture_table' AS value;"), "read");
+  assert.equal(classifyDatabaseSql("WITH sample AS (SELECT 1) SELECT * FROM sample"), "read");
+  assert.equal(classifyDatabaseSql("SHOW TABLES"), "read");
+  assert.equal((await run(tidbCapabilities, "SELECT 1")).executed, true);
+  assert.deepEqual(invoked.map(({ command }) => command), ["execute_database_query"]);
+
+  const mysqlResult = await run({ executeRead: true, executeWrite: true, schemaMutation: true }, "UPDATE fixture_table SET value = 1");
+  assert.equal(mysqlResult.executed, true);
+  assert.equal(invoked.length, 2);
+  assert.equal(blocked.length, 8);
+});
+
+test("TiDB SQL gate fails closed on malformed syntax and preserves valid read forms", async () => {
+  const tidbCapabilities = { executeRead: true, executeWrite: false, schemaMutation: false };
+  let ipcCount = 0;
+  mockIPC((command, args) => {
+    ipcCount += 1;
+    assert.equal(command, "execute_database_query");
+    assert.equal(args.request.connectionId, 31);
+    return { columns: ["value"], rows: [["1"]], affectedRows: 0, timeMs: 1 };
+  });
+
+  const samples = [
+    { sql: "SELECT 1 FROM", classification: "unknown", ipc: 0 },
+    { sql: "SELECT , 1", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1 WHERE ()", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1 WHERE 1 = FROM fixture_table", classification: "unknown", ipc: 0 },
+    { sql: "SELECT (1 + )", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1 WHERE (value = )", classification: "unknown", ipc: 0 },
+    { sql: "SELECT COUNT(,) FROM fixture_table", classification: "unknown", ipc: 0 },
+    { sql: "SELECT COALESCE(value, ) FROM fixture_table", classification: "unknown", ipc: 0 },
+    { sql: "WITH c AS (SELECT 1)", classification: "unknown", ipc: 0 },
+    { sql: "WITH c AS () SELECT 1", classification: "unknown", ipc: 0 },
+    { sql: "WITH c AS (SELECT , 1) SELECT 1", classification: "unknown", ipc: 0 },
+    { sql: "WITH c AS (SELECT 1 FROM) SELECT 1", classification: "unknown", ipc: 0 },
+    { sql: "WITH c(value,) AS (SELECT 1) SELECT value FROM c", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1 UNION ALL SELECT , 2", classification: "unknown", ipc: 0 },
+    { sql: "EXPLAIN SELECT v FROM", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1\0 OR 1 = 1", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 'hidden\0nul' AS marker", classification: "unknown", ipc: 0 },
+    { sql: "SHOW WAT", classification: "unknown", ipc: 0 },
+    { sql: "SHOW TABLES garbage", classification: "unknown", ipc: 0 },
+    { sql: "SHOW TABLES WHERE ()", classification: "unknown", ipc: 0 },
+    { sql: "SHOW CREATE TABLE fixture_table garbage", classification: "unknown", ipc: 0 },
+    { sql: "SHOW TABLES LIKE 'fixture%' garbage", classification: "unknown", ipc: 0 },
+    { sql: "SHOW WARNINGS LIMIT 1 2", classification: "unknown", ipc: 0 },
+    { sql: "DESCRIBE fixture_table value garbage", classification: "unknown", ipc: 0 },
+    { sql: "DESCRIBE FROM", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1--2; SELECT 3", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1; SELECT 3", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1 /* unterminated", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1 FROM 'fixture_table'", classification: "unknown", ipc: 0 },
+    { sql: "SELECT 1 WHERE = 1", classification: "unknown", ipc: 0 },
+    { sql: "EXPLAIN SELECT 1", classification: "read", ipc: 1 },
+    { sql: "SELECT COUNT(*) FROM fixture_table", classification: "read", ipc: 1 },
+    { sql: "SELECT fixture_table.*, (value * 2) FROM fixture_table WHERE (value >= 1 AND value != -2)", classification: "read", ipc: 1 },
+    { sql: "SELECT COALESCE(value, 0) FROM fixture_table WHERE value <=> NULL", classification: "read", ipc: 1 },
+    { sql: "SELECT (1 + -2), NOW(), COUNT(DISTINCT value) FROM fixture_table", classification: "read", ipc: 1 },
+    { sql: "SELECT 1 WHERE -1 < 0", classification: "read", ipc: 1 },
+    { sql: "SELECT 1 WHERE +1 > 0", classification: "read", ipc: 1 },
+    { sql: "SELECT SUBSTRING('abc' FROM 2)", classification: "read", ipc: 1 },
+    { sql: "EXPLAIN SELECT SUBSTRING('abc' FROM 2)", classification: "read", ipc: 1 },
+    { sql: "SELECT TRIM(BOTH 'x' FROM 'xabcx')", classification: "read", ipc: 1 },
+    { sql: "SELECT COUNT(*) FROM 合成表", classification: "read", ipc: 1 },
+    { sql: "SELECT 1 UNION ALL SELECT DISTINCT 2", classification: "read", ipc: 1 },
+    { sql: "SHOW CREATE TABLE fixture_table", classification: "read", ipc: 1 },
+    { sql: "SHOW TABLES", classification: "read", ipc: 1 },
+    { sql: "SHOW FULL COLUMNS FROM `fixture`.`fixture_table` LIKE 'value%'", classification: "read", ipc: 1 },
+    { sql: "SHOW SESSION VARIABLES WHERE Variable_name = 'sql_mode'", classification: "read", ipc: 1 },
+    { sql: "SHOW WARNINGS LIMIT 1, 2", classification: "read", ipc: 1 },
+    { sql: "DESCRIBE `fixture`.`fixture_table` value", classification: "read", ipc: 1 },
+    { sql: "DESCRIBE `from`", classification: "read", ipc: 1 },
+    { sql: "WITH sample AS (SELECT 1) SELECT * FROM sample", classification: "read", ipc: 1 },
+    { sql: "WITH sample(value) AS (SELECT 1), nested AS (WITH c AS (SELECT 2) SELECT * FROM c) SELECT * FROM sample", classification: "read", ipc: 1 },
+    { sql: "SELECT 'FROM; -- /*' AS marker", classification: "read", ipc: 1 },
+    { sql: "SELECT 1 /* ; */", classification: "read", ipc: 1 },
+    { sql: "SELECT 1 -- trailing comment\n", classification: "read", ipc: 1 },
+    { sql: "SELECT 1; -- terminal comment", classification: "read", ipc: 1 },
+  ];
+
+  let totalIpc = 0;
+  for (const sample of samples) {
+    const before = ipcCount;
+    const classification = classifyDatabaseSql(sample.sql);
+    const result = await executeDatabaseSql(
+      tidbCapabilities,
+      sample.sql,
+      () => databaseApi.query(31, sample.sql, "fixture"),
+      () => {},
+    );
+    const ipcDelta = ipcCount - before;
+    console.info(`[sql-gate] ${JSON.stringify({ sql: sample.sql, classification, ipc: ipcDelta })}`);
+    assert.equal(classification, sample.classification, sample.sql);
+    assert.equal(ipcDelta, sample.ipc, sample.sql);
+    assert.equal(result.executed, sample.ipc === 1, sample.sql);
+    totalIpc += ipcDelta;
+  }
+  assert.equal(ipcCount, totalIpc);
+});
+
+test("saved middleware is classified by protocol before legacy category or capability metadata", () => {
+  const middleware = {
+    Kafka: "messaging", RabbitMQ: "messaging", MQTT: "messaging", NATS: "messaging",
+    Consul: "infrastructure", ZooKeeper: "infrastructure",
+  };
+  for (const [label, workspace] of Object.entries(middleware)) {
+    const engine = " " + label.toUpperCase() + " ";
+    for (const category of [undefined, null, "sql", "search", "message-queue", "infrastructure"]) {
+      assert.equal(connectionWorkspace({ engine, category, capabilities: { listNamespaces: true, export: true } }), workspace);
+    }
+    assert.equal(connectionEngineLabel(engine), label);
+    assert.equal(engineOption(engine), undefined);
+  }
+});
+
+test("mixed saved resources keep existing database workspaces and isolate unknown engines", () => {
+  const connections = [
+    [{ engine: "mssql" }, "sql"],
+    [{ engine: "postgres", category: "sql" }, "sql"],
+    [{ engine: "tidb", category: "sql", capabilities: { executeWrite: false, schemaMutation: false } }, "sql"],
+    [{ engine: "Redis", category: "sql" }, "redis"],
+    [{ engine: "mongo" }, "mongodb"],
+    [{ engine: "OpenSearch", category: "sql" }, "search"],
+    [{ engine: "minio" }, "minio"],
+    [{ engine: "unknown-broker", category: "message-queue" }, "messaging"],
+    [{ engine: "unknown-service", category: "infrastructure" }, "infrastructure"],
+    [{ engine: "unknown-resource", category: "sql" }, "unsupported"],
+    [{ engine: "old-middleware", category: "middleware" }, "unsupported"],
+    [{ engine: "postgres", category: "message-queue" }, "messaging"],
+  ];
+  for (const [record, workspace] of connections) assert.equal(connectionWorkspace(record), workspace);
+});
 test("conditionally hidden fields do not reach the existing input contract", () => {
   const fields = {
     name: " Synthetic ", serverId: 12, host: "db.invalid", path: "synthetic.db",

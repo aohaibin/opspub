@@ -3,15 +3,16 @@ import type { DatabaseConnection, DatabaseConnectionInput, DatabaseEngine, Resou
 export const CONNECTION_ENGINES = [
   { value: "mysql", label: "MySQL", category: "sql", port: 3306, user: "root" },
   { value: "mariadb", label: "MariaDB", category: "sql", port: 3306, user: "root" },
+  { value: "tidb", label: "TiDB", category: "sql", port: 4000, user: "root" },
   { value: "postgresql", label: "PostgreSQL", category: "sql", port: 5432, user: "postgres" },
   { value: "sqlite", label: "SQLite", category: "sql", port: 0, user: "" },
   { value: "oracle", label: "Oracle", category: "sql", port: 1521, user: "" },
   { value: "sqlserver", label: "Microsoft SQL Server", category: "sql", port: 1433, user: "sa" },
   { value: "clickhouse", label: "ClickHouse", category: "sql", port: 8123, user: "default" },
-  { value: "elasticsearch", label: "Elasticsearch", category: "search", port: 9200, user: "elastic" },
-  { value: "opensearch", label: "OpenSearch", category: "search", port: 9200, user: "admin" },
   { value: "redis", label: "Redis", category: "key-value", port: 6379, user: "" },
   { value: "mongodb", label: "MongoDB", category: "document", port: 27017, user: "" },
+  { value: "elasticsearch", label: "Elasticsearch", category: "search", port: 9200, user: "elastic" },
+  { value: "opensearch", label: "OpenSearch", category: "search", port: 9200, user: "admin" },
   { value: "minio", label: "MinIO", category: "object-storage", port: 9000, user: "minioadmin" },
 ] as const satisfies readonly {
   value: DatabaseEngine; label: string; category: ResourceCategory; port: number; user: string;
@@ -37,6 +38,31 @@ export interface ConnectionFields {
   aiTier?: string;
 }
 
+export interface DatabaseMutationState {
+  executeWrite: boolean;
+  schemaMutation: boolean;
+  status: "allowed" | "unsupported";
+  message?: string;
+}
+
+/**
+ * Derive UI mutation access from the capability matrix. Missing flags retain
+ * legacy behavior, while an explicit false closes the mutation entry point.
+ */
+export function databaseMutationState(capabilities: DatabaseConnection["capabilities"] | undefined): DatabaseMutationState {
+  const executeWrite = capabilities?.executeWrite !== false;
+  const schemaMutation = capabilities?.schemaMutation !== false;
+  const unsupported = !executeWrite || !schemaMutation;
+  return {
+    executeWrite,
+    schemaMutation,
+    status: unsupported ? "unsupported" : "allowed",
+    ...(unsupported ? {
+      message: "当前连接为只读，不支持写入、DDL、结构修改或数据库删除。需要审批的变更请使用具备写权限的连接。",
+    } : {}),
+  };
+}
+
 // 与 Rust normalize_engine 的历史别名一致，列表和表单共用。
 const ENGINE_ALIASES = new Map([
   ["postgres", "postgresql"],
@@ -51,6 +77,43 @@ export function engineOption(engine: string) {
   const key = engine.trim().toLowerCase();
   const normalized = ENGINE_ALIASES.get(key) ?? key;
   return CONNECTION_ENGINES.find(({ value }) => value === normalized);
+}
+
+export type DatabaseWorkspace = "sql" | "redis" | "mongodb" | "search" | "minio"
+  | "messaging" | "infrastructure" | "unsupported";
+
+const MIDDLEWARE_ENGINES = new Map<string, { label: string; workspace: "messaging" | "infrastructure" }>([
+  ["kafka", { label: "Kafka", workspace: "messaging" }],
+  ["rabbitmq", { label: "RabbitMQ", workspace: "messaging" }],
+  ["mqtt", { label: "MQTT", workspace: "messaging" }],
+  ["nats", { label: "NATS", workspace: "messaging" }],
+  ["consul", { label: "Consul", workspace: "infrastructure" }],
+  ["zookeeper", { label: "ZooKeeper", workspace: "infrastructure" }],
+]);
+
+export function connectionEngineLabel(engine: string): string {
+  return engineOption(engine)?.label ?? MIDDLEWARE_ENGINES.get(engine.trim().toLowerCase())?.label ?? engine;
+}
+
+export function connectionWorkspace(record: { engine: string; category?: string | null }): DatabaseWorkspace {
+  // 旧记录的类别可能缺失，Consul 和 ZooKeeper 也可能由后端归入 SQL。
+  const middleware = MIDDLEWARE_ENGINES.get(record.engine.trim().toLowerCase());
+  if (middleware) return middleware.workspace;
+  const category = record.category?.trim().toLowerCase();
+  if (category === "message-queue" || category === "messaging") return "messaging";
+  if (category === "infrastructure") return "infrastructure";
+  if (category === "middleware") return "unsupported";
+
+  // 只为已接入的引擎打开数据库工作区，避免旧记录仅凭类别进入 SQL 或其他数据库协议。
+  const engine = engineOption(record.engine);
+  if (engine?.category === "sql") return "sql";
+  if (engine?.category === "search") return "search";
+  if (engine?.value === "redis" || engine?.value === "mongodb" || engine?.value === "minio") return engine.value;
+  return "unsupported";
+}
+
+export function hasDatabaseWorkspace(workspace: DatabaseWorkspace): boolean {
+  return workspace !== "messaging" && workspace !== "infrastructure" && workspace !== "unsupported";
 }
 
 export function connectionDefaults(engine: string, serverId?: number): Partial<ConnectionFields> {

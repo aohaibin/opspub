@@ -1599,27 +1599,34 @@ fn approval_fallback_message() -> &'static str {
 }
 
 fn get_mcp_task_status(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &Value) -> Value {
+    let state = app.state::<crate::state::AppState>();
+    read_mcp_task_status_response(&state.db, auth.token_id, &auth.client, id, args)
+}
+
+pub(crate) fn read_mcp_task_status_response(
+    db: &crate::database::Database,
+    token_id: i64,
+    source_client: &str,
+    id: Value,
+    args: &Value,
+) -> Value {
     let Some(task_id) = parse_mcp_task_id(args) else {
         return rpc_error(id, -32602, "taskId 必须是 8 到 128 位安全字符");
     };
-    let state = app.state::<crate::state::AppState>();
-    if let Err(error) = state
-        .db
+    if let Err(error) = db
         .expire_mcp_operation_tasks(chrono::Utc::now().timestamp())
     {
         return tool_failure(id, &error.to_string());
     }
-    let task = match state.db.get_mcp_operation_task(auth.token_id, task_id) {
-        Ok(Some(task)) => task,
-        Ok(None) => return tool_failure(id, "MCP 任务不存在或不属于当前 Token"),
+    let task = match crate::services::copilot::read_mcp_task_status(
+        db, token_id, source_client, task_id,
+    ) {
+        Ok(task) => task,
         Err(error) => return tool_failure(id, &error.to_string()),
     };
-    if task.source_client != auth.client {
-        return tool_failure(id, "MCP 调用来源与任务不匹配");
-    }
     let result = match task.result.as_deref() {
         Some(value) => {
-            match SensitiveService::sanitize_outbound(&state.db, value, "mcp-task-result") {
+            match SensitiveService::sanitize_outbound(db, value, "mcp-task-result") {
                 Ok(value) => Some(value.content),
                 Err(error) => return tool_failure(id, &error.to_string()),
             }
@@ -1630,7 +1637,7 @@ fn get_mcp_task_status(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &
     for step in task.steps {
         let safe_result = match step.result.as_deref() {
             Some(value) => {
-                match SensitiveService::sanitize_outbound(&state.db, value, "mcp-task-step-result")
+                match SensitiveService::sanitize_outbound(db, value, "mcp-task-step-result")
                 {
                     Ok(value) => Some(value.content),
                     Err(error) => return tool_failure(id, &error.to_string()),
@@ -1660,14 +1667,14 @@ fn get_mcp_task_status(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &
     } else {
         task_status
     };
-    let approval = match state.db.get_mcp_task_approval(auth.token_id, task_id) {
+    let approval = match db.get_mcp_task_approval(token_id, task_id) {
         Ok(value) => value,
         Err(error) => return tool_failure(id, &error.to_string()),
     };
     let approval_id = approval.as_ref().map(|(id, _)| *id);
     let approval_status = approval.as_ref().map(|(_, status)| status.as_str());
     let sanitize_field = |value: &str, source: &str| {
-        SensitiveService::sanitize_outbound(&state.db, value, source).map(|safe| safe.content)
+        SensitiveService::sanitize_outbound(db, value, source).map(|safe| safe.content)
     };
     let source_client = match sanitize_field(&task.source_client, "mcp-task-source") {
         Ok(value) => value,
@@ -1691,6 +1698,7 @@ fn get_mcp_task_status(app: &tauri::AppHandle, auth: McpAuth, id: Value, args: &
         "sourceClient":source_client,
         "summary":summary,
         "errorCode":error_code,
+        "auditStatus":task.audit_status,
         "createdAt":task.created_at,
         "updatedAt":task.updated_at,
         "expiresAt":task.expires_at,

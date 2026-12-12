@@ -1,10 +1,10 @@
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::server_identity::{is_asset_instance_id, new_asset_instance_id};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 28;
+pub const SCHEMA_VERSION: i32 = 30;
 
 const MCP_ASSET_SCOPE_SCHEMA: &str = "
     CREATE TABLE mcp_asset_identities (
@@ -98,6 +98,8 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             25 => migrate_v25_to_v26(conn)?,
             26 => migrate_v26_to_v27(conn)?,
             27 => migrate_v27_to_v28(conn)?,
+            28 => migrate_v28_to_v29(conn)?,
+            29 => migrate_v29_to_v30(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -106,6 +108,247 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
     }
 
     log::info!("数据库迁移完成, 当前版本: {}", version);
+    Ok(())
+}
+
+/// v28 -> v29：执行终态与待写审计同事务保存，重试只补写审计。
+fn migrate_v28_to_v29(conn: &Connection) -> Result<(), AppError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if get_version(&tx)? != 28 {
+        return Ok(());
+    }
+    migrate_k27_audit_schema(&tx)?;
+    set_version(&tx, 29)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 两套 v29 结构在此汇合。保留已写入的审计与凭据代次，仅补齐缺失结构。
+fn migrate_v29_to_v30(conn: &Connection) -> Result<(), AppError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if get_version(&tx)? != 29 {
+        return Ok(());
+    }
+
+    let generation_type: Option<String> = tx
+        .query_row(
+            "SELECT type FROM pragma_table_info('servers') WHERE name='ssh_credential_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if generation_type
+        .as_ref()
+        .is_some_and(|kind| !kind.eq_ignore_ascii_case("TEXT"))
+    {
+        return Err(AppError::Custom(
+            "v30 数据库兼容性错误：servers.ssh_credential_generation 类型不兼容".into(),
+        ));
+    }
+
+    // 部分 v29 快照可能有 outbox，却缺任务列或待写记录。
+    migrate_k27_audit_schema(&tx)?;
+    if generation_type.is_none() {
+        // 旧资产没有绑定代次。保留原 SSH 迁移的可空 TEXT 定义。
+        tx.execute_batch("ALTER TABLE servers ADD COLUMN ssh_credential_generation TEXT;")?;
+    }
+    set_version(&tx, 30)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_k27_audit_schema(tx: &Transaction<'_>) -> Result<(), AppError> {
+    use sha2::{Digest, Sha256};
+
+    const OUTBOX_DDL: &str = "CREATE TABLE mcp_execution_audits (
+        approval_id INTEGER NOT NULL,
+        event_type TEXT NOT NULL CHECK (event_type='execution_finished'),
+        task_id TEXT NOT NULL,
+        server_id INTEGER NOT NULL,
+        command_sha256 TEXT NOT NULL,
+        result TEXT NOT NULL CHECK (result IN ('success','failed','cancelled')),
+        executed_at INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending','failed','persisted')),
+        PRIMARY KEY (approval_id, event_type)
+    )";
+    let outbox_ddl: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM main.sqlite_schema
+             WHERE type IN ('table', 'view') AND name='mcp_execution_audits' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match outbox_ddl {
+        None => tx.execute_batch(OUTBOX_DDL)?,
+        Some(sql) if sql.split_whitespace().eq(OUTBOX_DDL.split_whitespace()) => {}
+        // 缺失字段的已有行不能安全重建。保留原表和版本供修复后重试。
+        Some(_) => return Err(AppError::Custom(
+            "K27 数据库兼容性错误：mcp_execution_audits 定义不兼容，请备份数据库并联系支持修复".into(),
+        )),
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS audit_logs (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             server_alias TEXT NOT NULL,
+             command TEXT NOT NULL,
+             user TEXT NOT NULL DEFAULT 'system',
+             result TEXT NOT NULL DEFAULT 'success',
+             created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+         );",
+    )?;
+    for column in ["id", "server_alias", "command", "user", "result", "created_at"] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit_logs') WHERE name=?1)",
+            [column], |row| row.get(0),
+        )?;
+        if !present {
+            return Err(AppError::Custom(format!(
+                "v29 数据库兼容性错误：audit_logs 缺少 {column}，请备份数据库并联系支持修复"
+            )));
+        }
+    }
+    for (table, column, definition) in [
+        ("audit_logs", "task_id", "TEXT"),
+        ("audit_logs", "approval_id", "INTEGER"),
+        ("audit_logs", "event_type", "TEXT"),
+        ("mcp_operation_tasks", "audit_status", "TEXT"),
+        ("mcp_operation_tasks", "execution_audit", "TEXT"),
+    ] {
+        let existing: Option<String> = tx.query_row(
+            "SELECT type FROM pragma_table_info(?1) WHERE name=?2",
+            rusqlite::params![table, column], |row| row.get(0),
+        ).optional()?;
+        match existing {
+            Some(kind) if kind.eq_ignore_ascii_case(definition) => {}
+            Some(_) => return Err(AppError::Custom(format!(
+                "v29 数据库兼容性错误：{table}.{column} 类型不兼容，请备份数据库并联系支持修复"
+            ))),
+            None => { tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?; }
+        }
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_server ON audit_logs(server_alias);
+         CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(created_at);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_logs_approval_event
+         ON audit_logs(approval_id,event_type)",
+    )?;
+    // 同名索引会让 IF NOT EXISTS 跳过创建，仍须保证补写可以按关联键去重。
+    let approval_index_compatible: bool = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_index_list('audit_logs', 'main')
+             WHERE name='idx_audit_logs_approval_event' COLLATE NOCASE
+               AND \"unique\"=1 AND partial=0
+         ) AND (
+             SELECT count(*)=2 AND count(CASE WHEN
+                 (seqno=0 AND name='approval_id' COLLATE NOCASE
+                  OR seqno=1 AND name='event_type' COLLATE NOCASE)
+                 AND coll='BINARY' COLLATE NOCASE THEN 1 END)=2
+             FROM pragma_index_xinfo('idx_audit_logs_approval_event', 'main')
+             WHERE \"key\"=1
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if !approval_index_compatible {
+        return Err(AppError::Custom(
+            "K27 数据库兼容性错误：idx_audit_logs_approval_event 定义不兼容，请备份数据库并联系支持修复".into(),
+        ));
+    }
+    // 旧终态也可补齐关联审计。旧 audit_logs 没有关联键，保留原记录供追溯。
+    let has_approvals: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_approvals')",
+        [],
+        |row| row.get(0),
+    )?;
+    let legacy = if has_approvals {
+        for column in ["id", "server_id", "command", "status"] {
+            let present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_approvals') WHERE name=?1)",
+                [column], |row| row.get(0),
+            )?;
+            if !present {
+                return Err(AppError::Custom(format!(
+                    "v29 数据库兼容性错误：ai_approvals 缺少 {column}，请备份数据库并联系支持修复"
+                )));
+            }
+        }
+        let finished_at_present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_approvals') WHERE name='finished_at')",
+            [], |row| row.get(0),
+        )?;
+        if !finished_at_present {
+            tx.execute_batch("ALTER TABLE ai_approvals ADD COLUMN finished_at INTEGER")?;
+            tx.execute_batch(
+                "UPDATE ai_approvals SET finished_at=(
+                     SELECT t.updated_at FROM mcp_operation_tasks t
+                     JOIN mcp_approval_bindings b ON b.task_id=t.id
+                     WHERE b.approval_id=ai_approvals.id
+                       AND t.status IN ('succeeded','failed','cancelled'))
+                 WHERE status IN ('completed','failed')",
+            )?;
+        }
+        // 已有 outbox 保存执行时的摘要与时间戳。任务列缺失时使用这些原值。
+        tx.execute_batch(
+            "UPDATE mcp_operation_tasks AS t
+             SET audit_status=COALESCE(t.audit_status,a.status),
+                 execution_audit=COALESCE(t.execution_audit,json_object(
+                    'approvalId',a.approval_id,'eventType',a.event_type,'taskId',a.task_id,
+                    'serverId',a.server_id,'commandSha256',a.command_sha256,
+                    'result',a.result,'executedAt',a.executed_at))
+             FROM mcp_approval_bindings b JOIN mcp_execution_audits a ON a.approval_id=b.approval_id
+             WHERE b.task_id=t.id AND b.token_id=t.token_id AND a.task_id=t.id
+               AND t.status IN ('succeeded','failed','cancelled')
+               AND (t.audit_status IS NULL OR t.execution_audit IS NULL);",
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT a.id,t.id,a.server_id,a.command,t.status,a.finished_at
+             FROM mcp_operation_tasks t
+             JOIN mcp_approval_bindings b ON b.task_id=t.id AND b.token_id=t.token_id
+             JOIN ai_approvals a ON a.id=b.approval_id
+             WHERE t.status IN ('succeeded','failed','cancelled')
+               AND a.status IN ('completed','failed') AND a.finished_at IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM mcp_execution_audits o
+                               WHERE o.approval_id=a.id AND o.event_type='execution_finished')
+               AND t.execution_audit IS NULL
+               AND (t.status='succeeded' OR EXISTS (
+                   SELECT 1 FROM mcp_operation_task_steps s
+                   WHERE s.task_id=t.id AND s.started_at IS NOT NULL))",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((
+            row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?,
+        )))?.collect::<Result<Vec<_>, _>>()?;
+        rows
+    } else {
+        // 早期按模块迁移的数据库可能只有任务表，尚未创建审批及审计表。
+        Vec::new()
+    };
+    for (approval_id, task_id, server_id, command, status, executed_at) in legacy {
+        let result = match status.as_str() {
+            "succeeded" => "success",
+            "cancelled" => "cancelled",
+            _ => "failed",
+        };
+        let command_hash = format!("{:x}", Sha256::digest(command.as_bytes()));
+        let payload = serde_json::json!({
+            "approvalId": approval_id, "eventType": "execution_finished", "taskId": task_id,
+            "serverId": server_id, "commandSha256": command_hash,
+            "result": result, "executedAt": executed_at,
+        }).to_string();
+        tx.execute(
+            "UPDATE mcp_operation_tasks SET audit_status=COALESCE(audit_status,'pending'),
+                    execution_audit=?2 WHERE id=?1",
+            rusqlite::params![task_id, payload],
+        )?;
+        tx.execute(
+            "INSERT INTO mcp_execution_audits
+             (approval_id,event_type,task_id,server_id,command_sha256,result,executed_at,status)
+             VALUES (?1,'execution_finished',?2,?3,?4,?5,?6,'pending')",
+            rusqlite::params![approval_id, task_id, server_id,
+                command_hash, result, executed_at],
+        )?;
+    }
     Ok(())
 }
 
@@ -1013,6 +1256,203 @@ mod tests {
     };
     use rusqlite::Connection;
 
+    fn prepare_v28_server(conn: &Connection) {
+        super::build_v26_fixture(conn).expect("create historical schema");
+        conn.execute(
+            "INSERT INTO servers (id, alias, hostname, port, username)
+             VALUES (1, 'fixture', 'fixture.invalid', 22, 'fixture-user')",
+            [],
+        )
+        .expect("insert a synthetic server");
+        super::migrate_v26_to_v27(conn).expect("add asset identity");
+        super::migrate_v27_to_v28(conn).expect("create v28 schema");
+    }
+
+    fn prepare_ssh_only_v29(conn: &Connection) {
+        // Reproduce the independent SSH migration and an already-bound server.
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE servers ADD COLUMN ssh_credential_generation TEXT;
+             UPDATE servers SET ssh_credential_generation='fixture-generation' WHERE id=1;
+             PRAGMA user_version=29;
+             COMMIT;",
+        )
+        .expect("prepare SSH-only v29");
+    }
+
+    fn assert_converged_schema(conn: &Connection, generation: Option<&str>, expected_audits: i64) {
+        assert_eq!(get_version(conn).expect("read version"), SCHEMA_VERSION);
+        let stored_generation: Option<String> = conn
+            .query_row("SELECT ssh_credential_generation FROM servers WHERE id=1", [], |row| row.get(0))
+            .expect("read migrated generation");
+        assert_eq!(stored_generation.as_deref(), generation);
+        let audits: i64 = conn
+            .query_row("SELECT count(*) FROM mcp_execution_audits", [], |row| row.get(0))
+            .expect("inspect migrated audit table");
+        assert_eq!(audits, expected_audits);
+    }
+
+    #[test]
+    fn migration_v28_and_ssh_only_v29_converge_and_can_repeat() {
+        for ssh_first in [false, true] {
+            let conn = Connection::open_in_memory().expect("open fixture database");
+            prepare_v28_server(&conn);
+            conn.execute(
+                "INSERT INTO audit_logs (server_alias, command) VALUES ('fixture', 'legacy-audit')",
+                [],
+            )
+            .expect("write historical audit");
+            if ssh_first {
+                prepare_ssh_only_v29(&conn);
+            }
+            for _ in 0..2 {
+                migrate(&conn).expect("converge to v30");
+                assert_converged_schema(&conn, ssh_first.then_some("fixture-generation"), 0);
+                let historical: (String, Option<i64>) = conn
+                    .query_row("SELECT command, approval_id FROM audit_logs", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .expect("read preserved historical audit");
+                assert_eq!(historical, ("legacy-audit".into(), None));
+            }
+        }
+    }
+
+    #[test]
+    fn migration_k27_only_v29_preserves_existing_audit_state() {
+        let conn = Connection::open_in_memory().expect("open fixture database");
+        prepare_v28_server(&conn);
+        super::migrate_v28_to_v29(&conn).expect("prepare K27-only v29");
+        conn.execute(
+            "INSERT INTO mcp_execution_audits VALUES
+             (1,'execution_finished','fixture-task',1,'fixture-digest','success',1234,'persisted')",
+            [],
+        )
+        .expect("write existing K27 audit");
+
+        for _ in 0..2 {
+            migrate(&conn).expect("converge to v30");
+            assert_converged_schema(&conn, None, 1);
+            let audit: (i64, String) = conn
+                .query_row("SELECT executed_at, status FROM mcp_execution_audits", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .expect("read preserved K27 audit");
+            assert_eq!(audit, (1234, "persisted".into()));
+        }
+    }
+
+    #[test]
+    fn migration_ssh_only_v29_rolls_back_incompatible_audit_schema_and_can_retry() {
+        let conn = Connection::open_in_memory().expect("open fixture database");
+        prepare_v28_server(&conn);
+        prepare_ssh_only_v29(&conn);
+        conn.execute_batch("ALTER TABLE audit_logs ADD COLUMN approval_id TEXT;")
+            .expect("introduce incompatible column");
+
+        assert!(migrate(&conn).is_err());
+        assert_eq!(get_version(&conn).expect("read rolled back version"), 29);
+        let residue: i64 = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_master WHERE name='mcp_execution_audits') +
+                        (SELECT count(*) FROM pragma_table_info('audit_logs') WHERE name='task_id')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("inspect rolled back schema");
+        assert_eq!(residue, 0);
+
+        conn.execute_batch("ALTER TABLE audit_logs DROP COLUMN approval_id;")
+            .expect("remove incompatible fixture column");
+        migrate(&conn).expect("retry v29 upgrade");
+        assert_converged_schema(&conn, Some("fixture-generation"), 0);
+    }
+
+    #[test]
+    fn migration_rejects_partial_v29_outbox_without_advancing_version() {
+        for ssh_first in [false, true] {
+            let conn = Connection::open_in_memory().expect("open fixture database");
+            prepare_v28_server(&conn);
+            if ssh_first {
+                prepare_ssh_only_v29(&conn);
+            } else {
+                super::set_version(&conn, 29).expect("mark partial v29");
+            }
+            conn.execute_batch(
+                "CREATE TABLE mcp_execution_audits (
+                    approval_id INTEGER NOT NULL, event_type TEXT NOT NULL,
+                    PRIMARY KEY (approval_id,event_type)
+                 );
+                 INSERT INTO mcp_execution_audits VALUES (1,'execution_finished');",
+            )
+            .expect("prepare partial outbox");
+            for _ in 0..2 {
+                let error = migrate(&conn).expect_err("reject incomplete outbox");
+                assert!(error.to_string().contains("mcp_execution_audits"));
+                assert_eq!(get_version(&conn).expect("read unchanged version"), 29);
+                let approval: i64 = conn
+                    .query_row("SELECT approval_id FROM mcp_execution_audits", [], |row| row.get(0))
+                    .expect("preserve the original outbox row");
+                assert_eq!(approval, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn migration_rejects_incompatible_v29_approval_indexes_and_can_retry() {
+        for (case, definition) in [
+            ("non-unique", "CREATE INDEX idx_audit_logs_approval_event ON audit_logs(approval_id,event_type)"),
+            ("wrong columns", "CREATE UNIQUE INDEX idx_audit_logs_approval_event ON audit_logs(task_id,event_type)"),
+            ("partial unique", "CREATE UNIQUE INDEX idx_audit_logs_approval_event ON audit_logs(approval_id,event_type) WHERE approval_id IS NOT NULL"),
+        ] {
+            let conn = Connection::open_in_memory().expect("open fixture database");
+            prepare_v28_server(&conn);
+            super::migrate_v28_to_v29(&conn).expect("prepare K27-only v29");
+            conn.execute_batch(
+                "DROP INDEX idx_audit_logs_approval_event;
+                 ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
+                 INSERT INTO audit_logs (server_alias, command, task_id, approval_id, event_type)
+                 VALUES ('fixture','original audit','original-task',1,'execution_finished');",
+            )
+            .expect("prepare existing audit and partial task schema");
+            conn.execute_batch(definition).expect("install incompatible index");
+
+            for _ in 0..2 {
+                let error = migrate(&conn).expect_err(case);
+                assert!(error.to_string().contains("idx_audit_logs_approval_event"), "{case}: {error}");
+                assert_eq!(get_version(&conn).expect("unchanged version"), 29, "{case}");
+                let original: (String, String, bool) = conn.query_row(
+                    "SELECT command,
+                            (SELECT sql FROM sqlite_schema WHERE name='idx_audit_logs_approval_event'),
+                            EXISTS(SELECT 1 FROM pragma_table_info('mcp_operation_tasks') WHERE name='audit_status')
+                     FROM audit_logs WHERE approval_id=1 AND event_type='execution_finished'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ).expect("read original audit and rolled-back schema");
+                assert_eq!(original, ("original audit".into(), definition.into(), false), "{case}");
+            }
+
+            conn.execute_batch("DROP INDEX idx_audit_logs_approval_event")
+                .expect("remove incompatible fixture index");
+            migrate(&conn).expect("recreate the correct index on retry");
+            migrate(&conn).expect("repeat completed upgrade");
+            assert_converged_schema(&conn, None, 0);
+            let inserted = conn.execute(
+                "INSERT INTO audit_logs (server_alias, command, task_id, approval_id, event_type)
+                 VALUES ('fixture','duplicate','another-task',1,'execution_finished')
+                 ON CONFLICT(approval_id,event_type) DO NOTHING",
+                [],
+            ).expect("deduplicate with the production conflict target");
+            assert_eq!(inserted, 0, "{case}");
+            let original: String = conn.query_row(
+                "SELECT command FROM audit_logs WHERE approval_id=1 AND event_type='execution_finished'",
+                [],
+                |row| row.get(0),
+            ).expect("read preserved audit");
+            assert_eq!(original, "original audit", "{case}");
+        }
+    }
+
     fn prepare_legacy_connection(conn: &Connection) {
         // v11、v17 和 v19 都继承了 v8 的连接表及索引。
         migrate_v7_to_v8(conn).expect("create the existing database connections table and indexes");
@@ -1319,7 +1759,21 @@ mod tests {
         )
         .expect("prepare v19 schema");
 
+        let audits_before: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='audit_logs'",
+            [], |row| row.get(0),
+        ).expect("legacy audit table absent");
+        assert_eq!(audits_before, 0);
         migrate(&conn).expect("migrate schema from v19");
+        migrate(&conn).expect("repeat v19 upgrade");
+        conn.execute(
+            "INSERT INTO audit_logs (server_alias,command,task_id,approval_id,event_type)
+             VALUES ('fixture','sha256:fixture','old-task',1,'execution_finished')",
+            [],
+        ).expect("upgraded audit table accepts correlation");
+        let pending: i64 = conn.query_row("SELECT count(*) FROM mcp_execution_audits", [],
+            |row| row.get(0)).expect("pending audit table");
+        assert_eq!(pending, 0);
         assert_eq!(super::get_version(&conn).expect("version"), SCHEMA_VERSION);
         let old_status: String = conn
             .query_row(

@@ -350,9 +350,23 @@ impl Database {
             )?;
             for table in tables {
                 let identifier = table.replace('"', "\"\"");
+                // 旧库补列会改变物理列顺序，按源列名映射目标，防止结果与时间静默错位。
+                // 目标独有列沿用默认值；未知源列或缺少必填列由 SQLite 拒绝并回滚整次恢复。
+                let columns = {
+                    let mut stmt = tx.prepare(
+                        "SELECT name FROM pragma_table_info(?1, 'backup_db') ORDER BY cid",
+                    )?;
+                    let names = stmt.query_map([&table], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    names.into_iter()
+                        .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 tx.execute_batch(&format!(
                     "DELETE FROM main.\"{identifier}\";
-                     INSERT INTO main.\"{identifier}\" SELECT * FROM backup_db.\"{identifier}\";"
+                     INSERT INTO main.\"{identifier}\" ({columns})
+                     SELECT {columns} FROM backup_db.\"{identifier}\";"
                 ))?;
             }
             tx.execute_batch(
@@ -1213,6 +1227,231 @@ impl Database {
 #[cfg(test)]
 mod backup_snapshot_tests {
     use super::Database;
+
+    const FINISHED_AT: i64 = 1_797_059_705;
+    const TERMINAL_RESULT: &str = "fixture terminal output distinct from timestamp";
+
+    fn approval_snapshot(partial_v28: bool) -> Vec<u8> {
+        approval_snapshot_with_schema(partial_v28, "")
+    }
+
+    fn approval_snapshot_with_schema(partial_v28: bool, changes: &str) -> Vec<u8> {
+        let directory = tempfile::tempdir().expect("source directory");
+        let path = directory.path().join("source.db");
+        let database = Database::init(path.to_str().expect("source path")).expect("source database");
+        {
+            let conn = database.conn.lock().expect("source connection");
+            conn.execute_batch(
+                "INSERT INTO mcp_tokens(id,name,client,token_hint) VALUES(1,'fixture','custom','masked');
+                 INSERT INTO mcp_operation_tasks
+                 (id,token_id,source_client,idempotency_key,request_sha256,summary,status,
+                  created_at,updated_at,expires_at)
+                 VALUES('restore-task',1,'custom','restore-request','hash','fixture','succeeded',
+                        1797059600,1797059705,1797060000);",
+            ).expect("terminal task fixture");
+            conn.execute(
+                "INSERT INTO ai_approvals
+                 (id,server_id,server_alias,action,command,status,requested_at,expires_at,finished_at,result)
+                 VALUES(1,1,'fixture','mcp_readonly','fixture command','completed',1797059600,1797060000,?1,?2)",
+                rusqlite::params![FINISHED_AT, TERMINAL_RESULT],
+            ).expect("completed approval");
+            conn.execute_batch(
+                "INSERT INTO mcp_approval_bindings
+                 (approval_id,task_id,token_id,source_client,created_at)
+                 VALUES(1,'restore-task',1,'custom',1797059600);
+                 INSERT INTO ai_approvals
+                 (id,server_id,server_alias,action,command,status,requested_at,expires_at,result)
+                 VALUES(2,1,'historical','legacy','legacy command','completed',100,200,'historical output');
+                 INSERT INTO audit_logs(server_alias,command,user,result,task_id)
+                 VALUES('historical','legacy command','copilot','historical audit','old-task');",
+            ).expect("historical rows");
+            if partial_v28 {
+                conn.execute_batch(
+                    "DROP TABLE mcp_execution_audits;
+                     DROP INDEX idx_audit_logs_approval_event;
+                     ALTER TABLE audit_logs DROP COLUMN approval_id;
+                     ALTER TABLE audit_logs DROP COLUMN event_type;
+                     ALTER TABLE ai_approvals DROP COLUMN finished_at;
+                     ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
+                     ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
+                     PRAGMA user_version=28;",
+                ).expect("partial v28 schema");
+            }
+            conn.execute_batch(changes).expect("apply fixture schema changes");
+        }
+        database.export_snapshot().expect("export approval snapshot")
+    }
+
+    fn assert_restored_approvals(database: &Database) {
+        let approval = database.get_ai_approval(1).expect("typed approval read").expect("approval");
+        assert_eq!(approval.result, TERMINAL_RESULT);
+        assert_eq!(approval.finished_at, Some(FINISHED_AT));
+        let historical = database.get_ai_approval(2).expect("historical read").expect("historical");
+        assert_eq!(historical.result, "historical output");
+        assert_eq!(historical.finished_at, None);
+        let conn = database.conn.lock().expect("target connection");
+        let timestamp_type: String = conn.query_row(
+            "SELECT typeof(finished_at) FROM ai_approvals WHERE id=1", [], |row| row.get(0),
+        ).expect("timestamp type");
+        assert_eq!(timestamp_type, "integer");
+        let historical_audit: (String, String) = conn.query_row(
+            "SELECT task_id,result FROM audit_logs WHERE server_alias='historical'", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("historical audit");
+        assert_eq!(historical_audit, ("old-task".into(), "historical audit".into()));
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn restore_snapshot_repairs_partial_v29_and_retries_audit() {
+        for outbox_row in [
+            "",
+            "INSERT INTO mcp_execution_audits VALUES
+             (1,'execution_finished','restore-task',1,'original-digest','success',1797059705,'failed');",
+        ] {
+            let bytes = approval_snapshot_with_schema(
+                false,
+                &format!(
+                    "ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
+                     ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
+                     PRAGMA user_version=29;
+                     {outbox_row}"
+                ),
+            );
+            let directory = tempfile::tempdir().expect("target directory");
+            let path = directory.path().join("target.db");
+            let database = Database::init(path.to_str().expect("target path")).expect("target database");
+            for _ in 0..2 {
+                database.restore_snapshot(&bytes).expect("restore partial v29");
+                assert_restored_approvals(&database);
+                {
+                    let conn = database.conn.lock().expect("target connection");
+                    let state: (String, String, String, String) = conn
+                        .query_row(
+                            "SELECT t.status,t.audit_status,a.status,
+                                    json_extract(t.execution_audit,'$.commandSha256')
+                             FROM mcp_operation_tasks t JOIN mcp_execution_audits a ON a.task_id=t.id
+                             WHERE a.approval_id=1 AND a.event_type='execution_finished'",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )
+                        .expect("read recovered retry marker and payload");
+                    assert_eq!(state.0, "succeeded");
+                    assert_eq!(state.1, if outbox_row.is_empty() { "pending" } else { "failed" });
+                    assert_eq!(state.2, state.1);
+                    if outbox_row.is_empty() {
+                        use sha2::{Digest, Sha256};
+                        assert_eq!(state.3, format!("{:x}", Sha256::digest(b"fixture command")));
+                    } else {
+                        assert_eq!(state.3, "original-digest");
+                    }
+                }
+                for _ in 0..2 {
+                    assert!(database.retry_mcp_execution_audit(1).expect("retry recovered audit"));
+                }
+                let conn = database.conn.lock().expect("target connection");
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM audit_logs WHERE approval_id=1 AND event_type='execution_finished'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("read written audit count");
+                assert_eq!(count, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn restore_snapshot_rejects_incomplete_v29_outbox_and_preserves_target() {
+        let invalid = approval_snapshot_with_schema(
+            false,
+            "DROP TABLE mcp_execution_audits;
+             CREATE TABLE mcp_execution_audits (
+                approval_id INTEGER NOT NULL, event_type TEXT NOT NULL,
+                PRIMARY KEY (approval_id,event_type)
+             );
+             INSERT INTO mcp_execution_audits VALUES (1,'execution_finished');
+             PRAGMA user_version=29;",
+        );
+        let directory = tempfile::tempdir().expect("target directory");
+        let path = directory.path().join("target.db");
+        let database = Database::init(path.to_str().expect("target path")).expect("target database");
+        database.set_config("restore-marker", "original workspace").expect("original config");
+        let error = database.restore_snapshot(&invalid).expect_err("reject partial outbox");
+        assert!(error.to_string().contains("mcp_execution_audits"));
+        assert_eq!(database.get_config("restore-marker").expect("config").as_deref(), Some("original workspace"));
+        assert!(database.get_ai_approval(1).expect("approval query").is_none());
+        database.restore_snapshot(&approval_snapshot(false)).expect("retry with valid snapshot");
+        assert_restored_approvals(&database);
+    }
+
+    #[test]
+    fn restore_snapshot_preserves_partial_v28_approval_values_by_name() {
+        let bytes = approval_snapshot(true);
+        let directory = tempfile::tempdir().expect("target directory");
+        let path = directory.path().join("target.db");
+        let database = Database::init(path.to_str().expect("target path")).expect("target database");
+        for _ in 0..2 {
+            database.restore_snapshot(&bytes).expect("restore partial v28 snapshot");
+            assert_restored_approvals(&database);
+            super::schema::migrate(&database.conn.lock().expect("connection")).expect("repeat migration");
+        }
+        let migrated = database.export_snapshot().expect("export migrated snapshot");
+        database.restore_snapshot(&migrated).expect("restore migrated snapshot");
+        assert_restored_approvals(&database);
+        drop(database);
+        let reopened = Database::init(path.to_str().expect("target path")).expect("reopen target");
+        assert_restored_approvals(&reopened);
+    }
+
+    #[test]
+    fn restore_snapshot_preserves_current_approval_values() {
+        let bytes = approval_snapshot(false);
+        let directory = tempfile::tempdir().expect("target directory");
+        let path = directory.path().join("target.db");
+        let database = Database::init(path.to_str().expect("target path")).expect("target database");
+        for _ in 0..2 {
+            database.restore_snapshot(&bytes).expect("restore current snapshot");
+            assert_restored_approvals(&database);
+        }
+    }
+
+    #[test]
+    fn restore_snapshot_copy_failure_rolls_back_and_can_retry_partial_v28() {
+        let bytes = approval_snapshot(true);
+        let directory = tempfile::tempdir().expect("target directory");
+        let path = directory.path().join("target.db");
+        let database = Database::init(path.to_str().expect("target path")).expect("target database");
+        database.set_config("restore-marker", "original workspace").expect("original config");
+        {
+            let conn = database.conn.lock().expect("target connection");
+            conn.execute_batch(
+                "INSERT INTO ai_approvals
+                 (id,server_id,server_alias,action,command,status,requested_at,expires_at,finished_at,result)
+                 VALUES(77,1,'original','legacy','original command','completed',100,200,150,'original result');
+                 CREATE TEMP TRIGGER reject_restored_approval BEFORE INSERT ON ai_approvals
+                 WHEN NEW.id=1 BEGIN SELECT RAISE(ABORT,'fixture restore copy failure'); END;",
+            ).expect("target rollback fixture");
+        }
+        assert!(database.restore_snapshot(&bytes).is_err());
+        assert_eq!(database.get_config("restore-marker").expect("config").as_deref(), Some("original workspace"));
+        let original = database.get_ai_approval(77).expect("original approval").expect("preserved");
+        assert_eq!(original.result, "original result");
+        assert_eq!(original.finished_at, Some(150));
+        assert!(database.get_ai_approval(1).expect("restored approval absent").is_none());
+        {
+            let conn = database.conn.lock().expect("target connection");
+            let foreign_keys: bool = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))
+                .expect("foreign keys restored");
+            assert!(foreign_keys);
+            conn.execute_batch("DROP TRIGGER reject_restored_approval").expect("remove copy fault");
+        }
+        database.restore_snapshot(&bytes).expect("retry restore after rollback");
+        assert_restored_approvals(&database);
+    }
 
     #[test]
     fn restore_snapshot_restores_workspace_rows() {

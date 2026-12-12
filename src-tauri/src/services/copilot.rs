@@ -51,6 +51,29 @@ const AGENT_TOOL_REGISTRY: &[(&str, &str)] = &[
 
 pub struct CopilotService;
 
+/// MCP 状态读取在确认归属后仅修复本地审计，不经过审批或执行入口。
+pub(crate) fn read_mcp_task_status(
+    db: &Database,
+    token_id: i64,
+    source_client: &str,
+    task_id: &str,
+) -> Result<crate::models::McpOperationTask, AppError> {
+    let task = db.get_mcp_operation_task(token_id, task_id)?
+        .ok_or_else(|| AppError::NotFound("MCP 任务不存在或不属于当前 Token".into()))?;
+    if task.source_client != source_client {
+        return Err(AppError::InvalidInput("MCP 调用来源与任务不匹配".into()));
+    }
+    if matches!(task.audit_status.as_deref(), Some("pending" | "failed")) {
+        if let Some((approval_id, _)) = db.get_mcp_task_approval(token_id, task_id)? {
+            // 存储故障仍通过 auditStatus 可见，状态查询保留已完成操作的结果。
+            let _ = db.retry_mcp_execution_audit(approval_id);
+        }
+        return db.get_mcp_operation_task(token_id, task_id)?
+            .ok_or_else(|| AppError::NotFound("MCP 任务不存在".into()));
+    }
+    Ok(task)
+}
+
 pub(crate) fn emit_approval_changed(app: &AppHandle) {
     // 事件只用于刷新本地审批角标；不广播 Token、凭据或可直接批准的内容。
     let payload = json!({
@@ -922,6 +945,14 @@ impl CopilotService {
     pub fn approve_and_execute(app: AppHandle, id: i64) -> Result<AiApproval, AppError> {
         let state = app.state::<crate::state::AppState>();
         let db = &state.db;
+        // 已落库的执行审计只能走补写路径，不能再次批准或派发操作。
+        let audit_retry = db.retry_mcp_execution_audit(id);
+        if !matches!(audit_retry, Ok(false)) {
+            emit_approval_changed(&app);
+            audit_retry?;
+            return db.get_ai_approval(id)?
+                .ok_or_else(|| AppError::NotFound("审批记录不存在".into()));
+        }
         let (approval, mcp_binding) = match db.take_ai_approval(id) {
             Ok(approval) => approval,
             Err(error) => {
@@ -3586,6 +3617,11 @@ fn execute_queued_mcp_approval(
     if binding.task_id != task_id {
         return Err(AppError::InvalidInput("MCP task binding changed".into()));
     }
+    let audit_retry = db.retry_mcp_execution_audit(approval_id);
+    if !matches!(audit_retry, Ok(false)) {
+        emit_approval_changed(&app);
+        return audit_retry.map(|_| ());
+    }
     if !db.start_queued_mcp_approval(approval_id, &task_id, chrono::Utc::now().timestamp())? {
         return Ok(());
     }
@@ -3914,21 +3950,10 @@ fn execute_queued_mcp_approval(
         Ok(result) => result,
         Err(error) => (false, redact_output(&error.to_string())),
     };
-    let (completed, cancelled) = db.finish_running_mcp_approval(approval_id, success, &detail)?;
+    db.finish_running_mcp_approval(approval_id, success, &detail)?;
+    let audit_result = db.retry_mcp_execution_audit(approval_id);
     emit_approval_changed(&app);
-    AuditService::add_log(
-        db,
-        &approval.server_alias,
-        &approval.command,
-        "copilot",
-        if completed {
-            "success"
-        } else if cancelled {
-            "cancelled; remote command may have completed"
-        } else {
-            "failed"
-        },
-    )?;
+    audit_result?;
     Ok(())
 }
 
@@ -4855,6 +4880,7 @@ mod mcp_approval_snapshot_tests {
             summary: "restart nginx".into(),
             status: McpTaskStatus::PendingApproval,
             error_code: None,
+            audit_status: None,
             result: Some(snapshot.to_string()),
             created_at: 1,
             updated_at: 1,
@@ -5244,3 +5270,7 @@ mod mcp_approval_snapshot_tests {
         assert!(validate_mcp_deployment_target(&db, &command, &verification, server_b).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "k27_audit_fixture/mod.rs"]
+mod k27_audit_fixture;

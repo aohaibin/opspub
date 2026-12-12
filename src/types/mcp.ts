@@ -148,6 +148,7 @@ export interface McpOperationTask {
   summary: string;
   status: McpTaskStatus;
   errorCode: string | null;
+  auditStatus?: 'pending' | 'failed' | 'persisted' | null;
   result: string | null;
   createdAt: number;
   updatedAt: number;

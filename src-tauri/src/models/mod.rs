@@ -1437,6 +1437,8 @@ pub struct McpOperationTask {
     pub summary: String,
     pub status: McpTaskStatus,
     pub error_code: Option<String>,
+    #[serde(default)]
+    pub audit_status: Option<String>,
     pub result: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,

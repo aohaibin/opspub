@@ -832,7 +832,216 @@ mod tests {
             let before = mcp_run_statuses(&db, id);
             assert!(db.finish_running_mcp_approval(id, false, "fixture failed").is_err());
             assert_eq!(mcp_run_statuses(&db, id), before);
+            assert!(!db.retry_mcp_execution_audit(id).expect("no orphan audit"));
         }
+    }
+
+    #[test]
+    fn mcp_execution_audit_is_durable_pending_and_concurrent_repair_is_idempotent() {
+        let (db, id) = mcp_approval_db();
+        start_mcp_approval_fixture(&db, id);
+        db.finish_running_mcp_approval(id, true, "password=fixture-sensitive-output")
+            .expect("finish with pending audit");
+        let before = mcp_run_statuses(&db, id);
+        assert_eq!(
+            db.get_mcp_operation_task(1, "mcp-task").expect("task").expect("exists")
+                .audit_status.as_deref(),
+            Some("pending")
+        );
+        let db = std::sync::Arc::new(db);
+        let workers = (0..8).map(|_| {
+            let db = std::sync::Arc::clone(&db);
+            std::thread::spawn(move || db.retry_mcp_execution_audit(id).expect("audit repair"))
+        }).collect::<Vec<_>>();
+        assert!(workers.into_iter().all(|worker| worker.join().expect("worker")));
+        assert_eq!(mcp_run_statuses(&db, id), before);
+        let conn = db.conn.lock().expect("db");
+        let (count, command, result, task, event): (i64, String, String, String, String) = conn.query_row(
+            "SELECT count(*),command,result,task_id,event_type FROM audit_logs WHERE approval_id=?1",
+            [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        ).expect("correlated audit");
+        assert_eq!(count, 1);
+        assert!(command.starts_with("sha256:"));
+        assert_eq!(result, "success");
+        assert_eq!(task, "mcp-task");
+        assert_eq!(event, "execution_finished");
+        assert!(!command.contains("fixture-sensitive-output"));
+    }
+
+    #[test]
+    fn mcp_terminal_result_survives_outbox_insert_failure_and_repairs() {
+        let (db, id) = mcp_approval_db();
+        start_mcp_approval_fixture(&db, id);
+        db.conn.lock().expect("db").execute_batch(
+            "CREATE TEMP TRIGGER fail_pending_audit BEFORE INSERT ON mcp_execution_audits
+             BEGIN SELECT RAISE(ABORT,'fixture pending audit failure'); END;",
+        ).expect("failure fixture");
+        db.finish_running_mcp_approval(id, true, "completed").expect("terminal saved");
+        let terminal = mcp_run_statuses(&db, id);
+        assert_eq!(terminal[0].0, "succeeded");
+        assert!(db.retry_mcp_execution_audit(id).is_err());
+        let task = db.get_mcp_operation_task(1, "mcp-task").expect("task").expect("exists");
+        assert_eq!(task.audit_status.as_deref(), Some("failed"));
+        assert_eq!(task.result.as_deref(), Some("completed"));
+        db.conn.lock().expect("db").execute_batch("DROP TRIGGER fail_pending_audit")
+            .expect("storage recovers");
+        assert!(db.retry_mcp_execution_audit(id).expect("audit only repair"));
+        assert_eq!(mcp_run_statuses(&db, id), terminal);
+    }
+
+    #[test]
+    fn mcp_audit_ignore_and_conflicting_duplicates_stay_failed_until_exact_match() {
+        for fault in ["ignore", "wrong-task", "wrong-time", "wrong-target", "wrong-result", "exact"] {
+            let (db, id) = mcp_approval_db();
+            start_mcp_approval_fixture(&db, id);
+            db.finish_running_mcp_approval(id, true, "completed").expect("finish");
+            {
+                let conn = db.conn.lock().expect("db");
+                if fault == "ignore" {
+                    conn.execute_batch(
+                        "CREATE TEMP TRIGGER ignore_execution_audit BEFORE INSERT ON audit_logs
+                         WHEN NEW.user='copilot' BEGIN SELECT RAISE(IGNORE); END;",
+                    ).expect("ignore fixture");
+                } else {
+                    conn.execute(
+                        "INSERT INTO audit_logs
+                         (server_alias,command,user,result,created_at,task_id,approval_id,event_type)
+                         SELECT 'server_id=' || json_extract(execution_audit,'$.serverId'),
+                                'sha256:' || json_extract(execution_audit,'$.commandSha256'),'copilot',
+                                json_extract(execution_audit,'$.result'),
+                                datetime(json_extract(execution_audit,'$.executedAt'),'unixepoch','localtime'),
+                                id,?1,'execution_finished' FROM mcp_operation_tasks WHERE id='mcp-task'",
+                        [id],
+                    ).expect("existing duplicate");
+                    let update = match fault {
+                        "wrong-task" => Some("UPDATE audit_logs SET task_id='other-task'"),
+                        "wrong-time" => Some("UPDATE audit_logs SET created_at='2000-01-01 00:00:00'"),
+                        "wrong-target" => Some("UPDATE audit_logs SET server_alias='server_id=999'"),
+                        "wrong-result" => Some("UPDATE audit_logs SET result='failed'"),
+                        _ => None,
+                    };
+                    if let Some(sql) = update { conn.execute_batch(sql).expect("mismatch"); }
+                }
+            }
+            let repaired = db.retry_mcp_execution_audit(id);
+            assert_eq!(repaired.is_ok(), fault == "exact", "{fault}");
+            let status = db.get_mcp_operation_task(1, "mcp-task").expect("task").expect("exists");
+            assert_eq!(status.audit_status.as_deref(),
+                Some(if fault == "exact" { "persisted" } else { "failed" }), "{fault}");
+            if fault != "exact" {
+                let conn = db.conn.lock().expect("db");
+                if fault == "ignore" {
+                    let count: i64 = conn.query_row("SELECT count(*) FROM audit_logs WHERE approval_id=?1",
+                        [id], |row| row.get(0)).expect("audit count");
+                    assert_eq!(count, 0);
+                    conn.execute_batch("DROP TRIGGER ignore_execution_audit").expect("restore storage");
+                } else {
+                    conn.execute("DELETE FROM audit_logs WHERE approval_id=?1", [id]).expect("remove fixture conflict");
+                }
+            }
+            assert!(db.retry_mcp_execution_audit(id).expect("recover"));
+            assert!(db.retry_mcp_execution_audit(id).expect("repeat"));
+            let count: i64 = db.conn.lock().expect("db").query_row(
+                "SELECT count(*) FROM audit_logs WHERE approval_id=?1 AND task_id='mcp-task'",
+                [id], |row| row.get(0),
+            ).expect("one correlated row");
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn mcp_legacy_terminal_audit_can_be_repaired_after_v28_upgrade() {
+        let (db, id) = mcp_approval_db();
+        start_mcp_approval_fixture(&db, id);
+        db.finish_running_mcp_approval(id, true, "legacy completed").expect("finish");
+        let before = mcp_run_statuses(&db, id);
+        {
+            let conn = db.conn.lock().expect("db");
+            conn.execute_batch(
+                "DROP TABLE mcp_execution_audits;
+                 DROP INDEX idx_audit_logs_approval_event;
+                 ALTER TABLE audit_logs DROP COLUMN task_id;
+                 ALTER TABLE audit_logs DROP COLUMN approval_id;
+                 ALTER TABLE audit_logs DROP COLUMN event_type;
+                 ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
+                 ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
+                 PRAGMA user_version=28;",
+            ).expect("synthetic legacy schema");
+            crate::database::schema::migrate(&conn).expect("upgrade legacy schema");
+            crate::database::schema::migrate(&conn).expect("repeat migration");
+        }
+        assert_eq!(db.get_mcp_operation_task(1, "mcp-task").expect("task").expect("exists")
+            .audit_status.as_deref(), Some("pending"));
+        assert!(db.retry_mcp_execution_audit(id).expect("legacy audit repair"));
+        assert!(db.retry_mcp_execution_audit(id).expect("repeat legacy repair"));
+        assert_eq!(mcp_run_statuses(&db, id), before);
+        let conn = db.conn.lock().expect("db");
+        let count: i64 = conn.query_row("SELECT count(*) FROM audit_logs WHERE approval_id=?1",
+            [id], |row| row.get(0)).expect("one correlated audit");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn mcp_v29_upgrades_partial_audit_and_approval_columns_transactionally() {
+        for missing_finished_at in [false, true] {
+            let (db, id) = mcp_approval_db();
+            start_mcp_approval_fixture(&db, id);
+            db.finish_running_mcp_approval(id, true, "completed").expect("finish");
+            let before = mcp_run_statuses(&db, id);
+            {
+                let conn = db.conn.lock().expect("db");
+                conn.execute_batch(
+                    "DROP TABLE mcp_execution_audits;
+                     DROP INDEX idx_audit_logs_approval_event;
+                     ALTER TABLE audit_logs DROP COLUMN approval_id;
+                     ALTER TABLE audit_logs DROP COLUMN event_type;
+                     ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
+                     ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
+                     INSERT INTO audit_logs (server_alias,command,task_id)
+                     VALUES ('old','old-command','old-task');
+                     PRAGMA user_version=28;",
+                ).expect("partial historical audit schema");
+                if missing_finished_at {
+                    conn.execute_batch("ALTER TABLE ai_approvals DROP COLUMN finished_at")
+                        .expect("partial historical approval schema");
+                }
+                crate::database::schema::migrate(&conn).expect("partial schema upgrade");
+                crate::database::schema::migrate(&conn).expect("repeat upgrade");
+                let old: String = conn.query_row("SELECT task_id FROM audit_logs WHERE command='old-command'",
+                    [], |row| row.get(0)).expect("preserved audit");
+                assert_eq!(old, "old-task");
+            }
+            assert_eq!(mcp_run_statuses(&db, id), before);
+            assert!(db.retry_mcp_execution_audit(id).expect("backfilled audit repair"));
+        }
+    }
+
+    #[test]
+    fn mcp_v29_incompatible_column_reports_actionable_error_and_rolls_back() {
+        let (db, id) = mcp_approval_db();
+        start_mcp_approval_fixture(&db, id);
+        db.finish_running_mcp_approval(id, true, "completed").expect("finish");
+        let conn = db.conn.lock().expect("db");
+        conn.execute_batch(
+            "DROP TABLE mcp_execution_audits;
+             DROP INDEX idx_audit_logs_approval_event;
+             ALTER TABLE audit_logs DROP COLUMN task_id;
+             ALTER TABLE audit_logs ADD COLUMN task_id INTEGER;
+             ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
+             ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
+             PRAGMA user_version=28;",
+        ).expect("incompatible historical column");
+        let error = crate::database::schema::migrate(&conn).expect_err("incompatible schema");
+        assert!(matches!(error, crate::error::AppError::Custom(_)));
+        assert_eq!(crate::database::schema::get_version(&conn).expect("version"), 28);
+        let created: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='mcp_execution_audits'", [],
+            |row| row.get(0),
+        ).expect("rollback");
+        assert_eq!(created, 0);
+        let status: String = conn.query_row("SELECT status FROM mcp_operation_tasks WHERE id='mcp-task'",
+            [], |row| row.get(0)).expect("terminal preserved");
+        assert_eq!(status, "succeeded");
     }
 
     #[test]

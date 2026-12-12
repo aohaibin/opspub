@@ -308,14 +308,15 @@ impl Database {
             .map_err(|error| AppError::Custom(error.to_string()))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = chrono::Utc::now().timestamp();
-        let (task_id, plan_id, cancelled): (String, String, bool) = tx.query_row(
-            "SELECT t.id, t.plan_id, COALESCE(t.error_code,'')='cancel_requested'
+        let (task_id, plan_id, cancelled, server_id, command): (String, String, bool, i64, String) = tx.query_row(
+            "SELECT t.id, t.plan_id, COALESCE(t.error_code,'')='cancel_requested', a.server_id, a.command
              FROM mcp_operation_tasks t
              JOIN mcp_approval_bindings b ON b.task_id=t.id AND b.token_id=t.token_id
              JOIN ai_approval_plans l ON l.approval_id=b.approval_id AND l.plan_id=t.plan_id
+             JOIN ai_approvals a ON a.id=b.approval_id
              WHERE b.approval_id=?1 AND t.status IN ('executing','verifying')",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
         let completed = success && !cancelled;
         let task_status = if cancelled {
@@ -333,6 +334,16 @@ impl Database {
         } else {
             None
         };
+        // 审计恢复载荷随任务终态保存，不依赖独立待写表能否 INSERT。
+        let audit_payload = serde_json::json!({
+            "approvalId": id,
+            "eventType": "execution_finished",
+            "taskId": task_id,
+            "serverId": server_id,
+            "commandSha256": format!("{:x}", Sha256::digest(command.as_bytes())),
+            "result": if cancelled { "cancelled" } else if completed { "success" } else { "failed" },
+            "executedAt": now,
+        }).to_string();
         if !completed {
             tx.execute(
                 "UPDATE mcp_operation_task_steps SET status='skipped', finished_at=?2,
@@ -341,9 +352,10 @@ impl Database {
             )?;
         }
         if tx.execute(
-            "UPDATE mcp_operation_tasks SET status=?2, updated_at=?3, result=?4, error_code=?5
+            "UPDATE mcp_operation_tasks SET status=?2, updated_at=?3, result=?4, error_code=?5,
+                 audit_status='pending', execution_audit=?6
              WHERE id=?1 AND status IN ('executing','verifying')",
-            params![task_id, task_status, now, detail, code],
+            params![task_id, task_status, now, detail, code, audit_payload],
         )? != 1
             || tx.execute(
                 "UPDATE ai_approvals SET status=?2, finished_at=?3, result=?4
@@ -367,6 +379,105 @@ impl Database {
         }
         tx.commit()?;
         Ok((completed, cancelled))
+    }
+
+    /// 只消费已与终态共同落库的审计，绝不恢复操作或验证步骤。
+    pub(crate) fn retry_mcp_execution_audit(&self, approval_id: i64) -> Result<bool, AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|error| AppError::Custom(error.to_string()))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let pending: Option<(String, String)> = tx
+            .query_row(
+                "SELECT t.id,t.audit_status FROM mcp_operation_tasks t
+                 JOIN mcp_approval_bindings b ON b.task_id=t.id AND b.token_id=t.token_id
+                 WHERE b.approval_id=?1 AND t.execution_audit IS NOT NULL
+                   AND t.status IN ('succeeded','failed','cancelled')",
+                [approval_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((task_id, status)) = pending else {
+            return Ok(false);
+        };
+        if status == "persisted" {
+            return Ok(true);
+        }
+        // 保存点同时隔离待写表和最终审计 INSERT 故障，任务表保留可重建的载荷。
+        tx.execute_batch("SAVEPOINT execution_audit_insert")?;
+        let repaired = (|| -> Result<bool, AppError> {
+            tx.execute(
+                "INSERT INTO mcp_execution_audits
+                 (approval_id,event_type,task_id,server_id,command_sha256,result,executed_at,status)
+                 SELECT json_extract(execution_audit,'$.approvalId'),
+                        json_extract(execution_audit,'$.eventType'),id,
+                        json_extract(execution_audit,'$.serverId'),
+                        json_extract(execution_audit,'$.commandSha256'),
+                        json_extract(execution_audit,'$.result'),
+                        json_extract(execution_audit,'$.executedAt'),'pending'
+                 FROM mcp_operation_tasks WHERE id=?1
+                 ON CONFLICT(approval_id,event_type) DO NOTHING",
+                [&task_id],
+            )?;
+            // 零行、IGNORE 和冲突均须逐字段证明匹配，不能据 Ok(0) 确认持久化。
+            let matches_pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mcp_execution_audits a
+                 JOIN mcp_operation_tasks t ON t.id=a.task_id
+                 WHERE t.id=?1 AND a.approval_id=json_extract(t.execution_audit,'$.approvalId')
+                   AND a.event_type=json_extract(t.execution_audit,'$.eventType')
+                   AND a.server_id=json_extract(t.execution_audit,'$.serverId')
+                   AND a.command_sha256=json_extract(t.execution_audit,'$.commandSha256')
+                   AND a.result=json_extract(t.execution_audit,'$.result')
+                   AND a.executed_at=json_extract(t.execution_audit,'$.executedAt'))",
+                [&task_id], |row| row.get(0),
+            )?;
+            if !matches_pending {
+                return Ok(false);
+            }
+            tx.execute(
+            "INSERT INTO audit_logs
+             (server_alias,command,user,result,created_at,task_id,approval_id,event_type)
+             SELECT 'server_id=' || server_id,'sha256:' || command_sha256,'copilot',result,
+                    datetime(executed_at,'unixepoch','localtime'),task_id,approval_id,event_type
+             FROM mcp_execution_audits WHERE approval_id=?1 AND event_type='execution_finished'
+             ON CONFLICT(approval_id,event_type) DO NOTHING",
+            [approval_id],
+            )?;
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit_logs l
+                 JOIN mcp_execution_audits a ON a.approval_id=l.approval_id AND a.event_type=l.event_type
+                 WHERE a.approval_id=?1 AND a.event_type='execution_finished'
+                   AND l.task_id=a.task_id AND l.server_alias='server_id=' || a.server_id
+                   AND l.command='sha256:' || a.command_sha256 AND l.user='copilot'
+                   AND l.result=a.result
+                   AND l.created_at=datetime(a.executed_at,'unixepoch','localtime'))",
+                [approval_id], |row| row.get(0),
+            ).map_err(AppError::from)
+        })();
+        let persisted = matches!(repaired, Ok(true));
+        let next_status = if persisted {
+            tx.execute_batch("RELEASE execution_audit_insert")?;
+            "persisted"
+        } else {
+            tx.execute_batch("ROLLBACK TO execution_audit_insert; RELEASE execution_audit_insert")?;
+            "failed"
+        };
+        tx.execute(
+            "UPDATE mcp_operation_tasks SET audit_status=?2 WHERE id=?1",
+            params![task_id, next_status],
+        )?;
+        tx.execute(
+            "UPDATE mcp_execution_audits SET status=?2
+             WHERE approval_id=?1 AND event_type='execution_finished'",
+            params![approval_id, next_status],
+        )?;
+        tx.commit()?;
+        if !persisted {
+            // SQLite 错误可能携带触发器或存储内容，只向调用方返回固定错误。
+            return Err(AppError::Custom("执行结果已保存，执行审计写入失败，可重试补写审计".into()));
+        }
+        Ok(true)
     }
 
     /// Atomically create one MCP task per token and idempotency key.
@@ -875,7 +986,8 @@ fn load_task(
     let task = conn
         .query_row(
             "SELECT id, token_id, source_client, idempotency_key, request_sha256, plan_id,
-                    summary, status, error_code, result, created_at, updated_at, expires_at, skill_ids
+                    summary, status, error_code, result, created_at, updated_at, expires_at, skill_ids,
+                    audit_status
              FROM mcp_operation_tasks WHERE id=?1",
             [task_id],
             |row| {
@@ -889,6 +1001,7 @@ fn load_task(
                     summary: row.get(6)?,
                     status: McpTaskStatus::parse(&row.get::<_, String>(7)?),
                     error_code: row.get(8)?,
+                    audit_status: row.get(14)?,
                     result: row.get(9)?,
                     created_at: row.get(10)?,
                     updated_at: row.get(11)?,

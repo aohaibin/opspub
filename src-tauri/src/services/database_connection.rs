@@ -32,6 +32,19 @@ mod minio_browser;
 mod redis_browser;
 mod search_browser;
 
+#[cfg(all(
+    feature = "mqtt-observation",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[allow(dead_code)]
+mod mqtt_observation;
+#[cfg(all(
+    feature = "mqtt-observation",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[allow(dead_code)]
+mod mqtt_protocol;
+
 pub use minio_browser::{
     MinioBrowses, MinioBucket, MinioDownloadResult, MinioDownloadTarget, MinioObjectMetadata,
     MinioObjectPage,

@@ -14,6 +14,10 @@ edition = "2021"
 name = "tauri_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# MQTT 5 临时观测候选，独立验收前仅在 Rust 内部编译。
+mqtt-observation = ["dep:rumqttc", "dep:bytes", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:zeroize"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -77,6 +81,13 @@ base64 = "0.22"
 des = "0.8"
 md-5 = "0.10"
 encoding_rs = "0.8"
+
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+rumqttc = { version = "=0.25.1", optional = true, default-features = false }
+bytes = { version = "1", optional = true }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = { version = "0.8", optional = true }
+zeroize = { version = "1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # 逐级打开目录并拒绝符号链接，避免路径检查和打开之间的竞态。

@@ -349,14 +349,21 @@ pub struct ResourceParams<'a> {
 impl<'a> ResourceParams<'a> {
     pub fn from_connection(connection: &'a DatabaseConnection) -> Result<Self, AppError> {
         let adapter = ResourceAdapter::for_connection(connection)?;
+        Self::from_adapter(connection, &adapter)
+    }
+
+    pub(super) fn from_adapter(
+        connection: &'a DatabaseConnection,
+        adapter: &ResourceAdapter,
+    ) -> Result<Self, AppError> {
         let namespace = connection.namespace.trim();
         let namespace = if namespace.is_empty() {
             connection.database_name.trim()
         } else {
             namespace
         };
-        let route = resolve_route(connection, &adapter, namespace)?;
-        let tls = resolve_tls(&connection.tls_config, &adapter)?;
+        let route = resolve_route(connection, adapter, namespace)?;
+        let tls = resolve_tls(&connection.tls_config, adapter)?;
         if adapter.driver == "mysql-native"
             && matches!(route, ResourceRoute::SshTunnel(_))
             && tls == (TlsMode::Required { verify: true })
@@ -454,7 +461,14 @@ fn resolve_tls(value: &str, adapter: &ResourceAdapter) -> Result<TlsMode, AppErr
             if adapter.driver == "sqlite-native" && !enabled {
                 return Ok(TlsMode::Disabled);
             }
-            if !matches!(adapter.driver, "mysql-native" | "sqlserver-native" | "search-http" | "minio-s3") {
+            if !matches!(
+                adapter.driver,
+                "mysql-native"
+                    | "sqlserver-native"
+                    | "search-http"
+                    | "minio-s3"
+                    | "mqtt-v5-observation"
+            ) {
                 return Err(unsupported("当前数据库驱动尚不支持自定义 TLS 配置"));
             }
             Ok(if enabled {

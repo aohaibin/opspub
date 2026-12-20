@@ -304,7 +304,7 @@ fn helper_handshake_uses_exclusive_pipes_and_exits_on_stdin_eof() -> io::Result<
     drop(extra_write);
     assert!(read_until(&mut File::from(extra_read), false)?.is_empty());
     assert_eq!(
-        unsafe { WaitForSingleObject(child.process.handle.as_raw_handle(), 0) },
+        unsafe { WaitForSingleObject(child.process.pending()?.handle.as_raw_handle(), 0) },
         WAIT_TIMEOUT
     );
     let response = request(&mut child, Uuid::new_v4(), "agent.capabilities", json!({}))?;
@@ -330,7 +330,9 @@ fn cancellation_close_and_drop_reap_the_helper() -> io::Result<()> {
             )?;
             assert_eq!(reply["result"], json!({"outcome": "notPending"}));
         }
-        let process = child.process.handle.try_clone()?;
+        let process = child.process.pending()?.handle.try_clone()?;
+        // 保留观察句柄，排除依赖最后一个 Job 句柄关闭才终止的假阳性。
+        let job = child.process.pending()?.job.try_clone()?;
         assert_eq!(
             unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
             WAIT_TIMEOUT
@@ -351,7 +353,7 @@ fn cancellation_close_and_drop_reap_the_helper() -> io::Result<()> {
                 let mut stdout = child.stdout.try_clone()?;
                 let mut stderr = child.stderr.try_clone()?;
                 let stdin = child.stdin.take().ok_or_else(|| invalid("missing stdin"))?;
-                // 保持父端 stdin 打开，验证 Drop 回收来自 Job 关闭。
+                // 保持父端 stdin 打开，排除 EOF 导致的自然退出。
                 drop(child);
                 assert!(read_until(&mut stdout, false)?.is_empty());
                 assert!(read_until(&mut stderr, false)?.is_empty());
@@ -363,6 +365,7 @@ fn cancellation_close_and_drop_reap_the_helper() -> io::Result<()> {
             unsafe { WaitForSingleObject(process.as_raw_handle(), 0) },
             WAIT_OBJECT_0
         );
+        assert_eq!(active_processes(&job)?, 0);
         println!("mode={mode} process_exit=0x{exit:08x} stdout_eof=true stderr_eof=true");
         cleanup.verify()?;
     }
@@ -432,4 +435,256 @@ fn runtime_environment_and_host_only_fixture_are_isolated() -> io::Result<()> {
     assert_pipes_closed(&mut child)?;
     print!("{}", String::from_utf8_lossy(&output));
     cleanup.verify()
+}
+
+mod reclamation {
+    use super::*;
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+    use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+
+    type Trace = Rc<RefCell<Vec<&'static str>>>;
+
+    // 只模拟主进程、profile 和故障。Job 查询使用本次测试独占的真实 Windows 句柄。
+    struct Probe {
+        job: OwnedHandle,
+        trace: Trace,
+        failures: RefCell<VecDeque<&'static str>>,
+    }
+
+    fn probe(failures: &[&'static str]) -> io::Result<(Reaper<Probe>, Trace)> {
+        let trace = Trace::default();
+        let process = Probe {
+            job: create_job()?,
+            trace: trace.clone(),
+            failures: RefCell::new(failures.iter().copied().collect()),
+        };
+        Ok((Reaper::new(process), trace))
+    }
+
+    impl Probe {
+        fn step(&self, name: &'static str) -> io::Result<()> {
+            self.trace.borrow_mut().push(name);
+            let mut failures = self.failures.borrow_mut();
+            if failures.front() == Some(&name) {
+                failures.pop_front();
+                return Err(io::Error::other(name));
+            }
+            Ok(())
+        }
+    }
+
+    impl ReapOps for Probe {
+        fn terminate_job(&self) -> io::Result<()> {
+            self.step("terminate_job")?;
+            terminate_job(&self.job)
+        }
+
+        fn terminate_process(&self) -> io::Result<()> {
+            self.step("terminate_process")
+        }
+
+        fn wait_exit(&self) -> io::Result<u32> {
+            self.step("exit")
+                .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+            Ok(42)
+        }
+
+        fn wait_empty_job(&self) -> io::Result<()> {
+            self.step("empty")?;
+            wait_empty_job(&self.job)
+        }
+
+        fn delete_profile(&mut self) -> io::Result<()> {
+            // 删除失败后也必须仍能查询同一 Job。
+            assert_eq!(active_processes(&self.job)?, 0);
+            self.step("profile")
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.trace.borrow_mut().push("release");
+        }
+    }
+
+    #[test]
+    fn close_retries_each_failed_step_without_releasing_early() -> io::Result<()> {
+        let steps = ["terminate_job", "exit", "empty", "profile", "release"];
+        for index in 0..4 {
+            let (mut reaper, trace) = probe(&[steps[index]])?;
+            let job = reaper.pending()?.job.as_raw_handle();
+            assert_eq!(
+                reaper.close().expect_err("injected failure").to_string(),
+                steps[index]
+            );
+            assert_eq!(*trace.borrow(), steps[..=index]);
+            assert_eq!(reaper.pending()?.job.as_raw_handle(), job);
+            trace.borrow_mut().clear();
+            assert_eq!(reaper.close()?, 42);
+            assert!(reaper.process.is_none());
+            assert_eq!(reaper.cancel()?, 42);
+            assert_eq!(reaper.finish()?, 42);
+            drop(reaper);
+            assert_eq!(*trace.borrow(), steps[index..]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn occupied_job_blocks_cleanup_after_reported_exit() -> io::Result<()> {
+        let (mut reaper, trace) = probe(&[])?;
+        // 用本测试映像创建一个从未恢复的挂起进程，创建时即加入 Job，避免夹具自行退出。
+        let job = &reaper.pending()?.job;
+        let exe = wide(env::current_exe()?.as_os_str())?;
+        let jobs = [job.as_raw_handle()];
+        let attributes = Attributes::new()?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.lpAttributeList = attributes.list;
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: 映像和属性列表在调用期间有效，不继承句柄，也不执行子进程代码。
+        win32(
+            unsafe {
+                CreateProcessW(
+                    exe.as_ptr(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    0,
+                    CREATE_SUSPENDED | DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT,
+                    null(),
+                    null(),
+                    &startup.StartupInfo,
+                    &mut info,
+                )
+            },
+            "CreateProcessW(test member)",
+        )?;
+        drop(attributes);
+        // SAFETY: 仅接管本次创建成功的两个句柄。
+        let member = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+        drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
+        assert_eq!(active_processes(job)?, 1);
+
+        // 模拟已观察到主进程退出，但系统仍报告一个活动成员。走真实的有界等待。
+        let error = reaper.finish().expect_err("Job still occupied");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(*trace.borrow(), ["exit", "empty"]);
+        assert_eq!(active_processes(&reaper.pending()?.job)?, 1);
+        // 保持另一个 Job 句柄，确认 close 主动终止了成员并等到了空 Job。
+        let observer = reaper.pending()?.job.try_clone()?;
+        assert_eq!(reaper.close()?, 42);
+        assert_eq!(active_processes(&observer)?, 0);
+        assert_eq!(wait_exit(&member)?, ERROR_CANCELLED);
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "exit",
+                "empty",
+                "terminate_job",
+                "empty",
+                "profile",
+                "release"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn natural_exit_needs_no_termination_and_timeout_allows_cancel() -> io::Result<()> {
+        let (mut reaper, trace) = probe(&[])?;
+        assert_eq!(reaper.finish()?, 42);
+        assert_eq!(reaper.close()?, 42);
+        assert_eq!(*trace.borrow(), ["exit", "empty", "profile", "release"]);
+
+        let (mut reaper, trace) = probe(&["exit"])?;
+        assert!(reaper.finish().is_err());
+        assert_eq!(reaper.cancel()?, 42);
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "exit",
+                "terminate_job",
+                "exit",
+                "empty",
+                "profile",
+                "release"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_fallback_preserves_error_and_confirms_full_cleanup() -> io::Result<()> {
+        let (mut reaper, trace) = probe(&["terminate_job"])?;
+        let error = reaper.cancel().expect_err("original cancellation failure");
+        assert_eq!(error.to_string(), "terminate_job");
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "terminate_job",
+                "terminate_process",
+                "exit",
+                "empty",
+                "profile",
+                "release"
+            ]
+        );
+        assert_eq!(reaper.close()?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_fallback_cannot_skip_failed_job_confirmation() -> io::Result<()> {
+        let (mut reaper, trace) = probe(&["terminate_job", "empty"])?;
+        let error = reaper.cancel().expect_err("unconfirmed Job");
+        assert_eq!(error.to_string(), "terminate_job, cleanup: empty");
+        assert_eq!(
+            *trace.borrow(),
+            ["terminate_job", "terminate_process", "exit", "empty"]
+        );
+        trace.borrow_mut().clear();
+        assert_eq!(reaper.cancel()?, 42);
+        assert_eq!(*trace.borrow(), ["empty", "profile", "release"]);
+        Ok(())
+    }
+
+    #[test]
+    fn both_termination_attempts_can_fail_before_retry() -> io::Result<()> {
+        let (mut reaper, trace) = probe(&["terminate_job", "terminate_process"])?;
+        let error = reaper.cancel().expect_err("both terminations failed");
+        assert_eq!(
+            error.to_string(),
+            "terminate_job, cleanup: terminate_process"
+        );
+        assert_eq!(*trace.borrow(), ["terminate_job", "terminate_process"]);
+        trace.borrow_mut().clear();
+        assert_eq!(reaper.close()?, 42);
+        assert_eq!(
+            *trace.borrow(),
+            ["terminate_job", "exit", "empty", "profile", "release"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_abort_fallback_and_drop_resume_cleanup() -> io::Result<()> {
+        let (mut reaper, trace) = probe(&["terminate_process", "profile"])?;
+        assert!(reaper.abort_start().is_err());
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "terminate_process",
+                "terminate_job",
+                "exit",
+                "empty",
+                "profile"
+            ]
+        );
+        trace.borrow_mut().clear();
+        drop(reaper);
+        assert_eq!(*trace.borrow(), ["profile", "release"]);
+        Ok(())
+    }
 }

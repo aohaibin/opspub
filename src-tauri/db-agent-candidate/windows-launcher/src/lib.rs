@@ -38,7 +38,7 @@ use windows_sys::Win32::{
         Pipes::CreatePipe,
         SystemInformation::GetWindowsDirectoryW,
         Threading::{
-            CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, GetProcessId,
+            CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
             InitializeProcThreadAttributeList, QueryFullProcessImageNameW, ResumeThread,
             TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
             CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
@@ -56,7 +56,8 @@ const JOB_FLAGS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACT
 const REAP_TIMEOUT_MS: u32 = 10_000;
 
 pub struct Child {
-    process: Process,
+    pid: u32,
+    process: Reaper<Process>,
     pub stdin: Option<File>,
     pub stdout: File,
     pub stderr: File,
@@ -64,8 +65,8 @@ pub struct Child {
 
 impl Child {
     pub fn id(&self) -> u32 {
-        // SAFETY: process 持有从 CreateProcessW 返回的有效句柄。
-        unsafe { GetProcessId(self.process.handle.as_raw_handle()) }
+        // 完成回收后不再持有进程句柄，仍可查询本次启动的 PID。
+        self.pid
     }
 
     pub fn wait(&mut self) -> io::Result<u32> {
@@ -73,16 +74,7 @@ impl Child {
     }
 
     pub fn cancel(&mut self) -> io::Result<u32> {
-        if let Some(job) = &self.process.job {
-            // SAFETY: job 是本次启动创建并独占的句柄。
-            if let Err(error) = win32(
-                unsafe { TerminateJobObject(job.as_raw_handle(), ERROR_CANCELLED) },
-                "TerminateJobObject",
-            ) {
-                return Err(with_cleanup(error, self.process.close()));
-            }
-        }
-        self.process.finish()
+        self.process.cancel()
     }
 
     pub fn close(&mut self) -> io::Result<u32> {
@@ -187,13 +179,14 @@ fn launch_checked(
     created?;
 
     // SAFETY: CreateProcessW 成功后两个真实句柄均由本进程独占。
-    let mut process = Process {
+    let mut reaper = Reaper::new(Process {
         handle: unsafe { OwnedHandle::from_raw_handle(info.hProcess) },
-        job: Some(job),
+        job,
         profile,
-    };
+    });
     let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
     let resume = (|| {
+        let process = reaper.pending()?;
         process.verify_job()?;
         identity::verify(process.handle.as_raw_handle(), &process.profile)?;
         let mut loaded = vec![0; 32768];
@@ -211,7 +204,7 @@ fn launch_checked(
             "QueryFullProcessImageNameW",
         )?;
         image::verify_loaded_image(&image, &loaded[..length as usize])?;
-        before_resume(&process, &host_stdout)?;
+        before_resume(process, &host_stdout)?;
         // SAFETY: 只有核验通过后，才恢复 CreateProcessW 挂起的初始线程。
         let previous = unsafe { ResumeThread(thread.as_raw_handle()) };
         if previous == 1 {
@@ -223,29 +216,27 @@ fn launch_checked(
         }
     })();
     if let Err(error) = resume {
-        return Err(with_cleanup(error, process.abort_start()));
+        return Err(with_cleanup(error, reaper.abort_start()));
     }
 
     Ok(Child {
         stdin: Some(File::from(host_stdin)),
         stdout: File::from(host_stdout),
         stderr: File::from(host_stderr),
-        process,
+        pid: info.dwProcessId,
+        process: reaper,
     })
 }
 
 struct Process {
     handle: OwnedHandle,
-    job: Option<OwnedHandle>,
+    job: OwnedHandle,
     profile: Profile,
 }
 
 impl Process {
     fn verify_job(&self) -> io::Result<()> {
-        let job = self
-            .job
-            .as_ref()
-            .ok_or_else(|| invalid("missing startup Job"))?;
+        let job = &self.job;
         let mut in_job = 0;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         // SAFETY: process 和 job 句柄由同次启动持有，输出缓冲区对应查询类型。
@@ -280,29 +271,133 @@ impl Process {
         }
         Ok(())
     }
+}
+
+// 将系统调用和回收顺序分开，测试可以逐步注入失败，无需启动生产 helper。
+trait ReapOps {
+    fn terminate_job(&self) -> io::Result<()>;
+    fn terminate_process(&self) -> io::Result<()>;
+    fn wait_exit(&self) -> io::Result<u32>;
+    fn wait_empty_job(&self) -> io::Result<()>;
+    fn delete_profile(&mut self) -> io::Result<()>;
+}
+
+impl ReapOps for Process {
+    fn terminate_job(&self) -> io::Result<()> {
+        terminate_job(&self.job)
+    }
+
+    fn terminate_process(&self) -> io::Result<()> {
+        // SAFETY: 使用 CreateProcessW 返回的原始进程句柄，不通过 PID 重新打开。
+        win32(
+            unsafe { TerminateProcess(self.handle.as_raw_handle(), ERROR_CANCELLED) },
+            "TerminateProcess(helper)",
+        )
+    }
+
+    fn wait_exit(&self) -> io::Result<u32> {
+        wait_exit(&self.handle)
+    }
+
+    fn wait_empty_job(&self) -> io::Result<()> {
+        wait_empty_job(&self.job)
+    }
+
+    fn delete_profile(&mut self) -> io::Result<()> {
+        self.profile.delete()
+    }
+}
+
+enum Phase {
+    Running,
+    Terminating,
+    Exited(u32),
+    JobOccupied(u32),
+    Empty(u32),
+    Complete(u32),
+}
+
+struct Reaper<P: ReapOps> {
+    // 仅 Complete 时为空。两个句柄和 profile 一起保留，不能用句柄缺失推断 Job 已空。
+    process: Option<P>,
+    phase: Phase,
+}
+
+impl<P: ReapOps> Reaper<P> {
+    fn new(process: P) -> Self {
+        Self {
+            process: Some(process),
+            phase: Phase::Running,
+        }
+    }
+
+    fn pending(&mut self) -> io::Result<&mut P> {
+        self.process
+            .as_mut()
+            .ok_or_else(|| invalid("missing process resources"))
+    }
+
+    fn terminate(&mut self, operation: fn(&P) -> io::Result<()>) -> io::Result<()> {
+        if matches!(self.phase, Phase::Running) {
+            operation(self.pending()?)?;
+            self.phase = Phase::Terminating;
+        }
+        Ok(())
+    }
+
+    fn terminate_job(&mut self) -> io::Result<()> {
+        // 自然退出或单进程回退后，若 Job 持续非空，显式关闭仍需终止剩余成员。
+        if let Phase::JobOccupied(code) = self.phase {
+            self.pending()?.terminate_job()?;
+            self.phase = Phase::Exited(code);
+            return Ok(());
+        }
+        self.terminate(P::terminate_job)
+    }
 
     fn finish(&mut self) -> io::Result<u32> {
-        let code = wait_exit(&self.handle)?;
-        if let Some(job) = &self.job {
-            wait_empty_job(job)?;
+        // 每步成功后才推进。自然等待超时仍允许取消，已确认的退出和空 Job 无需重复终止。
+        loop {
+            self.phase = match self.phase {
+                Phase::Running | Phase::Terminating => Phase::Exited(self.pending()?.wait_exit()?),
+                Phase::Exited(code) | Phase::JobOccupied(code) => {
+                    if let Err(error) = self.pending()?.wait_empty_job() {
+                        if error.kind() == io::ErrorKind::TimedOut {
+                            self.phase = Phase::JobOccupied(code);
+                        }
+                        return Err(error);
+                    }
+                    Phase::Empty(code)
+                }
+                Phase::Empty(code) => {
+                    self.pending()?.delete_profile()?;
+                    drop(self.process.take());
+                    Phase::Complete(code)
+                }
+                Phase::Complete(code) => return Ok(code),
+            };
         }
-        drop(self.job.take());
-        self.profile.delete()?;
-        Ok(code)
     }
 
     fn close(&mut self) -> io::Result<u32> {
-        drop(self.job.take());
+        self.terminate_job()?;
+        self.finish()
+    }
+
+    fn cancel(&mut self) -> io::Result<u32> {
+        if let Err(error) = self.terminate_job() {
+            // Job 终止失败时直接终止唯一的子进程。即使回收成功也要报告原取消错误。
+            let cleanup = self
+                .terminate(P::terminate_process)
+                .and_then(|()| self.finish());
+            return Err(with_cleanup(error, cleanup));
+        }
         self.finish()
     }
 
     fn abort_start(&mut self) -> io::Result<u32> {
         // 启动核验失败时直接终止本次挂起的进程，即使 Job 成员关系本身未能核实。
-        let status = win32(
-            unsafe { TerminateProcess(self.handle.as_raw_handle(), ERROR_CANCELLED) },
-            "TerminateProcess(suspended helper)",
-        );
-        match status {
+        match self.terminate(P::terminate_process) {
             Ok(()) => self.finish(),
             Err(error) => match self.close() {
                 Ok(code) => Ok(code),
@@ -312,9 +407,9 @@ impl Process {
     }
 }
 
-impl Drop for Process {
+impl<P: ReapOps> Drop for Reaper<P> {
     fn drop(&mut self) {
-        // 持有的最后一个 Job 句柄关闭时，系统回收受限进程。显式关闭可以报告等待或删除失败。
+        // Drop 只作尽力回收，失败后仍有 KILL_ON_JOB_CLOSE 兜底，不能作为回收成功的确认。
         let _ = self.close();
     }
 }
@@ -343,6 +438,14 @@ fn create_job() -> io::Result<OwnedHandle> {
         "SetInformationJobObject",
     )?;
     Ok(job)
+}
+
+fn terminate_job(job: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: 仅终止本次启动创建并独占的 Job。
+    win32(
+        unsafe { TerminateJobObject(job.as_raw_handle(), ERROR_CANCELLED) },
+        "TerminateJobObject",
+    )
 }
 
 fn active_processes(job: &OwnedHandle) -> io::Result<u32> {

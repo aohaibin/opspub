@@ -381,8 +381,8 @@ mod v2_protocol {
             if generation != self.generation || self.terminal.is_some() {
                 return Err(RpcError::InvalidRequest);
             }
-            if (terminal == Terminal::Completed
-                && (!self.callback_completed || self.cancel_accepted))
+            if (self.cancel_accepted && terminal != Terminal::Cancelled)
+                || (terminal == Terminal::Completed && !self.callback_completed)
                 || (terminal == Terminal::Cancelled && !self.cancel_accepted)
             {
                 return Err(RpcError::InvalidRequest);
@@ -701,6 +701,23 @@ mod v2_protocol {
     }
 
     #[test]
+    fn v2_callback_before_failure_keeps_failure_terminal_available() {
+        let mut state = OperationState::new(13, uuid::Uuid::new_v4().to_string()).expect("state");
+        let callback_id = uuid::Uuid::new_v4().to_string();
+        state
+            .register_callback(&callback_id)
+            .expect("register callback");
+        state
+            .accept_callback_response(&callback_id, 13)
+            .expect("callback linearizes before failure");
+
+        state
+            .finish(Terminal::Failed, 13)
+            .expect("callback-first failure terminal remains valid");
+        assert_eq!(state.terminal, Some(Terminal::Failed));
+    }
+
+    #[test]
     fn v2_cancel_before_callback_rejects_late_response_and_only_allows_cancelled_terminal() {
         let mut state = OperationState::new(15, uuid::Uuid::new_v4().to_string()).expect("state");
         let callback_id = uuid::Uuid::new_v4().to_string();
@@ -720,6 +737,10 @@ mod v2_protocol {
         );
         assert_eq!(
             state.finish(Terminal::Completed, 15).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(
+            state.finish(Terminal::Failed, 15).unwrap_err(),
             RpcError::InvalidRequest
         );
         assert_eq!(

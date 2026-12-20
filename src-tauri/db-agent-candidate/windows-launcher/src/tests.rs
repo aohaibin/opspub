@@ -20,6 +20,9 @@ use windows_sys::Win32::{
 
 use super::*;
 
+#[path = "stdio_bridge_tests.rs"]
+mod bridge;
+
 const MARKER: &str = "OPSPUB_DB36B3A_SYNTHETIC";
 const MARKER_VALUE: &str = "synthetic-db36b3a-marker";
 const HELPER_SHA256: [u8; 32] = [

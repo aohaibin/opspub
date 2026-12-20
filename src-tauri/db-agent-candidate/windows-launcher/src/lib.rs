@@ -3,6 +3,8 @@
 
 mod identity;
 mod image;
+pub mod reference_frame;
+pub mod stdio_bridge;
 #[cfg(test)]
 mod tests;
 

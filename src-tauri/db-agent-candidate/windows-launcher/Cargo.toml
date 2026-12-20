@@ -6,6 +6,8 @@ publish = false
 
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.10"
+tokio = { version = "1", features = ["sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -14,6 +16,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Isolation",
     "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
+    "Win32_System_IO",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
@@ -23,4 +26,5 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(windows)'.dev-dependencies]
 serde_json = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_System_Com"] }

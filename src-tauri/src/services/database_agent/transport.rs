@@ -315,7 +315,7 @@ mod v2_protocol {
         callback_id: Option<String>,
         seen_ids: HashSet<String>,
         callback_completed: bool,
-        cancel_ack: bool,
+        cancel_accepted: bool,
         terminal: Option<Terminal>,
         operation_bytes: usize,
     }
@@ -329,7 +329,7 @@ mod v2_protocol {
                 callback_id: None,
                 seen_ids: HashSet::from([operation_id]),
                 callback_completed: false,
-                cancel_ack: false,
+                cancel_accepted: false,
                 terminal: None,
                 operation_bytes: 0,
             })
@@ -349,6 +349,8 @@ mod v2_protocol {
             if generation != self.generation
                 || self.callback_id.as_deref() != Some(id)
                 || self.callback_completed
+                || self.cancel_accepted
+                || self.terminal.is_some()
             {
                 return Err(RpcError::InvalidRequest);
             }
@@ -363,10 +365,15 @@ mod v2_protocol {
             expected: &str,
         ) -> Result<(), RpcError> {
             self.add_bytes(id.len())?;
-            if generation != self.generation || id != expected || self.cancel_ack {
+            if generation != self.generation
+                || id != expected
+                || self.cancel_accepted
+                || self.callback_completed
+                || self.terminal.is_some()
+            {
                 return Err(RpcError::InvalidRequest);
             }
-            self.cancel_ack = true;
+            self.cancel_accepted = true;
             Ok(())
         }
 
@@ -374,7 +381,10 @@ mod v2_protocol {
             if generation != self.generation || self.terminal.is_some() {
                 return Err(RpcError::InvalidRequest);
             }
-            if terminal == Terminal::Completed && !self.callback_completed {
+            if (terminal == Terminal::Completed
+                && (!self.callback_completed || self.cancel_accepted))
+                || (terminal == Terminal::Cancelled && !self.cancel_accepted)
+            {
                 return Err(RpcError::InvalidRequest);
             }
             self.terminal = Some(terminal);
@@ -393,7 +403,7 @@ mod v2_protocol {
         }
 
         fn cancellation_closed(&self) -> bool {
-            self.cancel_ack && self.terminal == Some(Terminal::Cancelled)
+            self.cancel_accepted && self.terminal == Some(Terminal::Cancelled)
         }
     }
 
@@ -660,5 +670,72 @@ mod v2_protocol {
         let mut bounded = OperationState::new(9, uuid::Uuid::new_v4().to_string()).expect("state");
         assert!(bounded.add_bytes(MAX_V2_OPERATION_BYTES).is_ok());
         assert_eq!(bounded.add_bytes(1).unwrap_err(), RpcError::InvalidParams);
+    }
+
+    #[test]
+    fn v2_callback_before_cancel_commits_completion_and_rejects_late_cancel() {
+        let mut state = OperationState::new(12, uuid::Uuid::new_v4().to_string()).expect("state");
+        let callback_id = uuid::Uuid::new_v4().to_string();
+        state
+            .register_callback(&callback_id)
+            .expect("register callback");
+        state
+            .accept_callback_response(&callback_id, 12)
+            .expect("callback completes first");
+        state
+            .finish(Terminal::Completed, 12)
+            .expect("completion wins the race");
+
+        let cancel_id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            state
+                .accept_cancel_ack(&cancel_id, 12, &cancel_id)
+                .unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(
+            state.finish(Terminal::Cancelled, 12).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(state.terminal, Some(Terminal::Completed));
+    }
+
+    #[test]
+    fn v2_cancel_before_callback_rejects_late_response_and_only_allows_cancelled_terminal() {
+        let mut state = OperationState::new(15, uuid::Uuid::new_v4().to_string()).expect("state");
+        let callback_id = uuid::Uuid::new_v4().to_string();
+        state
+            .register_callback(&callback_id)
+            .expect("register callback");
+        let cancel_id = uuid::Uuid::new_v4().to_string();
+        state
+            .accept_cancel_ack(&cancel_id, 15, &cancel_id)
+            .expect("cancellation accepted");
+
+        assert_eq!(
+            state
+                .accept_callback_response(&callback_id, 15)
+                .unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(
+            state.finish(Terminal::Completed, 15).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(
+            state
+                .accept_cancel_ack(&uuid::Uuid::new_v4().to_string(), 15, &cancel_id)
+                .unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        state
+            .finish(Terminal::Cancelled, 15)
+            .expect("cancelled is the only permitted terminal");
+        assert_eq!(state.terminal, Some(Terminal::Cancelled));
+        assert!(state.cancellation_closed());
+        assert_eq!(
+            state.finish(Terminal::Cancelled, 15).unwrap_err(),
+            RpcError::InvalidRequest
+        );
     }
 }

@@ -357,9 +357,17 @@ impl Session {
                     })?;
                 if cancel.operation_id != operation_id
                     || cancel.worker_generation != params.worker_generation
-                    || cancel_ack_sent
                 {
                     return Err(io::ErrorKind::InvalidData.into());
+                }
+                if cancel_ack_sent {
+                    send_v2_error(
+                        output,
+                        Some(cancel_id),
+                        -32009,
+                        "Cancellation already accepted",
+                    )?;
+                    continue;
                 }
                 send_json(
                     output,
@@ -374,6 +382,15 @@ impl Session {
                 || (response.result.is_some() == response.error.is_some())
             {
                 return Err(io::ErrorKind::InvalidData.into());
+            }
+            // accepted ACK makes cancellation the only valid operation terminal.
+            // A late Host result is drained to preserve framing, then ignored.
+            if cancel_ack_sent {
+                send_json(
+                    output,
+                    &json!({"jsonrpc":"2.0","id":operation_id,"result":{"workerGeneration":params.worker_generation,"outcome":"cancelled","analysis":null}}),
+                )?;
+                return Ok(());
             }
             if let Some(error) = response.error {
                 let code = error.code;

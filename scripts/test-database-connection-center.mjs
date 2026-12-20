@@ -44,7 +44,7 @@ function editForm(saved, fields) {
 test("all existing engines have a category and the correct connection defaults", () => {
   assert.deepEqual(Object.fromEntries(CONNECTION_ENGINES.map(({ value, port }) => [value, port])), {
     mysql: 3306, mariadb: 3306, tidb: 4000, postgresql: 5432, sqlite: 0, oracle: 1521,
-    sqlserver: 1433, clickhouse: 8123, redis: 6379, mongodb: 27017,
+    sqlserver: 1433, dm: 5236, clickhouse: 8123, redis: 6379, mongodb: 27017,
     elasticsearch: 9200, opensearch: 9200, minio: 9000,
   });
   assert.equal(connectionDefaults("TiDB", 12).engine, "tidb");
@@ -53,6 +53,7 @@ test("all existing engines have a category and the correct connection defaults",
   assert.equal(connectionDefaults("MongoDB", 12).category, "document");
   assert.equal(connectionDefaults("Elasticsearch", 12).category, "search");
   assert.equal(connectionDefaults("OpenSearch", 12).port, 9200);
+  assert.equal(connectionDefaults("达梦", 12).engine, "dm");
   assert.equal(connectionDefaults("SQLite", 12).serverId, 0);
 });
 
@@ -304,6 +305,7 @@ test("raw legacy records resolve to available tree labels, form engines and comp
     ["sql_server", "sqlserver", "sql", "Microsoft SQL Server", 1433],
     ["sql-server", "sqlserver", "sql", "Microsoft SQL Server", 1433],
     [" MssQL ", "sqlserver", "sql", "Microsoft SQL Server", 1433],
+    ["达梦", "dm", "sql", "达梦 DM", 5236],
   ];
   for (const [alias, canonical, category, label, port] of aliases) {
     const saved = {

@@ -8,6 +8,7 @@ export const CONNECTION_ENGINES = [
   { value: "sqlite", label: "SQLite", category: "sql", port: 0, user: "" },
   { value: "oracle", label: "Oracle", category: "sql", port: 1521, user: "" },
   { value: "sqlserver", label: "Microsoft SQL Server", category: "sql", port: 1433, user: "sa" },
+  { value: "dm", label: "达梦 DM", category: "sql", port: 5236, user: "SYSDBA" },
   { value: "clickhouse", label: "ClickHouse", category: "sql", port: 8123, user: "default" },
   { value: "redis", label: "Redis", category: "key-value", port: 6379, user: "" },
   { value: "mongodb", label: "MongoDB", category: "document", port: 27017, user: "" },
@@ -71,6 +72,9 @@ const ENGINE_ALIASES = new Map([
   ["mssql", "sqlserver"],
   ["sql_server", "sqlserver"],
   ["sql-server", "sqlserver"],
+  ["dameng", "dm"],
+  ["dm8", "dm"],
+  ["达梦", "dm"],
 ]);
 
 export function engineOption(engine: string) {
@@ -129,7 +133,8 @@ export function connectionDefaults(engine: string, serverId?: number): Partial<C
     username: option.user,
     dbIndex: 0,
     ...(option.value === "minio" ? { minioTlsEnabled: true } : {}),
-    sshTunnel: !local && option.category !== "key-value" && (option.value !== "minio" || Boolean(serverId)),
+    sshTunnel: !local && option.category !== "key-value" && option.value !== "dm"
+      && (option.value !== "minio" || Boolean(serverId)),
   };
 }
 

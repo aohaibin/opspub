@@ -40,6 +40,8 @@ export default function ConnectionDialog({ editing, preset, defaultServerId, ser
   const local = engine === "sqlite";
   const redis = engine === "redis";
   const minio = engine === "minio";
+  const dm = engine === "dm";
+  const legacyDmCli = dm && Boolean(editing && (editing.driver === "disql" || editing.connectionMode === "remote-cli"));
   const serverId = Form.useWatch("serverId", form) ?? initial.serverId;
   const knownEngine = engineOption(engine ?? "");
   const [busy, setBusy] = useState<"test" | "save" | null>(null);
@@ -153,6 +155,15 @@ export default function ConnectionDialog({ editing, preset, defaultServerId, ser
                 : [{ value: editing.engine, label: editing.engine }]} />
             </Form.Item>
           </div>
+          {engine === "dm" && (
+            <div className="-mt-2 mb-2 text-xs text-[var(--text-secondary)]" role="status">
+              {legacyDmCli
+                ? "旧版达梦 disql/SSH 连接仅保留记录。连接测试、查询和对象操作已禁用，保存编辑会保留原驱动与凭据。"
+                : editing && (editing.driver !== "dm-agent-unavailable" || editing.connectionMode !== "agent")
+                  ? "达梦记录包含未知驱动或连接模式。为安全起见，数据库操作已禁用，编辑仅保留记录信息。"
+                  : "达梦受控 Agent/helper 尚未接入。当前仅支持保存和查看连接记录，测试、查询及对象操作均不可用，也不会回退到 SSH/disql。"}
+            </div>
+          )}
           <Form.Item name="serverId" label="归属" rules={local ? [] : [{ required: true, message: "请选择归属服务器" }]}>
             <Select disabled={local || Boolean(editing)} options={serverOptions}
               onChange={(id) => { if (minio && id === 0) form.setFieldValue("sshTunnel", false); }} />
@@ -194,7 +205,7 @@ export default function ConnectionDialog({ editing, preset, defaultServerId, ser
                 </Form.Item>
               )}
               <div className="grid grid-cols-2 gap-x-3">
-                <Form.Item name="sshTunnel" label="SSH 隧道" valuePropName="checked"><Switch disabled={minio && serverId === 0} /></Form.Item>
+            <Form.Item name="sshTunnel" label="SSH 隧道" valuePropName="checked"><Switch disabled={dm || (minio && serverId === 0)} /></Form.Item>
                 {minio ? (
                   <Form.Item name="minioTlsEnabled" label="协议">
                     <Select options={[{ label: "HTTPS", value: true }, { label: "HTTP", value: false }]} />
@@ -219,7 +230,7 @@ export default function ConnectionDialog({ editing, preset, defaultServerId, ser
           {feedback && <p role={feedback.ok ? "status" : "alert"} className={`mb-2 break-words text-xs ${feedback.ok ? "text-[var(--text-primary)]" : "text-[var(--danger)]"}`}>{feedback.text}</p>}
           <div className="flex flex-wrap justify-end gap-2">
             <Button disabled={Boolean(busy)} onClick={onCancel}>取消</Button>
-            <Button icon={<Wifi size={14} />} loading={busy === "test"} disabled={busy === "save" || !knownEngine}
+            <Button icon={<Wifi size={14} />} loading={busy === "test"} disabled={busy === "save" || !knownEngine || dm}
               onClick={() => void submit("test")}>测试连接</Button>
             <Button type="primary" htmlType="submit" loading={busy === "save"} disabled={busy === "test" || !knownEngine}>保存</Button>
           </div>

@@ -19,6 +19,7 @@ pub(super) fn normalize_engine(engine: &str) -> String {
         "postgres" => "postgresql".into(),
         "microsoft sql server" | "mssql" | "sql_server" | "sql-server" => "sqlserver".into(),
         "mongo" => "mongodb".into(),
+        "dameng" | "dm8" | "达梦" => "dm".into(),
         _ => engine,
     }
 }
@@ -40,6 +41,9 @@ impl ResourceAdapter {
             "elasticsearch" | "opensearch" => "search-http",
             "minio" => "minio-s3",
             "clickhouse" => "clickhouse-client",
+            // DM records are saveable for inventory purposes. No DM Agent is
+            // shipped yet, so this adapter deliberately exposes no operations.
+            "dm" => "dm-agent-unavailable",
             "sqlite" => "sqlite-native",
             "mysql" | "mariadb" => "mysql-native",
             "oracle" => "oracle-native",
@@ -61,6 +65,25 @@ impl ResourceAdapter {
 
     pub fn for_connection(connection: &DatabaseConnection) -> Result<Self, AppError> {
         let adapter = Self::for_engine(&connection.engine)?;
+        if normalize_engine(&connection.engine) == "dm" {
+            if connection.driver == "disql"
+                || connection.connection_mode == ConnectionMode::RemoteCli
+            {
+                return Err(unsupported(
+                    "旧版达梦 disql/SSH 连接仅保留记录，当前已禁用测试、查询及对象操作",
+                ));
+            }
+            if connection.driver == adapter.driver
+                && connection.connection_mode == ConnectionMode::Agent
+            {
+                return Err(unsupported(
+                    "达梦受控 Agent/helper 当前不可用，连接仅可保存和查看，所有数据库操作已禁用",
+                ));
+            }
+            return Err(unsupported(
+                "达梦连接使用未知驱动或连接模式，当前已禁用所有数据库操作",
+            ));
+        }
         let driver = connection.driver.trim();
         // v25 迁移使用了 mariadb-native，部分旧引擎别名也会被迁移为 unavailable。
         let legacy_driver = matches!(driver, "" | "unavailable")

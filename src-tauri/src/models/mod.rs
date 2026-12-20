@@ -799,6 +799,7 @@ impl ConnectionMode {
             "postgres" | "postgresql" | "clickhouse" | "redis" | "mongodb" | "mongo" => {
                 Self::RemoteCli
             }
+            "dm" | "dameng" | "dm8" => Self::Agent,
             _ => Self::Native,
         }
     }

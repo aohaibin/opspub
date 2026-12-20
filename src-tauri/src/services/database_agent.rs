@@ -1,31 +1,38 @@
 //! 可信本地数据库适配进程的宿主生命周期。每次启动使用独立的 stdio 会话。
 
-use std::{
-    ffi::OsString, fs, future::Future, io, path::PathBuf, process::Stdio, sync::Arc, time::Duration,
-};
+use std::{ffi::OsString, fs, io, path::PathBuf, sync::Arc, time::Duration};
+#[cfg(test)]
+use std::{future::Future, process::Stdio};
 
 use tempfile::TempDir;
 use tokio::{
-    process::{Child, Command},
+    process::Child,
     sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
-    time::{sleep_until, timeout, Instant},
+    time::{timeout, Instant},
 };
+#[cfg(test)]
+use tokio::{process::Command, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use crate::database_agent_protocol::{
-    Call, Capability, Reply, Request, RpcError, PROTOCOL_VERSION,
-};
+#[cfg(test)]
+use crate::database_agent_protocol::Call;
+use crate::database_agent_protocol::{Capability, Reply, Request, RpcError, PROTOCOL_VERSION};
 
+pub(crate) mod desktop;
 pub(crate) mod host_audit;
 mod host_broker;
 pub(crate) mod host_cancellation;
 pub(crate) mod host_execution;
 pub(crate) mod host_handoff;
 pub(crate) mod host_policy;
+// 合成配置、时钟和驱动不能作为已安装的桌面会话。
+#[cfg(test)]
 mod host_service;
 mod transport;
-use transport::{new_request, Transport};
+#[cfg(test)]
+use transport::new_request;
+use transport::Transport;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCEL_GRACE: Duration = Duration::from_millis(500);
@@ -95,6 +102,8 @@ struct Work {
     _slot: OwnedSemaphorePermit,
 }
 
+// 普通 stdio 子进程只用于协议夹具。生产构建不能以同权限启动替代受限启动器。
+#[cfg(test)]
 impl DatabaseAgent {
     /// 路径和参数由宿主自身提供。调用方负责选择受信任的本机可执行文件与固定参数。
     pub(crate) fn for_trusted_executable(executable: PathBuf, arguments: Vec<OsString>) -> Self {
@@ -277,6 +286,7 @@ impl Drop for Session {
     }
 }
 
+#[cfg(test)]
 async fn supervise(
     executable: PathBuf,
     arguments: Vec<OsString>,
@@ -339,6 +349,7 @@ fn publish_exit(status: &watch::Sender<AgentStatus>, exit: Result<(), RpcError>)
     }
 }
 
+#[cfg(test)]
 fn prepare_launch(
     executable: PathBuf,
     arguments: Vec<OsString>,

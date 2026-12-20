@@ -107,6 +107,9 @@ pub fn run() {
             app.manage(services::server_import::ServerImportService::default());
             app.manage(services::server_form::ServerFormService::default());
             app.manage(services::database_driver::DatabaseDriverService::default());
+            app.manage(services::database_agent::desktop::DesktopHost::new(
+                &db_path.with_extension("agent-cleanup.pending"),
+            ));
 
             match services::copilot::recover_mcp_tasks_on_startup(app.handle()) {
                 Ok(0) => {}
@@ -292,6 +295,7 @@ pub fn run() {
             commands::deployment::deploy_group,
             // 数据库连接与查询
             commands::database::list_database_connections,
+            commands::database_agent::read_database_agent,
             commands::resource_connection::list_resource_connections,
             commands::resource_connection::test_resource_connection,
             commands::resource_connection::save_resource_connection,
@@ -366,6 +370,18 @@ pub fn run() {
                 event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
+                let host = app.state::<services::database_agent::desktop::DesktopHost>();
+                if host.shutdown().is_err() {
+                    if let tauri::RunEvent::ExitRequested { ref api, code, .. } = event {
+                        if code != Some(tauri::RESTART_EXIT_CODE) {
+                            api.prevent_exit();
+                            log::error!(target: "database_agent", "助手清理或审计未确认，已阻止退出并保留标记");
+                            return;
+                        }
+                    }
+                    // 最终 Exit 和重启不可拦截。仅在宿主确认回收和全部审计终态后清标。
+                    log::error!(target: "database_agent", "数据库助手清理未确认，保留清理标记，下次启动继续禁用");
+                }
                 let state = app.state::<AppState>();
                 let _ = tauri::async_runtime::block_on(services::mcp::McpService::stop_http(
                     &state.mcp,

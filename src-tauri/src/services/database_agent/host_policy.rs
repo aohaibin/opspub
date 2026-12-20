@@ -127,13 +127,85 @@ pub(crate) fn evaluate(
     cursor: Option<&VerifiedCursorContext<'_>>,
     now: Instant,
 ) -> Result<FrozenReadScope, ReadDenial> {
+    let binding = authorize(
+        subject,
+        policy,
+        snapshot,
+        adapter,
+        request.connection_id,
+        request.operation,
+        request.target,
+        now,
+    )?;
+    let budget = Duration::from_millis(u64::from(u32::from(request.budget)));
+    let deadline = request
+        .started_at
+        .checked_add(budget)
+        .filter(|deadline| request.started_at <= now && now < *deadline)
+        .ok_or(ReadDenial::BudgetExpired)?
+        .min(binding.authorization_expires_at);
+    let deadline = validate_page(&binding, &request.page, cursor, snapshot.max_page_size, now)?
+        .map_or(deadline, |cursor_expiry| deadline.min(cursor_expiry));
+    Ok(FrozenReadScope {
+        binding,
+        page: request.page,
+        deadline,
+    })
+}
+
+/// 复用首次授权的判定，不接受 helper 提供的权限、能力或目标。
+/// 续页游标已经在预留时消费，其有效期包含在原截止时间内，回交不能重置预算。
+pub(super) fn revalidate(
+    frozen: &FrozenReadScope,
+    subject: &AuthenticatedSubject<'_>,
+    policy: &ResourcePolicy<'_>,
+    snapshot: &ConnectionSnapshot<'_>,
+    adapter: &AdapterReadCapabilities<'_>,
+    now: Instant,
+) -> Result<(), ReadDenial> {
+    if now >= frozen.deadline {
+        return Err(ReadDenial::BudgetExpired);
+    }
+    let original = frozen.binding();
+    let live = authorize(
+        subject,
+        policy,
+        snapshot,
+        adapter,
+        original.connection.id,
+        original.operation,
+        original.target.clone(),
+        now,
+    )?;
+    if live != *original {
+        return Err(ReadDenial::ScopeDenied);
+    }
+    if frozen
+        .page()
+        .is_some_and(|page| u16::from(page.limit) > snapshot.max_page_size)
+    {
+        return Err(ReadDenial::InvalidPagination);
+    }
+    Ok(())
+}
+
+fn authorize(
+    subject: &AuthenticatedSubject<'_>,
+    policy: &ResourcePolicy<'_>,
+    snapshot: &ConnectionSnapshot<'_>,
+    adapter: &AdapterReadCapabilities<'_>,
+    connection_id: i64,
+    operation: ReadOperation,
+    target: ReadTarget,
+    now: Instant,
+) -> Result<ReadBinding, ReadDenial> {
     if subject.id.trim().is_empty() || subject.id != policy.subject_id {
         return Err(ReadDenial::SubjectMismatch);
     }
-    if request.connection_id <= 0
-        || request.connection_id != snapshot.version.id
-        || request.connection_id != policy.connection.id
-        || request.connection_id != adapter.connection.id
+    if connection_id <= 0
+        || connection_id != snapshot.version.id
+        || connection_id != policy.connection.id
+        || connection_id != adapter.connection.id
     {
         return Err(ReadDenial::ConnectionMismatch);
     }
@@ -145,22 +217,13 @@ pub(crate) fn evaluate(
     if now >= authorization_expires_at {
         return Err(ReadDenial::AuthorizationExpired);
     }
-    let budget = Duration::from_millis(u64::from(u32::from(request.budget)));
-    let deadline = request
-        .started_at
-        .checked_add(budget)
-        .filter(|deadline| request.started_at <= now && now < *deadline)
-        .ok_or(ReadDenial::BudgetExpired)?
-        .min(authorization_expires_at);
-
-    let operation = request.operation;
-    validate_target(operation, &request.target)?;
+    validate_target(operation, &target)?;
     if !subject.permissions.contains(&operation) {
         return Err(ReadDenial::ScopeDenied);
     }
     let scope = policy
         .scope
-        .restrict_to(operation, &request.target)
+        .restrict_to(operation, &target)
         .map_err(|_| ReadDenial::ScopeDenied)?;
     let capability = match operation {
         ReadOperation::TestConnection => Capability::TestConnection,
@@ -174,20 +237,13 @@ pub(crate) fn evaluate(
         return Err(ReadDenial::CapabilityUnavailable);
     }
 
-    let binding = ReadBinding {
+    Ok(ReadBinding {
         subject_id: subject.id.to_owned(),
         connection: snapshot.version,
         operation,
-        target: request.target,
+        target,
         scope,
         authorization_expires_at,
-    };
-    let deadline = validate_page(&binding, &request.page, cursor, snapshot.max_page_size, now)?
-        .map_or(deadline, |cursor_expiry| deadline.min(cursor_expiry));
-    Ok(FrozenReadScope {
-        binding,
-        page: request.page,
-        deadline,
     })
 }
 

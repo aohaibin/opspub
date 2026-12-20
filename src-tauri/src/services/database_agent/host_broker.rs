@@ -1,27 +1,38 @@
-//! 仅供 Rust 宿主合成验证的结构化连接 Broker。
+//! 受控助手通过 reference 子协议回交一次性引用。多字段合成 Broker 不作为生产入口。
 
+#[cfg(test)]
 use std::{collections::HashMap, sync::Mutex};
 
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Deserialize;
+use serde::Serialize;
+#[cfg(test)]
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    database_agent_protocol::{Capability, ConnectionRef, Identifier, PageLimit, RequestId},
+    database_agent_protocol::{Identifier, RequestId},
     services::database_connection_ref::{ReadOperation, ReadTarget},
 };
 
+use super::{host_execution::ExecutionError, host_policy::FrozenReadScope};
+#[cfg(test)]
 use super::{
-    host_execution::{CredentialProvider, ExecutionError, HostExecution, SyntheticConfig},
+    host_execution::{CredentialProvider, HostExecution, SyntheticConfig},
     host_handoff::{IssuedRead, SessionIdentity, TransportIdentity},
-    host_policy::FrozenReadScope,
 };
+#[cfg(test)]
+use crate::database_agent_protocol::{Capability, ConnectionRef, PageLimit};
 
+pub(super) mod reference;
+
+#[cfg(test)]
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_COLUMNS: usize = 32;
 const MAX_CELL_BYTES: usize = 1024;
 const MAX_ROW_DATA_BYTES: usize = 64 * 1024;
 const MAX_RESULT_BYTES: usize = 16 * 1024;
 
+#[cfg(test)]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BrokerRequest {
@@ -31,6 +42,7 @@ pub(super) struct BrokerRequest {
     page_limit: Option<PageLimit>,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrokerTarget {
@@ -39,6 +51,7 @@ struct BrokerTarget {
     object: Option<Identifier>,
 }
 
+#[cfg(test)]
 impl BrokerTarget {
     fn from_frozen(frozen: &FrozenReadScope) -> Result<Self, BrokerCode> {
         let binding = frozen.binding();
@@ -94,6 +107,7 @@ impl From<ExecutionError> for BrokerCode {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 pub(super) struct BrokerFailure {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,9 +174,11 @@ pub(super) struct AdapterOutput {
     pub(super) data: AdapterData,
 }
 
+#[cfg(test)]
 pub(super) struct AdapterFailure;
 
 /// 仅宿主适配器借用认证材料。冻结范围提供已经过策略核验的动作、目标和页大小。
+#[cfg(test)]
 pub(super) trait ConnectionAdapter {
     fn read(
         &self,
@@ -173,12 +189,14 @@ pub(super) trait ConnectionAdapter {
     ) -> Result<AdapterOutput, AdapterFailure>;
 }
 
+#[cfg(test)]
 struct PendingGrant {
     request: BrokerRequest,
     issued: IssuedRead,
 }
 
 /// 每个 Broker 固定绑定可信监督器代次与传输。Host-B 的每代签发上限也限制待用记录数。
+#[cfg(test)]
 pub(super) struct HostBroker<'a, P, A> {
     execution: &'a HostExecution<P>,
     adapter: A,
@@ -187,6 +205,7 @@ pub(super) struct HostBroker<'a, P, A> {
     grants: Mutex<HashMap<String, PendingGrant>>,
 }
 
+#[cfg(test)]
 impl<'a, P: CredentialProvider, A: ConnectionAdapter> HostBroker<'a, P, A> {
     pub(super) fn new(
         execution: &'a HostExecution<P>,

@@ -432,6 +432,42 @@ fn rejects_unclassified_writes_ddl_raw_fields_and_unbounded_input() {
 }
 
 #[test]
+fn desktop_reference_cannot_move_between_hosts_or_be_replayed_after_close() {
+    let (first, reads) = injected(true);
+    let (second, other_reads) = injected(true);
+    let owner = first.broker(connect);
+    let other = second.broker(connect);
+    let request = owner
+        .issue(first.freeze(ReadOperation::TestConnection, 1, 1000))
+        .expect("签发");
+    let frame = encode(&request);
+    assert_eq!(
+        other.execute(&frame).expect_err("跨宿主").code,
+        BrokerCode::ReferenceUnavailable
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    owner.execute(&frame).expect("原会话仅可消费一次");
+    assert_eq!(
+        owner.execute(&frame).expect_err("重放").code,
+        BrokerCode::ReferenceUnavailable
+    );
+    let handoff = first.execution.handoff();
+    assert_eq!(
+        handoff.close(first.session, first.transport).expect("关闭"),
+        0
+    );
+    handoff
+        .retire(first.session, first.transport)
+        .expect("释放会话账本");
+    assert_eq!(
+        other.execute(&frame).expect_err("退役后重放").code,
+        BrokerCode::ReferenceUnavailable
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(other_reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn concurrent_claim_executes_once_and_replay_fails() {
     let (fixture, reads) = injected(true);
     let broker = fixture.broker(connect);

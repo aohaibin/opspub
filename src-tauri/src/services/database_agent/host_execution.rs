@@ -360,11 +360,22 @@ impl<'a, P: CredentialProvider> PendingRead<'a, P> {
     }
 
     pub(super) fn read_credential(self) -> Result<CredentialedRead<'a, P>, ExecutionError> {
+        self.read_credential_unless_cancelled(&CancellationToken::new())
+    }
+
+    pub(super) fn read_credential_unless_cancelled(
+        self,
+        stop: &CancellationToken,
+    ) -> Result<CredentialedRead<'a, P>, ExecutionError> {
         let mut state = self.host.lock()?;
         let version = self.admitted.frozen().binding().connection;
-        let secret = self
-            .admitted
-            .while_ready(|| state.read_credential(version))??;
+        let secret = self.admitted.while_ready(|| {
+            // 等待会话锁期间，桌面所有者可能已经开始关闭。
+            if stop.is_cancelled() {
+                return Err(ExecutionError::Revoked);
+            }
+            state.read_credential(version)
+        })??;
         Ok(CredentialedRead {
             pending: self,
             secret,
@@ -434,7 +445,21 @@ impl<P: CredentialProvider> CredentialedRead<'_, P> {
             &CancellationToken,
         ) -> T,
     ) -> Result<T, ExecutionError> {
-        let (_, result) = self.run_with(CancellationToken::new(), adapter, |pending| {
+        self.execute_projected_cancellable(CancellationToken::new(), adapter)
+    }
+
+    pub(super) fn execute_projected_cancellable<T>(
+        self,
+        cancellation: CancellationToken,
+        adapter: impl FnOnce(
+            &Request,
+            &FrozenReadScope,
+            &SyntheticConfig,
+            &[u8],
+            &CancellationToken,
+        ) -> T,
+    ) -> Result<T, ExecutionError> {
+        let (_, result) = self.run_with(cancellation, adapter, |pending| {
             // 在仍持有在途登记时复核，丢弃预算耗尽、撤销或轮换后的结果。
             let state = pending.host.lock()?;
             let version = pending.admitted.frozen().binding().connection;

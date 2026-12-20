@@ -6,6 +6,7 @@ pub mod batch;
 pub mod config;
 pub mod copilot;
 pub mod database;
+pub mod database_agent;
 pub mod database_driver;
 pub mod deployment;
 pub mod device_channel;

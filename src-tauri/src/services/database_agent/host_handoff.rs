@@ -48,6 +48,10 @@ pub(crate) struct ReservedRead {
 }
 
 impl ReservedRead {
+    pub(super) fn bound_to(&self, session: SessionIdentity, transport: TransportIdentity) -> bool {
+        self.correlation.session == session && self.transport == transport
+    }
+
     pub(crate) fn correlation(&self) -> RequestCorrelation {
         self.correlation
     }

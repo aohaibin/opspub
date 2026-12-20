@@ -20,6 +20,7 @@ use super::{
     host_audit::{
         AuditAttempt, AuditError, AuditFields, CleanupStatus, Completion, FailureCategory,
     },
+    host_broker::reference::{with_reference, CurrentAccess, ReferenceChannel, ReferenceFrame},
     host_broker::{
         project_reply, AdapterCell, AdapterColumn, AdapterData, AdapterOutput, BrokerReply,
     },
@@ -56,6 +57,43 @@ struct Session {
     transport: TransportIdentity,
 }
 
+/// 合成通道也必须走独立的编解码，不把内部驱动帧发给助手。
+struct SyntheticChannel<'a> {
+    runtime: &'a Runtime,
+    scenario: Scenario,
+}
+
+impl ReferenceChannel for SyntheticChannel<'_> {
+    fn binding(&self) -> (SessionIdentity, TransportIdentity) {
+        (
+            self.runtime.session.identity,
+            self.runtime.session.transport,
+        )
+    }
+
+    fn exchange(
+        &mut self,
+        offer: &[u8],
+        _deadline: Instant,
+        stop: &CancellationToken,
+    ) -> Result<[u8; ReferenceFrame::SIZE], FailureCategory> {
+        let frame = ReferenceFrame::decode(offer)?;
+        self.runtime
+            .rotate_at(self.scenario, Scenario::RotateBeforeConsume)?;
+        match self.scenario {
+            Scenario::CancelExchange => stop.cancel(),
+            Scenario::ExpireExchange => self.runtime.simulated_now.advance(1000),
+            Scenario::MalformedExchange => return Ok([0; ReferenceFrame::SIZE]),
+            Scenario::RevokeCapability => self.runtime.verified.set(&[]),
+            _ => {}
+        }
+        frame
+            .encode()?
+            .try_into()
+            .map_err(|_| FailureCategory::ProtocolFailure)
+    }
+}
+
 struct CursorBinding {
     cursor: Cursor,
     origin: Arc<FrozenReadScope>,
@@ -74,6 +112,10 @@ enum Scenario {
     Normal,
     DriverError,
     CancelQueued,
+    CancelExchange,
+    ExpireExchange,
+    MalformedExchange,
+    RevokeCapability,
     Cancel,
     Timeout,
     Revoke,
@@ -105,6 +147,7 @@ struct Runtime {
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     simulated_now: SimulatedClock,
     isolated: Cell<bool>,
+    verified: Cell<&'static [Capability]>,
     #[cfg(test)]
     driver_calls: Cell<usize>,
     #[cfg(test)]
@@ -177,6 +220,7 @@ impl HostService {
                 clock,
                 simulated_now,
                 isolated: Cell::new(false),
+                verified: Cell::new(CAPABILITIES),
                 #[cfg(test)]
                 driver_calls: Cell::new(0),
                 #[cfg(test)]
@@ -191,6 +235,16 @@ impl HostService {
         trust: &Trust<'_>,
         request: ReadRequest,
         scenario: Scenario,
+    ) -> Result<ReadPage, AuditError> {
+        self.execute_stoppable(trust, request, scenario, &CancellationToken::new())
+    }
+
+    fn execute_stoppable(
+        &mut self,
+        trust: &Trust<'_>,
+        request: ReadRequest,
+        scenario: Scenario,
+        stop: &CancellationToken,
     ) -> Result<ReadPage, AuditError> {
         let runtime = &self.runtime;
         if !runtime.can_reuse() {
@@ -210,8 +264,9 @@ impl HostService {
                     self.cursor = None;
                 }
                 let attempt = AuditAttempt::bound(reserved.correlation(), fields);
-                self.audit
-                    .execute(attempt, || runtime.run(&reserved, offset, scenario))
+                self.audit.execute(attempt, || {
+                    runtime.run(&reserved, offset, scenario, trust, stop)
+                })
             }
             Err(category) => {
                 let id = allocate_request_id().map_err(|_| AuditError::Unavailable)?;
@@ -265,10 +320,7 @@ impl Runtime {
         if trust.subject_id <= 0 || request.connection_id != self.connection_id {
             return Err(FailureCategory::Denied);
         }
-        let version = self
-            .execution
-            .version(self.connection_id)
-            .map_err(|error| error.audit_category())?;
+        let access = self.current_access(trust)?;
         let continuation = cursor.filter(|_| {
             request
                 .page
@@ -286,25 +338,13 @@ impl Runtime {
             VerifiedCursorContext::from_verified(binding.cursor, &binding.origin, binding.expires)
         });
         let frozen = evaluate(
-            &trust.subject,
-            &ResourcePolicy {
-                subject_id: trust.subject.id,
-                connection: version,
-                scope: trust.scope,
-                valid_until: trust.subject.valid_until,
-            },
-            &ConnectionSnapshot {
-                version,
-                saved_capabilities: CAPABILITIES,
-                max_page_size: ROWS.len() as u16,
-            },
-            &AdapterReadCapabilities {
-                connection: version,
-                verified: CAPABILITIES,
-            },
+            access.subject,
+            &access.policy,
+            &access.snapshot,
+            &access.adapter,
             request,
             verified.as_ref(),
-            (self.clock)(),
+            access.now,
         )
         .map_err(|denial| match denial {
             super::host_policy::ReadDenial::BudgetExpired => FailureCategory::OperationTimeout,
@@ -318,15 +358,46 @@ impl Runtime {
         Ok((reserved, continuation.map_or(0, |binding| binding.offset)))
     }
 
+    fn current_access<'a>(
+        &self,
+        trust: &'a Trust<'_>,
+    ) -> Result<CurrentAccess<'a>, FailureCategory> {
+        let version = self
+            .execution
+            .version(self.connection_id)
+            .map_err(|error| error.audit_category())?;
+        Ok(CurrentAccess {
+            subject: &trust.subject,
+            policy: ResourcePolicy {
+                subject_id: trust.subject.id,
+                connection: version,
+                scope: trust.scope,
+                valid_until: trust.subject.valid_until,
+            },
+            snapshot: ConnectionSnapshot {
+                version,
+                saved_capabilities: CAPABILITIES,
+                max_page_size: ROWS.len() as u16,
+            },
+            adapter: AdapterReadCapabilities {
+                connection: version,
+                verified: self.verified.get(),
+            },
+            now: (self.clock)(),
+        })
+    }
+
     fn run(
         &self,
         reserved: &ReservedRead,
         offset: usize,
         scenario: Scenario,
+        trust: &Trust<'_>,
+        stop: &CancellationToken,
     ) -> Completion<(ReadPage, Option<CursorBinding>)> {
         let correlation = reserved.correlation();
         let frozen = reserved.frozen();
-        let result = self.run_driver(reserved, &frozen, offset, scenario);
+        let result = self.run_driver(reserved, &frozen, offset, scenario, trust, stop);
         if let Err(category) = &result {
             if self.cancellation.terminal(correlation).is_none()
                 && self.cancellation.trigger(correlation, *category).is_err()
@@ -385,6 +456,8 @@ impl Runtime {
         frozen: &FrozenReadScope,
         offset: usize,
         scenario: Scenario,
+        trust: &Trust<'_>,
+        stop: &CancellationToken,
     ) -> Result<(BrokerReply, usize), FailureCategory> {
         let correlation = reserved.correlation();
         self.cancellation
@@ -402,71 +475,71 @@ impl Runtime {
         self.cancellation
             .admit(correlation)
             .map_err(|_| FailureCategory::OperationTimeout)?;
-        let handoff = self.execution.handoff();
-        let issued = handoff
-            .issue(reserved)
-            .map_err(|error| ExecutionError::from(error).audit_category())?;
-        let result = (|| {
-            self.rotate_at(scenario, Scenario::RotateBeforeConsume)?;
-            let pending = self
-                .execution
-                .consume(self.session.identity, self.session.transport, &issued)
-                .map_err(|error| error.audit_category())?;
-            self.cancellation
-                .register_in_flight(correlation)
-                .map_err(|_| FailureCategory::ProtocolFailure)?;
-            self.rotate_at(scenario, Scenario::RotateBeforeRead)?;
-            let credentialed = pending
-                .read_credential()
-                .map_err(|error| error.audit_category())?;
-            self.rotate_at(scenario, Scenario::RotateAfterRead)?;
-            if scenario == Scenario::ReplaceConfigAfterRead {
-                self.execution
-                    .replace_config(
-                        self.connection_id,
-                        SyntheticConfig {
-                            port: self.config.port.saturating_add(1),
-                            ..self.config
-                        },
-                    )
-                    .map_err(|error| error.audit_category())?;
-            }
-            let mut driver_result = None;
-            let result = credentialed.execute_projected_with(|frame, scope, _, secret, token| {
-                let driven = self.drive(correlation, frame, secret, token, scenario);
-                driver_result = Some(driven);
-                driven?;
-                if scenario == Scenario::DriverError {
-                    return Err(FailureCategory::DriverFailure);
+        let result = with_reference(
+            &self.execution,
+            reserved,
+            &mut SyntheticChannel {
+                runtime: self,
+                scenario,
+            },
+            stop,
+            || self.current_access(trust),
+            || {
+                self.cancellation
+                    .register_in_flight(correlation)
+                    .map_err(|_| FailureCategory::ProtocolFailure)?;
+                self.rotate_at(scenario, Scenario::RotateBeforeRead)
+            },
+            |credentialed, verify| {
+                self.rotate_at(scenario, Scenario::RotateAfterRead)?;
+                if scenario == Scenario::ReplaceConfigAfterRead {
+                    self.execution
+                        .replace_config(
+                            self.connection_id,
+                            SyntheticConfig {
+                                port: self.config.port.saturating_add(1),
+                                ..self.config
+                            },
+                        )
+                        .map_err(|error| error.audit_category())?;
                 }
-                self.project_rows(frame.id(), scope, offset, scenario)
-            });
-            let result = result
-                .map_err(|error| error.audit_category())
-                .and_then(|result| result);
-            if let Some(driven) = driver_result {
-                driven?;
-                if let Err(category) = &result {
-                    // 投影错误走原驱动失败终态。投影后的代次或预算终检失败保留自己的终态。
-                    if *category != FailureCategory::DriverFailure {
-                        self.cancellation
-                            .trigger(correlation, *category)
-                            .map_err(|_| FailureCategory::ProtocolFailure)?;
+                let mut driver_result = None;
+                let result = credentialed.execute_projected_cancellable(
+                    stop.child_token(),
+                    |frame, scope, _, secret, token| {
+                        verify()?;
+                        let driven = self.drive(correlation, frame, secret, token, scenario);
+                        driver_result = Some(driven);
+                        driven?;
+                        if scenario == Scenario::DriverError {
+                            return Err(FailureCategory::DriverFailure);
+                        }
+                        verify()?;
+                        self.project_rows(frame.id(), scope, offset, scenario)
+                    },
+                );
+                let result = result
+                    .map_err(|error| error.audit_category())
+                    .and_then(|result| result);
+                if let Some(driven) = driver_result {
+                    driven?;
+                    if let Err(category) = &result {
+                        // 投影错误走原驱动失败终态。投影后的代次或预算终检失败保留自己的终态。
+                        if *category != FailureCategory::DriverFailure {
+                            self.cancellation
+                                .trigger(correlation, *category)
+                                .map_err(|_| FailureCategory::ProtocolFailure)?;
+                        }
                     }
+                    self.confirm_completion(correlation, scenario, result.is_ok())?;
                 }
-                self.confirm_completion(correlation, scenario, result.is_ok())?;
-            }
-            result
-        })();
+                result
+            },
+        );
         // 先释放 C 持有的 B 在途登记，再通知 D。协议和停止确认各自到达。
         self.cancellation
             .clear_in_flight(correlation)
             .map_err(|_| FailureCategory::ProtocolFailure)?;
-        if result.is_err() {
-            handoff
-                .discard(&issued)
-                .map_err(|_| FailureCategory::ProtocolFailure)?;
-        }
         result
     }
 

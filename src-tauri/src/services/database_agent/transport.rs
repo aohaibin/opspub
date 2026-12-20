@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
@@ -203,4 +203,462 @@ fn decode(request: &Request, frame: &str) -> Result<Reply, RpcError> {
         ResponseError::VersionMismatch => RpcError::VersionMismatch,
         _ => RpcError::InvalidRequest,
     })
+}
+
+/// v2 的纯协议状态机。它与现有 v1 生产 Transport 分离，直到独立验收和后续
+/// 受限 worker 接线完成前，不会改变 DesktopHost 的 fail-closed 行为。
+#[cfg(test)]
+mod v2_protocol {
+    use super::*;
+    use serde_json::Value;
+    use std::collections::HashSet;
+
+    const V2: &str = "2.0";
+    const MAX_V2_FRAME: usize = 1024 * 1024;
+    const MAX_V2_OPERATION_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_PROJECTION_BYTES: usize = 16 * 1024;
+    const MAX_COLUMNS: usize = 64;
+    const MAX_ROWS: usize = 200;
+    const MAX_CELL_BYTES: usize = 1024;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        jsonrpc: String,
+        id: String,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        params: Option<Value>,
+        #[serde(default)]
+        result: Option<Value>,
+        #[serde(default)]
+        error: Option<Value>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct OperationParams {
+        worker_generation: u64,
+        connection_ref: String,
+        timeout_ms: u32,
+        action: ReadAction,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+    enum ReadAction {
+        TestConnection,
+        ListNamespaces {
+            limit: u16,
+        },
+        ListObjects {
+            namespace: String,
+            limit: u16,
+        },
+        InspectObject {
+            namespace: String,
+            name: String,
+            limit: u16,
+        },
+        ReadRows {
+            namespace: String,
+            name: String,
+            limit: u16,
+        },
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Projection {
+        columns: Vec<ProjectionColumn>,
+        rows: Vec<Vec<Option<String>>>,
+        row_count: u32,
+        truncated: bool,
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ProjectionColumn {
+        name: String,
+        value_type: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct CallbackParams {
+        operation_id: String,
+        worker_generation: u64,
+        connection_ref: String,
+        action: ReadAction,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct CancelParams {
+        operation_id: String,
+        worker_generation: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Terminal {
+        Completed,
+        Cancelled,
+        Failed,
+    }
+
+    /// Enforces one operation and one callback at a time. IDs are never reusable within a worker.
+    #[derive(Debug)]
+    struct OperationState {
+        generation: u64,
+        operation_id: String,
+        callback_id: Option<String>,
+        seen_ids: HashSet<String>,
+        callback_completed: bool,
+        cancel_ack: bool,
+        terminal: Option<Terminal>,
+        operation_bytes: usize,
+    }
+
+    impl OperationState {
+        fn new(generation: u64, operation_id: String) -> Result<Self, RpcError> {
+            validate_id(&operation_id)?;
+            Ok(Self {
+                generation,
+                operation_id: operation_id.clone(),
+                callback_id: None,
+                seen_ids: HashSet::from([operation_id]),
+                callback_completed: false,
+                cancel_ack: false,
+                terminal: None,
+                operation_bytes: 0,
+            })
+        }
+
+        fn register_callback(&mut self, id: &str) -> Result<(), RpcError> {
+            validate_id(id)?;
+            if self.callback_id.is_some() || !self.seen_ids.insert(id.to_owned()) {
+                return Err(RpcError::InvalidRequest);
+            }
+            self.callback_id = Some(id.to_owned());
+            Ok(())
+        }
+
+        fn accept_callback_response(&mut self, id: &str, generation: u64) -> Result<(), RpcError> {
+            self.add_bytes(id.len())?;
+            if generation != self.generation
+                || self.callback_id.as_deref() != Some(id)
+                || self.callback_completed
+            {
+                return Err(RpcError::InvalidRequest);
+            }
+            self.callback_completed = true;
+            Ok(())
+        }
+
+        fn accept_cancel_ack(
+            &mut self,
+            id: &str,
+            generation: u64,
+            expected: &str,
+        ) -> Result<(), RpcError> {
+            self.add_bytes(id.len())?;
+            if generation != self.generation || id != expected || self.cancel_ack {
+                return Err(RpcError::InvalidRequest);
+            }
+            self.cancel_ack = true;
+            Ok(())
+        }
+
+        fn finish(&mut self, terminal: Terminal, generation: u64) -> Result<(), RpcError> {
+            if generation != self.generation || self.terminal.is_some() {
+                return Err(RpcError::InvalidRequest);
+            }
+            if terminal == Terminal::Completed && !self.callback_completed {
+                return Err(RpcError::InvalidRequest);
+            }
+            self.terminal = Some(terminal);
+            Ok(())
+        }
+
+        fn add_bytes(&mut self, bytes: usize) -> Result<(), RpcError> {
+            self.operation_bytes = self
+                .operation_bytes
+                .checked_add(bytes)
+                .ok_or(RpcError::InvalidParams)?;
+            if self.operation_bytes > MAX_V2_OPERATION_BYTES {
+                return Err(RpcError::InvalidParams);
+            }
+            Ok(())
+        }
+
+        fn cancellation_closed(&self) -> bool {
+            self.cancel_ack && self.terminal == Some(Terminal::Cancelled)
+        }
+    }
+
+    fn validate_id(id: &str) -> Result<(), RpcError> {
+        let parsed = uuid::Uuid::parse_str(id).map_err(|_| RpcError::InvalidRequest)?;
+        if parsed.get_version() != Some(uuid::Version::Random)
+            || parsed.get_variant() != uuid::Variant::RFC4122
+            || parsed.hyphenated().to_string() != id
+        {
+            return Err(RpcError::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    fn decode_frame(raw: &[u8]) -> Result<Envelope, RpcError> {
+        if raw.is_empty() || raw.len() > MAX_V2_FRAME || raw.last() != Some(&b'\n') {
+            return Err(RpcError::InvalidRequest);
+        }
+        let payload = raw.strip_suffix(b"\n").expect("checked LF");
+        let payload = payload.strip_suffix(b"\r").unwrap_or(payload);
+        let json = std::str::from_utf8(payload).map_err(|_| RpcError::InvalidRequest)?;
+        let message: Envelope = serde_json::from_str(json).map_err(|_| RpcError::InvalidRequest)?;
+        if message.jsonrpc != V2 || message.id.is_empty() {
+            return Err(RpcError::InvalidRequest);
+        }
+        validate_id(&message.id)?;
+        let request = message.method.is_some()
+            && message.params.is_some()
+            && message.result.is_none()
+            && message.error.is_none();
+        let response = message.method.is_none()
+            && message.params.is_none()
+            && message.result.is_some() ^ message.error.is_some();
+        if !request && !response {
+            return Err(RpcError::InvalidRequest);
+        }
+        Ok(message)
+    }
+
+    fn validate_operation(
+        json: &str,
+        expected_generation: u64,
+    ) -> Result<(String, OperationParams), RpcError> {
+        let envelope: Envelope =
+            serde_json::from_str(json).map_err(|_| RpcError::InvalidRequest)?;
+        if envelope.jsonrpc != V2 || envelope.method.as_deref() != Some("agent.executeRead") {
+            return Err(RpcError::MethodNotFound);
+        }
+        let params: OperationParams =
+            serde_json::from_value(envelope.params.ok_or(RpcError::InvalidParams)?)
+                .map_err(|_| RpcError::InvalidParams)?;
+        validate_id(&envelope.id)?;
+        if params.worker_generation != expected_generation
+            || params.timeout_ms == 0
+            || params.timeout_ms > 60_000
+            || !params.connection_ref.starts_with("cr_")
+        {
+            return Err(RpcError::InvalidParams);
+        }
+        validate_action(&params.action)?;
+        Ok((envelope.id, params))
+    }
+
+    fn validate_action(action: &ReadAction) -> Result<(), RpcError> {
+        let (namespace, name, limit) = match action {
+            ReadAction::TestConnection => return Ok(()),
+            ReadAction::ListNamespaces { limit } => (None, None, *limit),
+            ReadAction::ListObjects { namespace, limit } => (Some(namespace), None, *limit),
+            ReadAction::InspectObject {
+                namespace,
+                name,
+                limit,
+            }
+            | ReadAction::ReadRows {
+                namespace,
+                name,
+                limit,
+            } => (Some(namespace), Some(name), *limit),
+        };
+        if limit == 0
+            || usize::from(limit) > MAX_ROWS
+            || namespace
+                .into_iter()
+                .chain(name)
+                .any(|value| !valid_identifier(value))
+        {
+            return Err(RpcError::InvalidParams);
+        }
+        Ok(())
+    }
+
+    fn valid_identifier(value: &str) -> bool {
+        !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+    }
+
+    fn validate_projection(projection: &Projection) -> Result<(), RpcError> {
+        if projection.columns.len() > MAX_COLUMNS
+            || projection.rows.len() > MAX_ROWS
+            || projection.row_count as usize != projection.rows.len()
+            || projection
+                .rows
+                .iter()
+                .any(|row| row.len() != projection.columns.len())
+            || projection
+                .columns
+                .iter()
+                .any(|column| !valid_identifier(&column.name) || column.value_type.len() > 64)
+            || projection
+                .rows
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|cell| cell.len() > MAX_CELL_BYTES)
+        {
+            return Err(RpcError::InvalidParams);
+        }
+        let encoded = serde_json::to_vec(projection).map_err(|_| RpcError::Internal)?;
+        if encoded.len() > MAX_PROJECTION_BYTES {
+            return Err(RpcError::InvalidParams);
+        }
+        Ok(())
+    }
+
+    fn parse_callback(json: &str, state: &OperationState) -> Result<CallbackParams, RpcError> {
+        let envelope: Envelope =
+            serde_json::from_str(json).map_err(|_| RpcError::InvalidRequest)?;
+        if envelope.jsonrpc != V2
+            || envelope.method.as_deref() != Some("host.consumeRead")
+            || envelope.result.is_some()
+            || envelope.error.is_some()
+        {
+            return Err(RpcError::InvalidRequest);
+        }
+        validate_id(&envelope.id)?;
+        if envelope.id == state.operation_id || state.seen_ids.contains(&envelope.id) {
+            return Err(RpcError::InvalidRequest);
+        }
+        let callback: CallbackParams =
+            serde_json::from_value(envelope.params.ok_or(RpcError::InvalidParams)?)
+                .map_err(|_| RpcError::InvalidParams)?;
+        if callback.operation_id != state.operation_id
+            || callback.worker_generation != state.generation
+        {
+            return Err(RpcError::InvalidRequest);
+        }
+        if !callback.connection_ref.starts_with("cr_") {
+            return Err(RpcError::InvalidParams);
+        }
+        validate_action(&callback.action)?;
+        Ok(callback)
+    }
+
+    #[test]
+    fn strict_v2_ndjson_rejects_bad_shapes_duplicates_unknown_fields_and_overflow() {
+        let valid = format!("{{\"jsonrpc\":\"2.0\",\"id\":\"{}\",\"method\":\"agent.executeRead\",\"params\":{{}}}}\n", uuid::Uuid::new_v4());
+        assert!(decode_frame(valid.as_bytes()).is_ok());
+        assert_eq!(decode_frame(b"[]\n").unwrap_err(), RpcError::InvalidRequest);
+        assert_eq!(decode_frame(b"{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\",\"id\":\"00000000-0000-4000-8000-000000000000\",\"result\":{}}\n").unwrap_err(), RpcError::InvalidRequest);
+        assert_eq!(decode_frame(b"{\"jsonrpc\":\"2.0\",\"id\":\"00000000-0000-4000-8000-000000000000\",\"wat\":true}\n").unwrap_err(), RpcError::InvalidRequest);
+        assert_eq!(decode_frame(b"{}").unwrap_err(), RpcError::InvalidRequest);
+        assert_eq!(
+            decode_frame(&vec![b'a'; MAX_V2_FRAME + 1]).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn v2_read_action_is_fixed_and_projection_is_bounded_and_host_owned() {
+        let mut projection = Projection {
+            columns: vec![ProjectionColumn {
+                name: "state".into(),
+                value_type: "text".into(),
+            }],
+            rows: vec![vec![Some("ready".into())]],
+            row_count: 1,
+            truncated: false,
+        };
+        validate_projection(&projection).expect("bounded projection");
+        projection.row_count = 2;
+        assert_eq!(
+            validate_projection(&projection).unwrap_err(),
+            RpcError::InvalidParams
+        );
+        projection.row_count = 1;
+        projection.rows[0][0] = Some("x".repeat(MAX_CELL_BYTES + 1));
+        assert_eq!(
+            validate_projection(&projection).unwrap_err(),
+            RpcError::InvalidParams
+        );
+        let forbidden = format!("{{\"jsonrpc\":\"2.0\",\"id\":\"{}\",\"method\":\"agent.executeRead\",\"params\":{{\"workerGeneration\":7,\"connectionRef\":\"cr_x\",\"timeoutMs\":1000,\"action\":{{\"kind\":\"readRows\",\"namespace\":\"public\",\"name\":\"t\",\"limit\":1,\"sql\":\"DROP TABLE t\"}}}}}}", uuid::Uuid::new_v4());
+        assert!(validate_operation(&forbidden, 7).is_err());
+    }
+
+    #[test]
+    fn v2_callback_and_terminal_are_bound_to_operation_and_worker_generation() {
+        let operation = uuid::Uuid::new_v4().to_string();
+        let callback_id = uuid::Uuid::new_v4().to_string();
+        let mut state = OperationState::new(4, operation.clone()).expect("state");
+        let callback = format!("{{\"jsonrpc\":\"2.0\",\"id\":\"{}\",\"method\":\"host.consumeRead\",\"params\":{{\"operationId\":\"{}\",\"workerGeneration\":4,\"connectionRef\":\"cr_test\",\"action\":{{\"kind\":\"listNamespaces\",\"limit\":10}}}}}}", callback_id, operation);
+        assert!(parse_callback(&callback, &state).is_ok());
+        state
+            .register_callback(&callback_id)
+            .expect("register a unique callback id");
+        assert_eq!(
+            state.register_callback(&callback_id).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(
+            state.accept_callback_response(&callback_id, 3).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        state
+            .accept_callback_response(&callback_id, 4)
+            .expect("first callback completion");
+        assert_eq!(
+            state.accept_callback_response(&callback_id, 4).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(
+            state.finish(Terminal::Completed, 5).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        state
+            .finish(Terminal::Completed, 4)
+            .expect("single terminal");
+        assert_eq!(
+            state.finish(Terminal::Completed, 4).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+
+        let mut failed = OperationState::new(4, uuid::Uuid::new_v4().to_string()).expect("state");
+        failed.finish(Terminal::Failed, 4).expect("failed terminal");
+        assert_eq!(
+            failed.finish(Terminal::Failed, 4).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn v2_cancel_and_terminal_close_exactly_once_and_reject_replay() {
+        let mut state = OperationState::new(9, uuid::Uuid::new_v4().to_string()).expect("state");
+        let cancel_id = uuid::Uuid::new_v4().to_string();
+        state
+            .accept_cancel_ack(&cancel_id, 9, &cancel_id)
+            .expect("ack");
+        state.finish(Terminal::Cancelled, 9).expect("terminal");
+        assert!(state.cancellation_closed());
+        assert_eq!(
+            state
+                .accept_cancel_ack(&cancel_id, 9, &cancel_id)
+                .unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(
+            state.finish(Terminal::Cancelled, 9).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(
+            state
+                .accept_cancel_ack(&cancel_id, 10, &cancel_id)
+                .unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        let mut bounded = OperationState::new(9, uuid::Uuid::new_v4().to_string()).expect("state");
+        assert!(bounded.add_bytes(MAX_V2_OPERATION_BYTES).is_ok());
+        assert_eq!(bounded.add_bytes(1).unwrap_err(), RpcError::InvalidParams);
+    }
 }

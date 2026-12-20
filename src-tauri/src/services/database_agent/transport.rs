@@ -207,11 +207,13 @@ fn decode(request: &Request, frame: &str) -> Result<Reply, RpcError> {
 
 /// v2 的纯协议状态机。它与现有 v1 生产 Transport 分离，直到独立验收和后续
 /// 受限 worker 接线完成前，不会改变 DesktopHost 的 fail-closed 行为。
-#[cfg(test)]
-mod v2_protocol {
+pub(super) mod v2_protocol {
     use super::*;
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::collections::HashSet;
+    use std::{future::Future, pin::Pin, time::Duration};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+    use tokio_util::sync::CancellationToken;
 
     const V2: &str = "2.0";
     const MAX_V2_FRAME: usize = 1024 * 1024;
@@ -221,7 +223,7 @@ mod v2_protocol {
     const MAX_ROWS: usize = 200;
     const MAX_CELL_BYTES: usize = 1024;
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Envelope {
         jsonrpc: String,
@@ -245,9 +247,9 @@ mod v2_protocol {
         action: ReadAction,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-    enum ReadAction {
+    pub(super) enum ReadAction {
         TestConnection,
         ListNamespaces {
             limit: u16,
@@ -268,29 +270,29 @@ mod v2_protocol {
         },
     }
 
-    #[derive(Debug, Deserialize, Serialize)]
+    #[derive(Debug, Clone, Deserialize, Serialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Projection {
-        columns: Vec<ProjectionColumn>,
-        rows: Vec<Vec<Option<String>>>,
-        row_count: u32,
-        truncated: bool,
+    pub(super) struct Projection {
+        pub(super) columns: Vec<ProjectionColumn>,
+        pub(super) rows: Vec<Vec<Option<String>>>,
+        pub(super) row_count: u32,
+        pub(super) truncated: bool,
     }
 
-    #[derive(Debug, Deserialize, Serialize)]
+    #[derive(Debug, Clone, Deserialize, Serialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct ProjectionColumn {
-        name: String,
-        value_type: String,
+    pub(super) struct ProjectionColumn {
+        pub(super) name: String,
+        pub(super) value_type: String,
     }
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct CallbackParams {
-        operation_id: String,
-        worker_generation: u64,
-        connection_ref: String,
-        action: ReadAction,
+    pub(super) struct CallbackParams {
+        pub(super) operation_id: String,
+        pub(super) worker_generation: u64,
+        pub(super) connection_ref: String,
+        pub(super) action: ReadAction,
     }
 
     #[derive(Debug, Deserialize)]
@@ -368,7 +370,6 @@ mod v2_protocol {
             if generation != self.generation
                 || id != expected
                 || self.cancel_accepted
-                || self.callback_completed
                 || self.terminal.is_some()
             {
                 return Err(RpcError::InvalidRequest);
@@ -554,6 +555,549 @@ mod v2_protocol {
         }
         validate_action(&callback.action)?;
         Ok(callback)
+    }
+
+    type CallbackFuture = Pin<Box<dyn Future<Output = Result<Projection, RpcError>> + Send>>;
+
+    /// Sustained host-side v2 transport over an injected asynchronous byte stream.
+    /// This type is intentionally not wired into DesktopHost in this batch.
+    pub(super) struct HostTransport<R, W> {
+        reader: FrameReader<R>,
+        writer: W,
+        generation: u64,
+        negotiated: bool,
+        poisoned: bool,
+        session_ids: HashSet<String>,
+    }
+
+    impl<R, W> HostTransport<R, W>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        pub(super) fn new(reader: R, writer: W, generation: u64) -> Self {
+            Self {
+                reader: FrameReader::new(reader),
+                writer,
+                generation,
+                negotiated: false,
+                poisoned: false,
+                session_ids: HashSet::new(),
+            }
+        }
+
+        pub(super) async fn negotiate(&mut self, deadline: Instant) -> Result<(), RpcError> {
+            if self.poisoned {
+                return Err(RpcError::AgentUnavailable);
+            }
+            if self.negotiated {
+                return Err(RpcError::InvalidRequest);
+            }
+            self.poisoned = true;
+            let result = self.negotiate_inner(deadline).await;
+            if result.is_ok() {
+                self.poisoned = false;
+            }
+            result
+        }
+
+        async fn negotiate_inner(&mut self, deadline: Instant) -> Result<(), RpcError> {
+            let id = fresh_id(&mut self.session_ids)?;
+            self.write_value(
+                &json!({
+                    "jsonrpc": V2,
+                    "id": id,
+                    "method": "agent.negotiate",
+                    "params": {"supportedVersions": [V2]}
+                }),
+                deadline,
+                None,
+            )
+            .await?;
+            let response = self.read_response(&id, deadline, None).await?;
+            let result = response
+                .result
+                .ok_or_else(|| response_error(response.error))?;
+            let versions = result
+                .get("supportedVersions")
+                .and_then(Value::as_array)
+                .ok_or(RpcError::InvalidRequest)?;
+            if !versions.iter().any(|value| value.as_str() == Some(V2)) {
+                return Err(RpcError::VersionMismatch);
+            }
+            self.negotiated = true;
+            Ok(())
+        }
+
+        pub(super) async fn execute_read<F>(
+            &mut self,
+            connection_ref: String,
+            action: Value,
+            timeout_ms: u32,
+            cancellation: CancellationToken,
+            mut host_callback: F,
+        ) -> Result<Projection, RpcError>
+        where
+            F: FnMut(CallbackParams) -> CallbackFuture,
+        {
+            if self.poisoned {
+                return Err(RpcError::AgentUnavailable);
+            }
+            if !self.negotiated || timeout_ms == 0 || timeout_ms > 60_000 {
+                return Err(RpcError::InvalidParams);
+            }
+            let action: ReadAction =
+                serde_json::from_value(action).map_err(|_| RpcError::InvalidParams)?;
+            validate_action(&action)?;
+            if !connection_ref.starts_with("cr_") || connection_ref.len() > 64 {
+                return Err(RpcError::InvalidParams);
+            }
+            let operation_id = fresh_id(&mut self.session_ids)?;
+            let mut state = OperationState::new(self.generation, operation_id.clone())?;
+            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            let action_value = serde_json::to_value(&action).map_err(|_| RpcError::Internal)?;
+            let execute = json!({
+                "jsonrpc": V2,
+                "id": operation_id,
+                "method": "agent.executeRead",
+                "params": {
+                    "workerGeneration": self.generation,
+                    "connectionRef": connection_ref,
+                    "timeoutMs": timeout_ms,
+                    "action": action_value
+                }
+            });
+            self.poisoned = true;
+            self.write_value(&execute, deadline, Some(&mut state))
+                .await?;
+
+            let mut cancel_id: Option<String> = None;
+            let mut cancel_ack: Option<String> = None;
+            let mut cancel_deadline = None;
+            let mut interrupt_reason = None;
+            let mut terminal: Option<Terminal> = None;
+            let mut projection = None;
+            loop {
+                let frame = if let Some(grace_deadline) = cancel_deadline {
+                    tokio::time::timeout_at(grace_deadline, self.reader.read_frame())
+                        .await
+                        .map_err(|_| RpcError::AgentUnavailable)??
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            interrupt_reason = Some(RpcError::Cancelled);
+                            let (id, grace) = self.send_cancel(&operation_id, &mut state).await?;
+                            cancel_id = Some(id);
+                            cancel_deadline = Some(grace);
+                            continue;
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            interrupt_reason = Some(RpcError::OperationTimeout);
+                            let (id, grace) = self.send_cancel(&operation_id, &mut state).await?;
+                            cancel_id = Some(id);
+                            cancel_deadline = Some(grace);
+                            continue;
+                        }
+                        frame = self.reader.read_frame() => frame?,
+                    }
+                };
+                state.add_bytes(frame.len())?;
+                if let Some(cancel_request_id) = cancel_id.as_ref() {
+                    let message = decode_frame(&frame)?;
+                    if message.method.is_some() {
+                        // A terminal closes worker callback authority. Keep the
+                        // transport poisoned if a callback arrives while its
+                        // cancellation acknowledgement is still outstanding.
+                        if terminal.is_some() {
+                            return Err(RpcError::InvalidRequest);
+                        }
+                        self.handle_callback(
+                            message,
+                            &operation_id,
+                            &connection_ref,
+                            &action,
+                            &mut state,
+                            &cancellation,
+                            cancel_deadline.unwrap_or(deadline),
+                            &mut host_callback,
+                            Some(RpcError::Cancelled),
+                        )
+                        .await?;
+                        continue;
+                    }
+                    if message.id == *cancel_request_id {
+                        if cancel_ack.is_some() {
+                            return Err(RpcError::InvalidRequest);
+                        }
+                        let result = message
+                            .result
+                            .ok_or_else(|| response_error(message.error))?;
+                        let outcome = result
+                            .get("outcome")
+                            .and_then(Value::as_str)
+                            .ok_or(RpcError::InvalidRequest)?;
+                        if !matches!(outcome, "accepted" | "notPending") {
+                            return Err(RpcError::InvalidRequest);
+                        }
+                        if outcome == "accepted" {
+                            state.accept_cancel_ack(
+                                cancel_request_id,
+                                self.generation,
+                                cancel_request_id,
+                            )?;
+                        }
+                        cancel_ack = Some(outcome.to_owned());
+                        if let Some(terminal) = terminal {
+                            let result = finish_result(
+                                &mut state,
+                                self.generation,
+                                Some(terminal),
+                                projection,
+                            );
+                            let result = match (outcome, result, interrupt_reason) {
+                                (
+                                    "accepted",
+                                    Err(RpcError::Cancelled),
+                                    Some(RpcError::OperationTimeout),
+                                ) => Err(RpcError::OperationTimeout),
+                                ("accepted", Err(RpcError::Cancelled), _) => {
+                                    Err(RpcError::Cancelled)
+                                }
+                                (_, result, _) => result,
+                            };
+                            if state.terminal.is_some() && cancel_ack.is_some() {
+                                self.poisoned = false;
+                            }
+                            return result;
+                        }
+                        continue;
+                    }
+                    if message.id == operation_id {
+                        if terminal.is_some() {
+                            return Err(RpcError::InvalidRequest);
+                        }
+                        terminal = Some(parse_terminal(message, self.generation, &state, true)?);
+                    } else {
+                        return Err(RpcError::InvalidRequest);
+                    }
+                    if cancel_ack.is_some() {
+                        let outcome = cancel_ack.as_deref().unwrap_or_default();
+                        let result =
+                            finish_result(&mut state, self.generation, terminal, projection);
+                        let result = match (outcome, result, interrupt_reason) {
+                            (
+                                "accepted",
+                                Err(RpcError::Cancelled),
+                                Some(RpcError::OperationTimeout),
+                            ) => Err(RpcError::OperationTimeout),
+                            ("accepted", Err(RpcError::Cancelled), _) => Err(RpcError::Cancelled),
+                            (_, result, _) => result,
+                        };
+                        if state.terminal.is_some() && cancel_ack.is_some() {
+                            self.poisoned = false;
+                        }
+                        return result;
+                    }
+                    continue;
+                }
+
+                let message = decode_frame(&frame)?;
+                if message.method.is_some() {
+                    let handled = self
+                        .handle_callback(
+                            message,
+                            &operation_id,
+                            &connection_ref,
+                            &action,
+                            &mut state,
+                            &cancellation,
+                            deadline,
+                            &mut host_callback,
+                            None,
+                        )
+                        .await;
+                    match handled {
+                        Ok((Some(value), None)) => projection = Some(value),
+                        Ok((None, None)) => return Err(RpcError::InvalidRequest),
+                        Ok((
+                            None,
+                            Some(reason @ (RpcError::Cancelled | RpcError::OperationTimeout)),
+                        )) => {
+                            interrupt_reason = Some(reason);
+                            let (id, grace) = self.send_cancel(&operation_id, &mut state).await?;
+                            cancel_id = Some(id);
+                            cancel_deadline = Some(grace);
+                            continue;
+                        }
+                        Ok((_, Some(reason))) => return Err(reason),
+                        Err(reason) => return Err(reason),
+                    }
+                    continue;
+                }
+                if message.id != operation_id || terminal.is_some() {
+                    return Err(RpcError::InvalidRequest);
+                }
+                terminal = Some(parse_terminal(message, self.generation, &state, false)?);
+                let result = finish_result(&mut state, self.generation, terminal, projection);
+                if result.is_ok() {
+                    self.poisoned = false;
+                }
+                return result;
+            }
+        }
+
+        async fn handle_callback<F>(
+            &mut self,
+            message: Envelope,
+            operation_id: &str,
+            connection_ref: &str,
+            expected_action: &ReadAction,
+            state: &mut OperationState,
+            cancellation: &CancellationToken,
+            deadline: Instant,
+            host_callback: &mut F,
+            forced_error: Option<RpcError>,
+        ) -> Result<(Option<Projection>, Option<RpcError>), RpcError>
+        where
+            F: FnMut(CallbackParams) -> CallbackFuture,
+        {
+            let callback_id = message.id.clone();
+            let raw = serde_json::to_string(&message).map_err(|_| RpcError::Internal)?;
+            let callback = parse_callback(&raw, state)?;
+            if callback.operation_id != operation_id
+                || callback.worker_generation != self.generation
+                || callback.connection_ref != connection_ref
+                || callback.action != *expected_action
+            {
+                return Err(RpcError::InvalidRequest);
+            }
+            if !self.session_ids.insert(callback_id.clone()) {
+                return Err(RpcError::InvalidRequest);
+            }
+            state.register_callback(&callback_id)?;
+            let result = if let Some(error) = forced_error {
+                Err(error)
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => Err(RpcError::Cancelled),
+                    _ = tokio::time::sleep_until(deadline) => Err(RpcError::OperationTimeout),
+                    value = host_callback(callback) => value,
+                }
+            };
+            let (response, projection, callback_error) = match result {
+                Ok(projection) => {
+                    validate_projection(&projection)?;
+                    state.accept_callback_response(&callback_id, self.generation)?;
+                    (
+                        json!({"jsonrpc":V2,"id":callback_id,"result":projection}),
+                        Some(projection),
+                        None,
+                    )
+                }
+                Err(error) => {
+                    if !matches!(error, RpcError::Cancelled | RpcError::OperationTimeout)
+                        && !state.cancel_accepted
+                    {
+                        state.accept_callback_response(&callback_id, self.generation)?;
+                    }
+                    (
+                        json!({"jsonrpc":V2,"id":callback_id,"error":wire_error(error)}),
+                        None,
+                        Some(error),
+                    )
+                }
+            };
+            let response_deadline = if matches!(
+                callback_error.as_ref(),
+                Some(RpcError::Cancelled | RpcError::OperationTimeout)
+            ) {
+                Instant::now() + super::CANCEL_GRACE
+            } else {
+                deadline
+            };
+            self.write_value(&response, response_deadline, Some(state))
+                .await?;
+            Ok((projection, callback_error))
+        }
+
+        async fn send_cancel(
+            &mut self,
+            operation_id: &str,
+            state: &mut OperationState,
+        ) -> Result<(String, Instant), RpcError> {
+            let cancel_id = fresh_id(&mut self.session_ids)?;
+            let cancel = json!({
+                "jsonrpc": V2,
+                "id": cancel_id,
+                "method": "agent.cancel",
+                "params": {"operationId": operation_id, "workerGeneration": self.generation}
+            });
+            let deadline = Instant::now() + super::CANCEL_GRACE;
+            self.write_value(&cancel, deadline, Some(state)).await?;
+            Ok((cancel_id, deadline))
+        }
+
+        async fn write_value(
+            &mut self,
+            value: &Value,
+            deadline: Instant,
+            state: Option<&mut OperationState>,
+        ) -> Result<(), RpcError> {
+            let mut frame = serde_json::to_vec(value).map_err(|_| RpcError::Internal)?;
+            frame.push(b'\n');
+            if frame.len() > MAX_V2_FRAME {
+                return Err(RpcError::InvalidParams);
+            }
+            if let Some(state) = state {
+                state.add_bytes(frame.len())?;
+            }
+            tokio::time::timeout_at(deadline, async {
+                self.writer.write_all(&frame).await?;
+                self.writer.flush().await
+            })
+            .await
+            .map_err(|_| RpcError::OperationTimeout)?
+            .map_err(|_| RpcError::AgentUnavailable)
+        }
+
+        async fn read_response(
+            &mut self,
+            expected_id: &str,
+            deadline: Instant,
+            state: Option<&mut OperationState>,
+        ) -> Result<Envelope, RpcError> {
+            let frame = tokio::time::timeout_at(deadline, self.reader.read_frame())
+                .await
+                .map_err(|_| RpcError::OperationTimeout)??;
+            if let Some(state) = state {
+                state.add_bytes(frame.len())?;
+            }
+            let message = decode_frame(&frame)?;
+            if message.method.is_some() || message.id != expected_id {
+                return Err(RpcError::InvalidRequest);
+            }
+            Ok(message)
+        }
+    }
+
+    struct FrameReader<R> {
+        inner: BufReader<R>,
+        pending: Vec<u8>,
+    }
+
+    impl<R: AsyncRead + Unpin> FrameReader<R> {
+        fn new(inner: R) -> Self {
+            Self {
+                inner: BufReader::new(inner),
+                pending: Vec::new(),
+            }
+        }
+
+        async fn read_frame(&mut self) -> Result<Vec<u8>, RpcError> {
+            loop {
+                let available = self
+                    .inner
+                    .fill_buf()
+                    .await
+                    .map_err(|_| RpcError::AgentUnavailable)?;
+                if available.is_empty() {
+                    return Err(if self.pending.is_empty() {
+                        RpcError::AgentUnavailable
+                    } else {
+                        RpcError::InvalidRequest
+                    });
+                }
+                let newline = available.iter().position(|byte| *byte == b'\n');
+                let count = newline.map_or(available.len(), |index| index + 1);
+                if self.pending.len().saturating_add(count) > MAX_V2_FRAME {
+                    return Err(RpcError::InvalidRequest);
+                }
+                self.pending.extend_from_slice(&available[..count]);
+                self.inner.consume(count);
+                if newline.is_some() {
+                    return Ok(std::mem::take(&mut self.pending));
+                }
+            }
+        }
+    }
+
+    fn fresh_id(seen: &mut HashSet<String>) -> Result<String, RpcError> {
+        for _ in 0..8 {
+            let id = uuid::Uuid::new_v4().to_string();
+            if seen.insert(id.clone()) {
+                return Ok(id);
+            }
+        }
+        Err(RpcError::Internal)
+    }
+
+    fn response_error(error: Option<Value>) -> RpcError {
+        let code = error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_i64);
+        match code {
+            Some(-32001) => RpcError::VersionMismatch,
+            Some(-32002) => RpcError::NegotiationRequired,
+            Some(-32003) => RpcError::Unsupported,
+            Some(-32004) => RpcError::AuthRequired,
+            Some(-32005) => RpcError::ConnectTimeout,
+            Some(-32006) => RpcError::OperationTimeout,
+            Some(-32007) => RpcError::Cancelled,
+            Some(-32008) => RpcError::PolicyBlocked,
+            Some(-32602) => RpcError::InvalidParams,
+            _ => RpcError::RemoteFailure,
+        }
+    }
+
+    fn wire_error(error: RpcError) -> Value {
+        let code = match error {
+            RpcError::Cancelled => -32007,
+            RpcError::OperationTimeout => -32006,
+            RpcError::PolicyBlocked => -32008,
+            RpcError::InvalidParams => -32602,
+            _ => -32603,
+        };
+        json!({"code":code,"message":"Host callback failed"})
+    }
+
+    fn parse_terminal(
+        message: Envelope,
+        generation: u64,
+        state: &OperationState,
+        cancellation_requested: bool,
+    ) -> Result<Terminal, RpcError> {
+        let result = message
+            .result
+            .ok_or_else(|| response_error(message.error))?;
+        if result.get("workerGeneration").and_then(Value::as_u64) != Some(generation) {
+            return Err(RpcError::InvalidRequest);
+        }
+        match result.get("status").and_then(Value::as_str) {
+            Some("completed") if state.callback_completed => Ok(Terminal::Completed),
+            Some("cancelled") if state.cancel_accepted || cancellation_requested => {
+                Ok(Terminal::Cancelled)
+            }
+            Some("failed") => Ok(Terminal::Failed),
+            _ => Err(RpcError::InvalidRequest),
+        }
+    }
+
+    fn finish_result(
+        state: &mut OperationState,
+        generation: u64,
+        terminal: Option<Terminal>,
+        projection: Option<Projection>,
+    ) -> Result<Projection, RpcError> {
+        let terminal = terminal.ok_or(RpcError::InvalidRequest)?;
+        state.finish(terminal, generation)?;
+        match terminal {
+            Terminal::Completed => projection.ok_or(RpcError::InvalidRequest),
+            Terminal::Cancelled => Err(RpcError::Cancelled),
+            Terminal::Failed => Err(RpcError::RemoteFailure),
+        }
     }
 
     #[test]
@@ -756,6 +1300,635 @@ mod v2_protocol {
         assert!(state.cancellation_closed());
         assert_eq!(
             state.finish(Terminal::Cancelled, 15).unwrap_err(),
+            RpcError::InvalidRequest
+        );
+    }
+
+    fn test_projection() -> Projection {
+        Projection {
+            columns: vec![ProjectionColumn {
+                name: "status".into(),
+                value_type: "text".into(),
+            }],
+            rows: vec![vec![Some("ready".into())]],
+            row_count: 1,
+            truncated: false,
+        }
+    }
+
+    async fn read_json_line<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Value {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .expect("fixture receives a complete host frame");
+        serde_json::from_str(&line).expect("host frame is JSON")
+    }
+
+    async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value: Value) {
+        let mut bytes = serde_json::to_vec(&value).expect("fixture JSON serializes");
+        bytes.push(b'\n');
+        writer
+            .write_all(&bytes)
+            .await
+            .expect("fixture writes a complete frame");
+    }
+
+    #[tokio::test]
+    async fn injected_duplex_transport_negotiates_and_routes_callback_by_operation_id() {
+        let (host_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+        let (host_reader, host_writer) = tokio::io::split(host_stream);
+        let (worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
+        let mut worker_reader = BufReader::new(worker_reader);
+        let mut host = HostTransport::new(host_reader, host_writer, 23);
+
+        let worker = tokio::spawn(async move {
+            let negotiate = read_json_line(&mut worker_reader).await;
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc": V2,
+                    "id": negotiate["id"],
+                    "result": {"supportedVersions": [V2]}
+                }),
+            )
+            .await;
+
+            let execute = read_json_line(&mut worker_reader).await;
+            let operation_id = execute["id"].as_str().expect("operation id");
+            let callback_id = uuid::Uuid::new_v4().to_string();
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc": V2,
+                    "id": callback_id,
+                    "method": "host.consumeRead",
+                    "params": {
+                        "operationId": operation_id,
+                        "workerGeneration": 23,
+                        "connectionRef": "cr_fixture",
+                        "action": {"kind": "testConnection"}
+                    }
+                }),
+            )
+            .await;
+
+            let callback_response = read_json_line(&mut worker_reader).await;
+            assert_eq!(callback_response["id"], callback_id);
+            assert_eq!(callback_response["result"]["rowCount"], 1);
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc": V2,
+                    "id": operation_id,
+                    "result": {"workerGeneration": 23, "status": "completed"}
+                }),
+            )
+            .await;
+        });
+
+        host.negotiate(Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("v2 negotiation succeeds over injected duplex stream");
+        let projection = host
+            .execute_read(
+                "cr_fixture".into(),
+                json!({"kind": "testConnection"}),
+                2_000,
+                CancellationToken::new(),
+                |_| Box::pin(async { Ok(test_projection()) }),
+            )
+            .await
+            .expect("callback and operation result are correlated");
+        assert_eq!(projection.rows[0][0].as_deref(), Some("ready"));
+        worker.await.expect("worker fixture completes");
+    }
+
+    #[tokio::test]
+    async fn injected_duplex_transport_accepts_terminal_before_cancel_ack() {
+        let (host_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+        let (host_reader, host_writer) = tokio::io::split(host_stream);
+        let (worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
+        let mut worker_reader = BufReader::new(worker_reader);
+        let mut host = HostTransport::new(host_reader, host_writer, 24);
+        let cancellation = CancellationToken::new();
+        let callback_cancellation = cancellation.clone();
+        let (callback_sent_tx, callback_sent_rx) = tokio::sync::oneshot::channel();
+
+        let worker = tokio::spawn(async move {
+            let negotiate = read_json_line(&mut worker_reader).await;
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc": V2,
+                    "id": negotiate["id"],
+                    "result": {"supportedVersions": [V2]}
+                }),
+            )
+            .await;
+            let execute = read_json_line(&mut worker_reader).await;
+            let operation_id = execute["id"].as_str().expect("operation id").to_owned();
+            let callback_id = uuid::Uuid::new_v4().to_string();
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc": V2,
+                    "id": callback_id,
+                    "method": "host.consumeRead",
+                    "params": {
+                        "operationId": operation_id,
+                        "workerGeneration": 24,
+                        "connectionRef": "cr_fixture",
+                        "action": {"kind": "testConnection"}
+                    }
+                }),
+            )
+            .await;
+            let _ = callback_sent_tx.send(());
+            let callback_response = read_json_line(&mut worker_reader).await;
+            assert_eq!(callback_response["error"]["code"], -32007);
+            let cancel = read_json_line(&mut worker_reader).await;
+            assert_eq!(cancel["method"], "agent.cancel");
+            let cancel_id = cancel["id"].as_str().expect("cancel id").to_owned();
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc": V2,
+                    "id": operation_id,
+                    "result": {"workerGeneration": 24, "status": "cancelled"}
+                }),
+            )
+            .await;
+            write_json_line(
+                &mut worker_writer,
+                json!({"jsonrpc":V2,"id":cancel_id,"result":{"outcome":"accepted"}}),
+            )
+            .await;
+        });
+
+        host.negotiate(Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("v2 negotiation succeeds");
+        let execution = host.execute_read(
+            "cr_fixture".into(),
+            json!({"kind": "testConnection"}),
+            2_000,
+            cancellation.clone(),
+            move |_| {
+                let token = callback_cancellation.clone();
+                Box::pin(async move {
+                    token.cancelled().await;
+                    Err(RpcError::Cancelled)
+                })
+            },
+        );
+        tokio::pin!(execution);
+        tokio::select! {
+            biased;
+            result = &mut execution => panic!("execution ended before callback fixture: {result:?}"),
+            sent = callback_sent_rx => sent.expect("worker sent the callback"),
+        }
+        cancellation.cancel();
+        let result = execution.await;
+        assert_eq!(result.unwrap_err(), RpcError::Cancelled);
+        worker.await.expect("worker fixture completes");
+    }
+
+    #[tokio::test]
+    async fn late_callback_after_terminal_keeps_cancelled_transport_poisoned() {
+        let (host_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+        let (host_reader, host_writer) = tokio::io::split(host_stream);
+        let (worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
+        let mut worker_reader = BufReader::new(worker_reader);
+        let mut host = HostTransport::new(host_reader, host_writer, 25);
+        let cancellation = CancellationToken::new();
+        let test_cancellation = cancellation.clone();
+        let (execute_seen_tx, execute_seen_rx) = tokio::sync::oneshot::channel();
+
+        let worker = tokio::spawn(async move {
+            let negotiate = read_json_line(&mut worker_reader).await;
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc":V2,
+                    "id":negotiate["id"],
+                    "result":{"supportedVersions":[V2]}
+                }),
+            )
+            .await;
+
+            let execute = read_json_line(&mut worker_reader).await;
+            let operation_id = execute["id"].as_str().expect("operation id").to_owned();
+            let _ = execute_seen_tx.send(());
+            let cancel = read_json_line(&mut worker_reader).await;
+            assert_eq!(cancel["method"], "agent.cancel");
+            let cancel_id = cancel["id"].as_str().expect("cancel id").to_owned();
+
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc":V2,
+                    "id":operation_id,
+                    "result":{"workerGeneration":25,"status":"cancelled"}
+                }),
+            )
+            .await;
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc":V2,
+                    "id":uuid::Uuid::new_v4().to_string(),
+                    "method":"host.consumeRead",
+                    "params":{
+                        "operationId":execute["id"],
+                        "workerGeneration":25,
+                        "connectionRef":"cr_fixture",
+                        "action":{"kind":"testConnection"}
+                    }
+                }),
+            )
+            .await;
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc":V2,
+                    "id":cancel_id,
+                    "result":{"outcome":"accepted"}
+                }),
+            )
+            .await;
+
+            let mut next = [0_u8; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), worker_reader.read(&mut next))
+                    .await
+                    .is_err(),
+                "host must not answer a callback after the terminal or write a later operation"
+            );
+        });
+
+        host.negotiate(Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("negotiation succeeds");
+        let result = {
+            let execution = host.execute_read(
+                "cr_fixture".into(),
+                json!({"kind":"testConnection"}),
+                2_000,
+                cancellation,
+                |_| Box::pin(async { Ok(test_projection()) }),
+            );
+            tokio::pin!(execution);
+            tokio::select! {
+                biased;
+                result = &mut execution => panic!("operation ended before cancellation: {result:?}"),
+                seen = execute_seen_rx => seen.expect("worker observed operation request"),
+            }
+            test_cancellation.cancel();
+            execution.await.unwrap_err()
+        };
+
+        assert_eq!(result, RpcError::InvalidRequest);
+        assert!(host.poisoned, "late callback must keep transport poisoned");
+        assert_eq!(
+            host.execute_read(
+                "cr_fixture".into(),
+                json!({"kind":"testConnection"}),
+                1_000,
+                CancellationToken::new(),
+                |_| Box::pin(async { Ok(test_projection()) }),
+            )
+            .await
+            .unwrap_err(),
+            RpcError::AgentUnavailable
+        );
+        worker.await.expect("worker fixture completes");
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_callback_response_is_sent_closes_cancel_handshake() {
+        let (host_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+        let (host_reader, host_writer) = tokio::io::split(host_stream);
+        let (worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
+        let mut worker_reader = BufReader::new(worker_reader);
+        let mut host = HostTransport::new(host_reader, host_writer, 31);
+        let cancellation = CancellationToken::new();
+        let test_cancellation = cancellation.clone();
+        let (callback_response_seen_tx, callback_response_seen_rx) =
+            tokio::sync::oneshot::channel();
+
+        let worker = tokio::spawn(async move {
+            let negotiate = read_json_line(&mut worker_reader).await;
+            write_json_line(
+                &mut worker_writer,
+                json!({"jsonrpc":V2,"id":negotiate["id"],"result":{"supportedVersions":[V2]}}),
+            )
+            .await;
+            let execute = read_json_line(&mut worker_reader).await;
+            let operation_id = execute["id"].as_str().expect("operation id").to_owned();
+            let callback_id = uuid::Uuid::new_v4().to_string();
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc":V2,
+                    "id":callback_id,
+                    "method":"host.consumeRead",
+                    "params":{
+                        "operationId":operation_id,
+                        "workerGeneration":31,
+                        "connectionRef":"cr_fixture",
+                        "action":{"kind":"testConnection"}
+                    }
+                }),
+            )
+            .await;
+            let callback_response = read_json_line(&mut worker_reader).await;
+            assert_eq!(callback_response["result"]["rowCount"], 1);
+            let _ = callback_response_seen_tx.send(());
+            let cancel = read_json_line(&mut worker_reader).await;
+            assert_eq!(cancel["method"], "agent.cancel");
+            let cancel_id = cancel["id"].as_str().expect("cancel id").to_owned();
+            write_json_line(
+                &mut worker_writer,
+                json!({"jsonrpc":V2,"id":operation_id,"result":{"workerGeneration":31,"status":"cancelled"}}),
+            )
+            .await;
+            write_json_line(
+                &mut worker_writer,
+                json!({"jsonrpc":V2,"id":cancel_id,"result":{"outcome":"accepted"}}),
+            )
+            .await;
+        });
+
+        host.negotiate(Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("negotiation succeeds");
+        let result = {
+            let execution = host.execute_read(
+                "cr_fixture".into(),
+                json!({"kind":"testConnection"}),
+                2_000,
+                cancellation,
+                |_| Box::pin(async { Ok(test_projection()) }),
+            );
+            tokio::pin!(execution);
+            tokio::select! {
+                biased;
+                result = &mut execution => panic!("operation ended before cancellation: {result:?}"),
+                seen = callback_response_seen_rx => seen.expect("worker observed callback response"),
+            }
+            test_cancellation.cancel();
+            execution.await.unwrap_err()
+        };
+        assert_eq!(result, RpcError::Cancelled);
+        assert!(
+            !host.poisoned,
+            "a fully closed cancel handshake is reusable"
+        );
+        worker.await.expect("worker fixture completes");
+    }
+
+    #[tokio::test]
+    async fn operation_timeout_after_callback_response_sends_cancel_and_waits_for_terminal() {
+        let (host_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+        let (host_reader, host_writer) = tokio::io::split(host_stream);
+        let (worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
+        let mut worker_reader = BufReader::new(worker_reader);
+        let mut host = HostTransport::new(host_reader, host_writer, 32);
+        let (callback_response_seen_tx, callback_response_seen_rx) =
+            tokio::sync::oneshot::channel();
+
+        let worker = tokio::spawn(async move {
+            let negotiate = read_json_line(&mut worker_reader).await;
+            write_json_line(
+                &mut worker_writer,
+                json!({"jsonrpc":V2,"id":negotiate["id"],"result":{"supportedVersions":[V2]}}),
+            )
+            .await;
+            let execute = read_json_line(&mut worker_reader).await;
+            let operation_id = execute["id"].as_str().expect("operation id").to_owned();
+            let callback_id = uuid::Uuid::new_v4().to_string();
+            write_json_line(
+                &mut worker_writer,
+                json!({
+                    "jsonrpc":V2,
+                    "id":callback_id,
+                    "method":"host.consumeRead",
+                    "params":{
+                        "operationId":operation_id,
+                        "workerGeneration":32,
+                        "connectionRef":"cr_fixture",
+                        "action":{"kind":"testConnection"}
+                    }
+                }),
+            )
+            .await;
+            let callback_response = read_json_line(&mut worker_reader).await;
+            assert_eq!(callback_response["result"]["rowCount"], 1);
+            let _ = callback_response_seen_tx.send(());
+            let cancel = read_json_line(&mut worker_reader).await;
+            assert_eq!(cancel["method"], "agent.cancel");
+            let cancel_id = cancel["id"].as_str().expect("cancel id").to_owned();
+            // Deliberately reverse ACK/terminal order to exercise the dispatcher.
+            write_json_line(
+                &mut worker_writer,
+                json!({"jsonrpc":V2,"id":cancel_id,"result":{"outcome":"accepted"}}),
+            )
+            .await;
+            write_json_line(
+                &mut worker_writer,
+                json!({"jsonrpc":V2,"id":operation_id,"result":{"workerGeneration":32,"status":"cancelled"}}),
+            )
+            .await;
+        });
+
+        host.negotiate(Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("negotiation succeeds");
+        let result = {
+            let execution = host.execute_read(
+                "cr_fixture".into(),
+                json!({"kind":"testConnection"}),
+                80,
+                CancellationToken::new(),
+                |_| Box::pin(async { Ok(test_projection()) }),
+            );
+            tokio::pin!(execution);
+            tokio::select! {
+                biased;
+                result = &mut execution => panic!("operation ended before timeout: {result:?}"),
+                seen = callback_response_seen_rx => seen.expect("worker observed callback response"),
+            }
+            execution.await.unwrap_err()
+        };
+        assert_eq!(result, RpcError::OperationTimeout);
+        assert!(
+            !host.poisoned,
+            "timeout with an acknowledged cancellation and terminal is closed"
+        );
+        worker.await.expect("worker fixture completes");
+    }
+
+    #[tokio::test]
+    async fn malformed_response_poisons_transport_and_reuse_is_rejected_before_write() {
+        let (host_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+        let (host_reader, host_writer) = tokio::io::split(host_stream);
+        let (worker_reader, mut worker_writer) = tokio::io::split(worker_stream);
+        let mut worker_reader = BufReader::new(worker_reader);
+        let mut host = HostTransport::new(host_reader, host_writer, 33);
+
+        let worker = tokio::spawn(async move {
+            let negotiate = read_json_line(&mut worker_reader).await;
+            write_json_line(
+                &mut worker_writer,
+                json!({"jsonrpc":V2,"id":negotiate["id"],"result":{"supportedVersions":[V2]}}),
+            )
+            .await;
+            let _first_operation = read_json_line(&mut worker_reader).await;
+            worker_writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"bad\",\"result\":{}}\n")
+                .await
+                .expect("fixture writes malformed response");
+            let mut next = [0_u8; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), worker_reader.read(&mut next))
+                    .await
+                    .is_err(),
+                "poisoned transport must not send a second operation"
+            );
+        });
+
+        host.negotiate(Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("negotiation succeeds");
+        assert_eq!(
+            host.execute_read(
+                "cr_fixture".into(),
+                json!({"kind":"testConnection"}),
+                1_000,
+                CancellationToken::new(),
+                |_| Box::pin(async { Ok(test_projection()) }),
+            )
+            .await
+            .unwrap_err(),
+            RpcError::InvalidRequest
+        );
+        assert_eq!(
+            host.execute_read(
+                "cr_fixture".into(),
+                json!({"kind":"testConnection"}),
+                1_000,
+                CancellationToken::new(),
+                |_| Box::pin(async { Ok(test_projection()) }),
+            )
+            .await
+            .unwrap_err(),
+            RpcError::AgentUnavailable
+        );
+        worker.await.expect("worker fixture completes");
+    }
+
+    struct PartialStallWriter {
+        written_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        wrote_partial: bool,
+    }
+
+    impl AsyncWrite for PartialStallWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buffer: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.wrote_partial {
+                self.wrote_partial = true;
+                self.written_bytes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return std::task::Poll::Ready(Ok(buffer.len().min(1)));
+            }
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_write_timeout_poisons_transport_before_second_operation() {
+        let (_peer, reader) = tokio::io::duplex(64);
+        let written_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = PartialStallWriter {
+            written_bytes: written_bytes.clone(),
+            wrote_partial: false,
+        };
+        let mut host = HostTransport::new(reader, writer, 34);
+        host.negotiated = true;
+
+        assert_eq!(
+            host.execute_read(
+                "cr_fixture".into(),
+                json!({"kind":"testConnection"}),
+                40,
+                CancellationToken::new(),
+                |_| Box::pin(async { Ok(test_projection()) }),
+            )
+            .await
+            .unwrap_err(),
+            RpcError::OperationTimeout
+        );
+        let bytes_after_partial_write = written_bytes.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(bytes_after_partial_write, 1);
+        assert_eq!(
+            host.execute_read(
+                "cr_fixture".into(),
+                json!({"kind":"testConnection"}),
+                1_000,
+                CancellationToken::new(),
+                |_| Box::pin(async { Ok(test_projection()) }),
+            )
+            .await
+            .unwrap_err(),
+            RpcError::AgentUnavailable
+        );
+        assert_eq!(
+            written_bytes.load(std::sync::atomic::Ordering::SeqCst),
+            bytes_after_partial_write,
+            "second operation is rejected before touching the writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_reader_rejects_truncated_eof_and_oversized_frame() {
+        let (mut writer, reader) = tokio::io::duplex(MAX_V2_FRAME + 8);
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\"")
+            .await
+            .expect("fixture writes partial frame");
+        drop(writer);
+        let mut frame_reader = FrameReader::new(reader);
+        assert_eq!(
+            frame_reader.read_frame().await.unwrap_err(),
+            RpcError::InvalidRequest
+        );
+
+        let (mut writer, reader) = tokio::io::duplex(MAX_V2_FRAME + 8);
+        writer
+            .write_all(&vec![b'x'; MAX_V2_FRAME + 1])
+            .await
+            .expect("fixture writes oversized frame");
+        let mut frame_reader = FrameReader::new(reader);
+        assert_eq!(
+            frame_reader.read_frame().await.unwrap_err(),
             RpcError::InvalidRequest
         );
     }

@@ -468,6 +468,29 @@ impl log::Log for Capture {
 
 #[tokio::test]
 async fn transport_logs_only_fixed_events() {
+    // 日志全局只能注册一次。将捕获逻辑放到独立测试进程，避免与同 crate
+    // 其他会设置 logger 的测试互相污染，保证全量回归时结果稳定。
+    const CAPTURE_PROCESS: &str = "OPSPUB_DATABASE_AGENT_LOG_CAPTURE";
+    if std::env::var_os(CAPTURE_PROCESS).is_none() {
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "services::database_agent::tests::transport_logs_only_fixed_events",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CAPTURE_PROCESS, "1")
+            .output()
+            .expect("isolated log capture");
+        assert!(
+            output.status.success(),
+            "isolated log capture failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         log::set_logger(&Capture).expect("test logger");

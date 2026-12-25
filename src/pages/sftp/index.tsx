@@ -17,6 +17,7 @@ import { Checkbox, Dropdown, Input, Modal, Spin, Tooltip, message } from "antd";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { downloadDir } from "@tauri-apps/api/path";
+import { listen } from "@tauri-apps/api/event";
 import { useLocation } from "react-router-dom";
 import { useSettingsStore } from "@/store/settings";
 import { SETTINGS_KEYS } from "@/store/settings";
@@ -31,9 +32,11 @@ import {
   Columns2,
   ChevronDown,
   Copy,
+  CornerDownLeft,
   Download,
   Edit2,
   Edit3,
+  ExternalLink,
   File as FileIcon,
   FileCode,
   FileKey,
@@ -70,13 +73,14 @@ import { getErrorMessage } from "@/lib/api/client";
 import { useSshSessionStore } from "@/store/ssh";
 import { isTransferActive, transferDirectoryKey, useSftpTransferStore, type UploadSource } from "@/store/sftp-transfers";
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
+import { useDetachedWorkspaceStore } from "@/store/detached-workspace";
 import { ServerFormModal } from "@/pages/servers/components/ServerFormModal";
 import { AI_POLICY_META, normalizeAIPolicy } from "@/pages/servers/lib/serverMeta";
 import { SshConnectModal } from "@/components/server/SshConnectModal";
 import type { Server, SshCredentials, SshProbeResult } from "@/types";
 import { SftpSidebar } from "./SftpSidebar";
 import { UploadConflictModal, type UploadConflict, type UploadConflictAction } from "./UploadConflictModal";
-import { useSftpWorkspaceStore, type SftpPane } from "./workspace-state";
+import { useSftpWorkspaceStore, type DetachedSftpTabSnapshot, type SftpPane } from "./workspace-state";
 import {
   type RemoteFileItem,
   type SftpCredentials,
@@ -201,7 +205,22 @@ async function describeUploadSource(source: UploadSource): Promise<UploadCandida
   return { source, name: source.name, isDir: source.isDirectory, size, itemCount: Math.max(1, count - 1) };
 }
 
-export default function SftpPage() {
+function toDetachedSftpTabSnapshot(tab: SftpSessionTab): DetachedSftpTabSnapshot | undefined {
+  if (tab.serverId === null) return undefined;
+  return {
+    id: tab.id,
+    serverId: tab.serverId,
+    serverName: tab.serverName,
+    serverHost: tab.serverHost,
+    serverUser: tab.serverUser,
+    currentPath: tab.currentPath,
+    history: [...tab.history],
+    historyIndex: tab.historyIndex,
+  };
+}
+
+export default function SftpPage({ active = true, detachedTabId }: { active?: boolean; detachedTabId?: string }) {
+  const detachedMode = Boolean(detachedTabId);
   const location = useLocation();
   const configuredDownloadDir = useSettingsStore((state) => state.sftpDownloadDir);
   const sftpToolbarConfig = useSettingsStore((state) => state.windowConfig.sftp);
@@ -248,6 +267,11 @@ export default function SftpPage() {
 
   // 多标签页状态
   const { tabs, setTabs, initialized, activeTabId, secondaryTabId, activePane, layoutMode, selectTab, openPicker, setLayoutMode } = useSftpWorkspaceStore();
+  const allDetachedItems = useDetachedWorkspaceStore((state) => state.items);
+  const detachedItems = useMemo(() => allDetachedItems.filter((item) => item.kind === "sftp"), [allDetachedItems]);
+  const detachWorkspace = useDetachedWorkspaceStore((state) => state.detach);
+  const dockWorkspace = useDetachedWorkspaceStore((state) => state.dock);
+  const focusWorkspace = useDetachedWorkspaceStore((state) => state.focus);
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
   const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
   const [dragOverSide, setDragOverSide] = useState<"left" | "right" | null>(null);
@@ -349,8 +373,31 @@ export default function SftpPage() {
     return () => { disposed = true; };
   }, [initialized, loadingServers, serverLoadError, servers, sessionLoadError]);
 
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{
+      tabId: string;
+      currentPath: string;
+      history: string[];
+      historyIndex: number;
+    }>("detached-sftp-path", ({ payload }) => {
+      if (disposed) return;
+      useSftpWorkspaceStore.getState().setTabs((current) => current.map((tab) =>
+        tab.id === payload.tabId
+          ? { ...tab, currentPath: payload.currentPath, history: payload.history, historyIndex: payload.historyIndex }
+          : tab,
+      ));
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    });
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
+
   const activeLeftTab = tabs.find((tab) => tab.id === activeTabId) ?? null;
   const activeRightTab = tabs.find((tab) => tab.id === secondaryTabId) ?? null;
+  const detachedTabIds = new Set(detachedItems.map((item) => item.id));
   const sidebarTab = activePane === "right" ? activeRightTab : activeLeftTab;
 
   // 过滤后的服务器列表（选机视图搜索）
@@ -484,19 +531,20 @@ export default function SftpPage() {
   );
 
   useEffect(() => {
-    if (routeServerId === null || loadingServers || serverLoadError || !initialized || sshServer) return;
+    if (!active || routeServerId === null || loadingServers || serverLoadError || !initialized || sshServer) return;
     if (handledSftpEntries.has(location.key)) return;
     handledSftpEntries.add(location.key);
     const server = servers.find((item) => item.id === routeServerId);
     if (server) handleConnectServer(server);
     else message.warning("找不到该服务器的 SFTP 连接");
-  }, [handleConnectServer, initialized, loadingServers, location.key, routeServerId, serverLoadError, servers, sshServer]);
+  }, [active, handleConnectServer, initialized, loadingServers, location.key, routeServerId, serverLoadError, servers, sshServer]);
 
   // 明确关闭标签才会断开后端会话，页面卸载不会关闭连接。
   const handleCloseTab = async (tab: SftpSessionTab, event: React.MouseEvent) => {
     event.stopPropagation();
     try {
       if (tab.serverId !== null) await sftpApi.close(tab.serverId);
+      dockWorkspace("sftp", tab.id);
       useSftpWorkspaceStore.getState().removeTab(tab.id);
       directoryRequests.current.delete(tab.id);
       setDirectoryByTab(({ [tab.id]: _, ...remaining }) => remaining);
@@ -545,7 +593,16 @@ export default function SftpPage() {
     });
   };
 
-  const handleTabDragEnd = () => {
+  const handleTabDragEnd = (event: React.DragEvent<HTMLDivElement>) => {
+    const tabId = draggingTabId;
+    const zone = event.currentTarget.closest<HTMLElement>("[data-detach-dock-zone='sftp']");
+    const rect = zone?.getBoundingClientRect();
+    const releasedOutside = Boolean(rect && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom));
+    if (tabId && releasedOutside) {
+      const tab = tabs.find((item) => item.id === tabId);
+      const snapshot = tab ? toDetachedSftpTabSnapshot(tab) : undefined;
+      if (tab && snapshot) void detachWorkspace("sftp", tab.id, tab.serverName, snapshot);
+    }
     setDraggingTabId(null);
     setDragOverTabId(null);
     setDragOverSide(null);
@@ -562,6 +619,7 @@ export default function SftpPage() {
       await Promise.all(tasks.filter((task) => isTransferActive(task.status)).map((task) => cancel(task.id)));
       await sftpApi.closeAll();
       useSftpWorkspaceStore.getState().clearTabs();
+      detachedItems.forEach((item) => dockWorkspace("sftp", item.id));
       directoryRequests.current.clear();
       setDirectoryByTab({});
       setCloseAllModalOpen(false);
@@ -1951,15 +2009,16 @@ export default function SftpPage() {
   };
 
   return (
-    <div className="ops-page ops-sftp-page flex flex-col h-full overflow-hidden select-none bg-[var(--bg-primary)] text-slate-200 font-sans">
-      <WorkspaceSidebarSlot>
+    <>
+    <div hidden={!active} className="ops-page ops-sftp-page flex flex-col h-full overflow-hidden select-none bg-[var(--bg-primary)] text-slate-200 font-sans">
+      {active && !detachedMode && <WorkspaceSidebarSlot>
         <SftpSidebar
           sessions={tabs.filter((tab) => tab.serverId !== null)}
           activeTab={sidebarTab}
           pane={activePane}
           split={layoutMode === "dual-h"}
           ready={initialized}
-          onSelectSession={(id) => selectTab(id, activePane)}
+          onSelectSession={(id) => detachedTabIds.has(id) ? focusWorkspace("sftp", id) : selectTab(id, activePane)}
           onChooseServer={() => {
             if (!sidebarTab || sidebarTab.serverId !== null) openPicker(activePane);
           }}
@@ -1967,7 +2026,7 @@ export default function SftpPage() {
             if (sidebarTab?.serverId != null) handleNavigateToPath(sidebarTab.id, path);
           }}
         />
-      </WorkspaceSidebarSlot>
+      </WorkspaceSidebarSlot>}
       {/* ========================================================================= */}
       {/* 1. 顶栏 Header：文件传输标题 + 右上角分栏切换按钮（严格跟随主题色走） */}
       {/* ========================================================================= */}
@@ -1990,7 +2049,7 @@ export default function SftpPage() {
         </div>
 
         {/* 右上角分栏模式选择（完全跟随主题色高亮发光） */}
-        <div className="flex items-center space-x-1 p-1 rounded-lg bg-surface-900 border border-slate-800 text-slate-400">
+        <div hidden={detachedMode} className="flex items-center space-x-1 p-1 rounded-lg bg-surface-900 border border-slate-800 text-slate-400">
           <button
             type="button"
             onClick={() => setLayoutMode("single")}
@@ -2027,7 +2086,7 @@ export default function SftpPage() {
       {/* ========================================================================= */}
       {/* 2. 标签栏 (Tab Bar)：多标签管理 + 主题色激活下边框 + 全部关闭 (X) 按钮 */}
       {/* ========================================================================= */}
-      <div className="ops-sftp-tabs shrink-0 flex items-center justify-between px-3 py-1 bg-surface-950 border-b border-slate-800/60 text-xs">
+      <div hidden={detachedMode} className="ops-sftp-tabs shrink-0 flex items-center justify-between px-3 py-1 bg-surface-950 border-b border-slate-800/60 text-xs" data-detach-dock-zone="sftp">
         <div className="flex items-center space-x-1.5 overflow-x-auto no-scrollbar">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTabId;
@@ -2037,7 +2096,7 @@ export default function SftpPage() {
               <div
                 key={tab.id}
                 draggable
-                onClick={() => selectTab(tab.id, "left")}
+                onClick={() => detachedTabIds.has(tab.id) ? focusWorkspace("sftp", tab.id) : selectTab(tab.id, "left")}
                 onDragStart={(event) => handleTabDragStart(event, tab.id)}
                 onDragOver={(event) => handleTabDragOver(event, tab.id)}
                 onDragLeave={() => {
@@ -2054,7 +2113,7 @@ export default function SftpPage() {
                       ? "bg-surface-900 border-cyan-400 text-cyan-300"
                       : "bg-surface-900 border-[var(--accent,#0d9488)] text-[var(--accent-hover,#2dd4bf)] font-semibold"
                     : "bg-surface-950/60 border-transparent text-slate-400 hover:text-slate-200 hover:bg-surface-900/40"
-                } ${isActive ? (isPicker ? "sftp-session-tab-picker-active" : "sftp-session-tab-active") : ""} ${draggingTabId === tab.id ? "sftp-session-tab-dragging" : ""} ${dragOverTabId === tab.id && dragOverSide === "left" ? "sftp-session-tab-drop-left" : ""} ${dragOverTabId === tab.id && dragOverSide === "right" ? "sftp-session-tab-drop-right" : ""}`}
+                } ${isActive ? (isPicker ? "sftp-session-tab-picker-active" : "sftp-session-tab-active") : ""} ${detachedTabIds.has(tab.id) ? "sftp-session-tab-detached" : ""} ${draggingTabId === tab.id ? "sftp-session-tab-dragging" : ""} ${dragOverTabId === tab.id && dragOverSide === "left" ? "sftp-session-tab-drop-left" : ""} ${dragOverTabId === tab.id && dragOverSide === "right" ? "sftp-session-tab-drop-right" : ""}`}
               >
                 {isPicker ? (
                   <Zap size={12} className="text-cyan-400 shrink-0" />
@@ -2062,6 +2121,11 @@ export default function SftpPage() {
                   <ServerIcon size={12} className="text-[var(--accent,#0d9488)] shrink-0" />
                 )}
                 <span className="truncate max-w-[120px]">{tab.serverName}</span>
+                {detachedTabIds.has(tab.id) ? (
+                  <button type="button" className="p-0.5 rounded hover:bg-cyan-500/15 text-cyan-300" title="停靠回标签栏" aria-label="停靠回标签栏" onClick={(event) => { event.stopPropagation(); dockWorkspace("sftp", tab.id); }}><CornerDownLeft size={12} /></button>
+                ) : tab.serverId !== null && (
+                  <button type="button" className="p-0.5 rounded opacity-50 hover:opacity-100 hover:bg-cyan-500/15 hover:text-cyan-300" title="拆为独立窗口" aria-label="拆为独立窗口" onClick={(event) => { event.stopPropagation(); const snapshot = toDetachedSftpTabSnapshot(tab); if (snapshot) void detachWorkspace("sftp", tab.id, tab.serverName, snapshot); }}><ExternalLink size={12} /></button>
+                )}
                 <button
                   type="button"
                   onClick={(e) => void handleCloseTab(tab, e)}
@@ -2120,7 +2184,7 @@ export default function SftpPage() {
               onFocusCapture={() => focusPane("left")}
               onPointerDownCapture={() => focusPane("left")}
             >
-              {!activeLeftTab || activeLeftTab.serverId === null
+              {!activeLeftTab || activeLeftTab.serverId === null || detachedTabIds.has(activeLeftTab.id)
                 ? renderServerPicker("left")
                 : renderExplorerPane("left", activeLeftTab, true)}
             </div>
@@ -2131,7 +2195,7 @@ export default function SftpPage() {
               onFocusCapture={() => focusPane("right")}
               onPointerDownCapture={() => focusPane("right")}
             >
-              {!activeRightTab || activeRightTab.serverId === null
+              {!activeRightTab || activeRightTab.serverId === null || detachedTabIds.has(activeRightTab.id)
                 ? renderServerPicker("right")
                 : renderExplorerPane("right", activeRightTab, true)}
             </div>
@@ -2139,7 +2203,7 @@ export default function SftpPage() {
         ) : (
           /* 单栏模式视图 */
           <div className="flex-1 flex flex-col min-h-0 relative">
-            {!activeLeftTab || activeLeftTab.serverId === null
+            {!activeLeftTab || activeLeftTab.serverId === null || detachedTabIds.has(activeLeftTab.id)
               ? renderServerPicker("left")
               : renderExplorerPane("left", activeLeftTab, false)}
           </div>
@@ -2334,5 +2398,6 @@ export default function SftpPage() {
         }}
       />
     </div>
+    </>
   );
 }

@@ -158,7 +158,10 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(commands::database_driver::on_window_event)
+        .on_window_event(|window, event| {
+            commands::database_driver::on_window_event(window, event);
+            commands::workspace::on_window_event(window, event);
+        })
         // ─── Command 注册 ───────────────────────────
         .invoke_handler(tauri::generate_handler![
             commands::backup::export_workspace_backup,
@@ -237,6 +240,9 @@ pub fn run() {
             commands::terminal::write_terminal_session,
             commands::terminal::resize_terminal_session,
             commands::terminal::close_terminal_session,
+            commands::workspace::open_detached_workspace_window,
+            commands::workspace::focus_detached_workspace_window,
+            commands::workspace::dock_detached_workspace_window,
             // SFTP 文件传输模块
             commands::sftp::open_sftp_session,
             commands::sftp::list_sftp_sessions,

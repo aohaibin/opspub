@@ -5,6 +5,17 @@ import type { SftpSessionInfo, SftpSessionTab } from "./types";
 export type SftpPane = "left" | "right";
 type Layout = "single" | "dual-h";
 
+export interface DetachedSftpTabSnapshot {
+  id: string;
+  serverId: number;
+  serverName: string;
+  serverHost: string;
+  serverUser: string;
+  currentPath: string;
+  history: string[];
+  historyIndex: number;
+}
+
 function createTab(id: string, server?: Server): SftpSessionTab {
   return {
     id,
@@ -25,7 +36,9 @@ interface SftpWorkspaceState {
   secondaryTabId: string | null;
   activePane: SftpPane;
   layoutMode: Layout;
+  detachedTabId: string | null;
   restore: (sessions: SftpSessionInfo[], servers: Server[]) => void;
+  initializeDetached: (snapshot: DetachedSftpTabSnapshot) => void;
   setTabs: (update: (tabs: SftpSessionTab[]) => SftpSessionTab[]) => void;
   selectTab: (id: string, pane: SftpPane) => void;
   openPicker: (pane: SftpPane) => void;
@@ -43,6 +56,7 @@ export const useSftpWorkspaceStore = create<SftpWorkspaceState>((set, get) => ({
   secondaryTabId: null,
   activePane: "left",
   layoutMode: "single",
+  detachedTabId: null,
   restore: (sessions, servers) => {
     if (get().initialized) return;
     const tabs = sessions.flatMap((session) => {
@@ -52,9 +66,31 @@ export const useSftpWorkspaceStore = create<SftpWorkspaceState>((set, get) => ({
     if (tabs.length === 0) tabs.push(createTab("picker-tab-default"));
     set({ initialized: true, tabs, activeTabId: tabs[0].id });
   },
+  initializeDetached: (snapshot) => {
+    const tab: SftpSessionTab = {
+      id: snapshot.id,
+      serverId: snapshot.serverId,
+      serverName: snapshot.serverName,
+      serverHost: snapshot.serverHost,
+      serverUser: snapshot.serverUser,
+      currentPath: snapshot.currentPath,
+      history: [...snapshot.history],
+      historyIndex: snapshot.historyIndex,
+    };
+    set({
+      initialized: true,
+      tabs: [tab],
+      activeTabId: tab.id,
+      secondaryTabId: null,
+      activePane: "left",
+      layoutMode: "single",
+      detachedTabId: tab.id,
+    });
+  },
   setTabs: (update) => set((state) => ({ tabs: update(state.tabs) })),
   selectTab: (id, pane) => {
-    const { tabs, activeTabId, secondaryTabId, layoutMode } = get();
+    const { tabs, activeTabId, secondaryTabId, layoutMode, detachedTabId } = get();
+    if (detachedTabId && id !== detachedTabId) return;
     if (!tabs.some((tab) => tab.id === id) || (pane === "right" && layoutMode === "single")) return;
     // 选中另一栏正在使用的标签时交换位置，让两个栏始终各自对应一个会话。
     if (pane === "left") {
@@ -76,12 +112,14 @@ export const useSftpWorkspaceStore = create<SftpWorkspaceState>((set, get) => ({
     }
   },
   openPicker: (pane) => {
+    if (get().detachedTabId) return;
     const tab = createTab(`picker-tab-${crypto.randomUUID()}`);
     set((state) => ({ tabs: [...state.tabs, tab] }));
     get().selectTab(tab.id, pane);
   },
   attachSession: (session, server, pane, originTabId) => {
     const state = get();
+    if (state.detachedTabId) return;
     const existing = state.tabs.find((tab) => tab.serverId === server.id);
     const tab = existing ?? createTab(session.sessionId, server);
     // 异步建连完成时，用户可能已切走原来的选机标签或关闭了双栏。
@@ -95,6 +133,7 @@ export const useSftpWorkspaceStore = create<SftpWorkspaceState>((set, get) => ({
     }
   },
   removeTab: (id) => {
+    if (get().detachedTabId) return;
     set((state) => {
       const tabs = state.tabs.filter((tab) => tab.id !== id);
       if (tabs.length === 0) tabs.push(createTab("picker-tab-default"));
@@ -112,6 +151,7 @@ export const useSftpWorkspaceStore = create<SftpWorkspaceState>((set, get) => ({
     activeTabId: "picker-tab-default",
     secondaryTabId: null,
     activePane: "left",
+    detachedTabId: null,
   }),
   setLayoutMode: (mode) => set((state) => ({
     layoutMode: mode,

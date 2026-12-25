@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { ConfigProvider } from "antd";
 import { StyleProvider } from "@ant-design/cssinjs";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import GlobalNativeTooltip from "@/components/GlobalNativeTooltip";
 import zhCN from "antd/locale/zh_CN";
 import enUS from "antd/locale/en_US";
@@ -14,6 +15,15 @@ import { loadSettings, useSettingsStore } from "@/store/settings";
 import { AppUpdater } from "@/components/ui/AppUpdater";
 
 function App() {
+  // 独立终端/SFTP 窗口只需要工作区页面，不应等待主窗口的凭据恢复流程。
+  // 该判断使用原生窗口 label，避免首次 hash 路由尚未注入时把独立窗口误当成主窗口。
+  const isDetachedWindow = (() => {
+    try {
+      return getCurrentWindow().label.startsWith("detached-");
+    } catch {
+      return false;
+    }
+  })();
   const appTheme = useAppStore((s) => s.theme);
   const skin = useAppStore((s) => s.skin);
   const hydrateCredentials = useSshSessionStore((s) => s.hydrateCredentials);
@@ -21,7 +31,7 @@ function App() {
   const logoColor = useSettingsStore((s) => s.logoColor);
   const uiFontSize = useSettingsStore((s) => s.uiFontSize);
   const uiFontFamily = useSettingsStore((s) => s.uiFontFamily);
-  const [credentialsReady, setCredentialsReady] = useState(false);
+  const [credentialsReady, setCredentialsReady] = useState(isDetachedWindow);
   const [systemTheme, setSystemTheme] = useState<"light" | "dark">(() =>
     typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches
       ? "dark"
@@ -29,6 +39,7 @@ function App() {
   );
 
   useEffect(() => {
+    if (isDetachedWindow) return;
     let active = true;
     const restoreCredentials = async () => {
       try {
@@ -43,7 +54,7 @@ function App() {
     return () => {
       active = false;
     };
-  }, [hydrateCredentials]);
+  }, [hydrateCredentials, isDetachedWindow]);
 
   useEffect(() => {
     void loadSettings().catch(() => undefined);
@@ -194,8 +205,8 @@ function App() {
             </div>
           )}
         </ErrorBoundary>
-        <AppUpdater />
-        <GlobalNativeTooltip />
+        {!isDetachedWindow && <AppUpdater />}
+        {!isDetachedWindow && <GlobalNativeTooltip />}
       </ConfigProvider>
     </StyleProvider>
   );

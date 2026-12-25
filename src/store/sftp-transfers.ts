@@ -1,5 +1,7 @@
 import { create } from "zustand";
 import { message } from "antd";
+import { emit, listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { sftpApi } from "@/lib/api/sftp";
 import { getErrorMessage, parseCommandError } from "@/lib/api/client";
 import { useSettingsStore } from "@/store/settings";
@@ -7,6 +9,7 @@ import { useSettingsStore } from "@/store/settings";
 export type TransferStatus = "queued" | "connecting" | "transferring" | "cancelling" | "completed" | "cancelled" | "failed";
 export interface SftpTransferTask {
   id: string;
+  ownerWindow: string;
   direction: "upload" | "download";
   serverId: number;
   serverName: string;
@@ -40,6 +43,17 @@ interface TransferStore {
 // File/本地路径只在当前进程内保留用于重试；任务不持有 SSH 密码，也不持久化到历史配置。
 const sources = new Map<string, TransferSource>();
 let running = 0;
+const TRANSFER_STATE_EVENT = "sftp-transfer-state";
+const TRANSFER_STATE_REQUEST_EVENT = "sftp-transfer-state-request";
+const TRANSFER_CONTROL_EVENT = "sftp-transfer-control";
+const currentWindowLabel = (() => {
+  try {
+    return getCurrentWindow().label;
+  } catch {
+    return "unknown";
+  }
+})();
+let applyingRemoteState = false;
 export const isTransferActive = (status: TransferStatus) =>
   status === "queued" || status === "connecting" || status === "transferring" || status === "cancelling";
 export const transferDirectoryKey = (serverId: number, path: string) => `${serverId}:${path.replace(/\/+$/, "") || "/"}`;
@@ -54,6 +68,7 @@ export const useSftpTransferStore = create<TransferStore>((set, get) => ({
       const option = options[index];
       sources.set(id, { direction: "upload", source, overwrite: option?.overwrite ?? false });
       return {
+        ownerWindow: currentWindowLabel,
         serverId: target.serverId, serverName: target.serverName, remoteDir: target.remoteDir,
         id, direction: "upload", name: option?.name ?? (typeof source === "string" ? source.split(/[\\/]/).filter(Boolean).pop() || source : source.name),
         loaded: 0, total: source instanceof File ? source.size : 0, speed: 0, status: "queued",
@@ -67,7 +82,7 @@ export const useSftpTransferStore = create<TransferStore>((set, get) => ({
     sources.set(id, { direction: "download", remotePath, localDir });
     set((state) => ({
       tasks: [...state.tasks, {
-        ...target, id, direction: "download", name, localDir,
+        ...target, id, direction: "download", name, localDir, ownerWindow: currentWindowLabel,
         loaded: 0, total: 0, speed: 0, status: "queued",
       }],
       display: "expanded",
@@ -78,6 +93,10 @@ export const useSftpTransferStore = create<TransferStore>((set, get) => ({
   cancel: async (id) => {
     const task = get().tasks.find((task) => task.id === id);
     if (!task || !isTransferActive(task.status)) return;
+    if (task.ownerWindow !== currentWindowLabel) {
+      void emit(TRANSFER_CONTROL_EVENT, { ownerWindow: task.ownerWindow, taskId: id, action: "cancel" });
+      return;
+    }
     if (task.status === "queued") {
       patch(id, { status: "cancelled", speed: 0 });
       return;
@@ -92,6 +111,10 @@ export const useSftpTransferStore = create<TransferStore>((set, get) => ({
   retry: (id) => {
     const task = get().tasks.find((task) => task.id === id);
     if (!task || isTransferActive(task.status) || task.needsOverwriteDecision) return;
+    if (task.ownerWindow !== currentWindowLabel) {
+      void emit(TRANSFER_CONTROL_EVENT, { ownerWindow: task.ownerWindow, taskId: id, action: "retry" });
+      return;
+    }
     const source = sources.get(id);
     if (!source) return;
     // 重试使用新 ID，避免上一轮延迟进度影响当前任务。
@@ -104,11 +127,73 @@ export const useSftpTransferStore = create<TransferStore>((set, get) => ({
     return source?.direction === "upload" ? source.source : undefined;
   },
   remove: (id) => {
+    const task = get().tasks.find((item) => item.id === id);
+    if (task && task.ownerWindow !== currentWindowLabel) {
+      void emit(TRANSFER_CONTROL_EVENT, { ownerWindow: task.ownerWindow, taskId: id, action: "remove" });
+      return;
+    }
     if (get().tasks.some((task) => task.id === id && isTransferActive(task.status))) return;
     sources.delete(id);
     set((state) => ({ tasks: state.tasks.filter((task) => task.id !== id) }));
   },
 }));
+
+function broadcastTransferState() {
+  if (applyingRemoteState) return;
+  const state = useSftpTransferStore.getState();
+  void emit(TRANSFER_STATE_EVENT, {
+    sourceWindow: currentWindowLabel,
+    tasks: state.tasks,
+    display: state.display,
+    directoryVersions: state.directoryVersions,
+  });
+}
+
+function mergeRemoteTransferState(payload: {
+  sourceWindow: string;
+  tasks: SftpTransferTask[];
+  display: TransferStore["display"];
+  directoryVersions: Record<string, number>;
+}) {
+  if (payload.sourceWindow === currentWindowLabel) return;
+  const current = useSftpTransferStore.getState();
+  const remoteOwners = new Set(payload.tasks.map((task) => task.ownerWindow));
+  const localTasks = current.tasks.filter((task) => !remoteOwners.has(task.ownerWindow));
+  const remoteTasks = payload.tasks.filter((task) => task.ownerWindow !== currentWindowLabel);
+  applyingRemoteState = true;
+  useSftpTransferStore.setState({
+    tasks: [...localTasks, ...remoteTasks],
+    display: payload.display,
+    directoryVersions: { ...current.directoryVersions, ...payload.directoryVersions },
+  });
+  applyingRemoteState = false;
+}
+
+useSftpTransferStore.subscribe(() => broadcastTransferState());
+
+async function initializeTransferSync() {
+  await Promise.all([
+    listen<{
+      sourceWindow: string;
+      tasks: SftpTransferTask[];
+      display: TransferStore["display"];
+      directoryVersions: Record<string, number>;
+    }>(TRANSFER_STATE_EVENT, ({ payload }) => mergeRemoteTransferState(payload)),
+    listen<{ requester: string }>(TRANSFER_STATE_REQUEST_EVENT, ({ payload }) => {
+      if (payload.requester !== currentWindowLabel) broadcastTransferState();
+    }),
+    listen<{ ownerWindow: string; taskId: string; action: "cancel" | "retry" | "remove" }>(TRANSFER_CONTROL_EVENT, ({ payload }) => {
+      if (payload.ownerWindow !== currentWindowLabel) return;
+      const store = useSftpTransferStore.getState();
+      if (payload.action === "cancel") void store.cancel(payload.taskId);
+      else if (payload.action === "retry") store.retry(payload.taskId);
+      else store.remove(payload.taskId);
+    }),
+  ]);
+  await emit(TRANSFER_STATE_REQUEST_EVENT, { requester: currentWindowLabel });
+}
+
+void initializeTransferSync();
 
 useSettingsStore.subscribe((state, previous) => {
   if (state.sftpMaxConcurrency !== previous.sftpMaxConcurrency) pump();
@@ -121,7 +206,7 @@ function patch(id: string, update: Partial<SftpTransferTask>) {
 function pump() {
   // 并发上限来自设置，降低上限时只影响后续排队任务。
   while (running < useSettingsStore.getState().sftpMaxConcurrency) {
-    const next = useSftpTransferStore.getState().tasks.find((task) => task.status === "queued");
+    const next = useSftpTransferStore.getState().tasks.find((task) => task.ownerWindow === currentWindowLabel && task.status === "queued");
     if (!next) break;
     running += 1;
     patch(next.id, { status: "connecting" });

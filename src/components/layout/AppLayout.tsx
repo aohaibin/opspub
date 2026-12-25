@@ -27,6 +27,8 @@ import { VersionBadge } from "./header/VersionBadge";
 import { WorkspaceHeaderShortcuts } from "./header/WorkspaceHeaderShortcuts";
 import { CommandPalette } from "./CommandPalette";
 import { SftpTransferWidget } from "./SftpTransferWidget";
+import SftpPage from "@/pages/sftp";
+import { DetachedWorkspaceManager } from "@/components/workspace/DetachedWorkspaceManager";
 
 import "./workspace.css";
 
@@ -122,9 +124,14 @@ export function AppLayout() {
 
   const terminalActive = module?.key === "terminal";
   const [terminalVisited, setTerminalVisited] = useState(terminalActive);
+  const sftpActive = module?.key === "sftp";
+  const [sftpVisited, setSftpVisited] = useState(sftpActive);
   useEffect(() => {
     if (terminalActive) setTerminalVisited(true);
   }, [terminalActive]);
+  useEffect(() => {
+    if (sftpActive) setSftpVisited(true);
+  }, [sftpActive]);
 
   const domainLabel = workspaceDomainLabel(domain, language);
   const moduleLabel = module ? translateModule(module, language).title : undefined;
@@ -165,6 +172,7 @@ export function AppLayout() {
         <DragRegion />
         <div className="workspace-header-zone workspace-header-zone-center">{renderWindowZone("center")}</div>
         <DragRegion />
+        <DetachedWorkspaceManager />
         {shortcuts.length > 0 && <WorkspaceHeaderShortcuts items={shortcuts} activeModule={module?.key} language={language} />}
         <div className="workspace-header-controls">{renderWindowZone("right")}</div>
       </header>
@@ -184,6 +192,8 @@ export function AppLayout() {
           <WorkspaceSidebarTarget.Provider value={sidebarTarget}>
             {/* 终端首次访问后留在工作区，切换模块时继续保存会话输出和当前标签。 */}
             {(terminalActive || terminalVisited) && <TerminalPage active={terminalActive} />}
+            {/* SFTP 页面保持挂载，浮动会话在切换模块后仍可浏览和传输。 */}
+            {(sftpActive || sftpVisited) && <SftpPage active={sftpActive} />}
             <Outlet />
           </WorkspaceSidebarTarget.Provider>
         </main>

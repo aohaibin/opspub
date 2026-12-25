@@ -9,8 +9,10 @@ import {
   Circle,
   Code2,
   Columns2,
+  CornerDownLeft,
   Copy,
   Download,
+  ExternalLink,
   Folder,
   FolderTree,
   Grid2X2,
@@ -47,6 +49,7 @@ import {
 } from "@/lib/api/terminal";
 import { useAppStore } from "@/store/app";
 import { useSshSessionStore } from "@/store/ssh";
+import { useDetachedWorkspaceStore } from "@/store/detached-workspace";
 import { SETTINGS_KEYS, useSettingsStore, type TerminalFontSize } from "@/store/settings";
 import { TERMINAL_FONT_SIZE_OPTIONS } from "@/components/terminal/terminal-themes";
 import type {
@@ -176,6 +179,12 @@ export default function TerminalPage({ active }: { active: boolean }) {
   const [activeQuickTabId, setActiveQuickTabId] = useState("quick-1");
   const [tabOrder, setTabOrder] = useState<string[]>(["quick:quick-1"]);
   const [draggingTab, setDraggingTab] = useState<string | null>(null);
+  const allDetachedItems = useDetachedWorkspaceStore((state) => state.items);
+  const detachedItems = useMemo(() => allDetachedItems.filter((item) => item.kind === "terminal"), [allDetachedItems]);
+  const detachedSessionIds = useMemo(() => new Set(detachedItems.map((item) => item.id)), [detachedItems]);
+  const detachWorkspace = useDetachedWorkspaceStore((state) => state.detach);
+  const dockWorkspace = useDetachedWorkspaceStore((state) => state.dock);
+  const focusWorkspace = useDetachedWorkspaceStore((state) => state.focus);
   const nextQuickTabId = useRef(2);
   const [terminalOutputs, setTerminalOutputs] = useState<Record<string, string>>({});
   const [sessionMessages, setSessionMessages] = useState<Record<string, string>>({});
@@ -370,13 +379,21 @@ export default function TerminalPage({ active }: { active: boolean }) {
     const count = splitMode === "quad" ? 4 : 2;
     return ordered.slice(0, count);
   }, [activeSessionId, sessions, splitMode]);
+  const dockedVisibleSessions = useMemo(
+    () => visibleSessions.filter((session) => !detachedSessionIds.has(session.sessionId)),
+    [detachedSessionIds, visibleSessions],
+  );
 
   const showSession = useCallback((session: TerminalSessionInfo) => {
+    if (detachedSessionIds.has(session.sessionId)) {
+      focusWorkspace("terminal", session.sessionId);
+      return;
+    }
     requestedServerId.current = null;
     setSshServer(null);
     setActiveSessionId(session.sessionId);
     setActiveServerId(session.serverId);
-  }, [setActiveServerId]);
+  }, [detachedSessionIds, focusWorkspace, setActiveServerId]);
 
   const showQuickTab = useCallback((quickId: string) => {
     requestedServerId.current = null;
@@ -545,6 +562,7 @@ export default function TerminalPage({ active }: { active: boolean }) {
   };
 
   const closeSession = (sessionId: string) => {
+    dockWorkspace("terminal", sessionId);
     discardedSessionIds.current.add(sessionId);
     outputBuffers.current.delete(sessionId);
     observedStatuses.current.delete(sessionId);
@@ -696,10 +714,10 @@ export default function TerminalPage({ active }: { active: boolean }) {
   }
   flushSplitButtons();
 
-  // 会话和输出留在页面状态中，离开页面时卸载视图及其浮层，避免挡住其他模块。
   if (!active) return null;
 
   return (
+    <>
     <div className="ops-terminal-page">
       <WorkspaceSidebarSlot>
         <TerminalSidebar
@@ -718,7 +736,7 @@ export default function TerminalPage({ active }: { active: boolean }) {
           <div className="flex flex-wrap items-center gap-2">{terminalToolbarNodes}</div>
         </div>
 
-        <div className="ops-terminal-tabs">
+        <div className="ops-terminal-tabs" data-detach-dock-zone="terminal">
           <div className="flex min-w-0 items-center gap-1 overflow-x-auto custom-scrollbar">
             {tabOrder.map((tabKey) => {
               const [kind, id] = tabKey.split(":");
@@ -749,14 +767,23 @@ export default function TerminalPage({ active }: { active: boolean }) {
                   key={tabKey}
                   type="button"
                   draggable
-                  className={`ops-terminal-tab tab-draggable ${activeSessionId === session.sessionId ? "active" : ""} ${draggingTab === tabKey ? "dragging" : ""}`}
+                  className={`ops-terminal-tab tab-draggable ${activeSessionId === session.sessionId ? "active" : ""} ${detachedSessionIds.has(session.sessionId) ? "detached" : ""} ${draggingTab === tabKey ? "dragging" : ""}`}
                   onClick={() => showSession(session)}
                   onDragStart={() => setDraggingTab(tabKey)}
                   onDragOver={(event) => reorderTab(tabKey, event)}
-                  onDragEnd={() => setDraggingTab(null)}
+                  onDragEnd={(event) => {
+                    setDraggingTab(null);
+                    const zone = document.querySelector<HTMLElement>("[data-detach-dock-zone='terminal']");
+                    const rect = zone?.getBoundingClientRect();
+                    const outside = Boolean(rect && event.clientX > 0 && event.clientY > 0 && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom));
+                    if (outside) void detachWorkspace("terminal", session.sessionId, server?.alias ?? `服务器 #${session.serverId}`);
+                  }}
                 >
                   <Circle size={8} fill={session.status === "connected" ? "var(--success)" : "var(--danger)"} color={session.status === "connected" ? "var(--success)" : "var(--danger)"} />
                   <span>{server?.alias ?? `服务器 #${session.serverId}`}</span>
+                  {detachedSessionIds.has(session.sessionId)
+                    ? <span title="已拆出，点击归位" onClick={(event) => { event.stopPropagation(); dockWorkspace("terminal", session.sessionId); }}><CornerDownLeft size={12} /></span>
+                    : <span title="拆为独立窗口" onClick={(event) => { event.stopPropagation(); void detachWorkspace("terminal", session.sessionId, server?.alias ?? `服务器 #${session.serverId}`); }}><ExternalLink size={12} /></span>}
                   <X size={12} onClick={(event) => { event.stopPropagation(); closeSession(session.sessionId); }} />
                 </button>
               );
@@ -789,10 +816,20 @@ export default function TerminalPage({ active }: { active: boolean }) {
                 onOpen={openConnection}
                 onCreate={() => setCreateServerOpen(true)}
               />
+            ) : dockedVisibleSessions.length === 0 && detachedSessionIds.has(activeSessionId) ? (
+              <div className="ops-terminal-empty-pane">
+                <TerminalIcon size={22} />
+                <strong>终端会话已拆为独立浮窗</strong>
+                <span>SSH 会话仍在运行。可从顶部“独立窗口”管理，或将浮窗拖回标签栏。</span>
+                <div className="flex items-center gap-2">
+                  <button type="button" onClick={() => focusWorkspace("terminal", activeSessionId)}>聚焦浮窗</button>
+                  <button type="button" onClick={() => dockWorkspace("terminal", activeSessionId)}>停靠归位</button>
+                </div>
+              </div>
             ) : (
               <SessionView
                 servers={servers}
-                visibleSessions={visibleSessions}
+                visibleSessions={dockedVisibleSessions}
                 terminalOutputs={terminalOutputs}
                 sessionMessages={sessionMessages}
                 splitMode={splitMode}
@@ -866,6 +903,7 @@ export default function TerminalPage({ active }: { active: boolean }) {
         onSubmit={handleCreateServer}
       />
     </div>
+    </>
   );
 }
 

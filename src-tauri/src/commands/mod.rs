@@ -25,3 +25,4 @@ pub mod skills;
 pub mod system;
 pub mod terminal;
 pub mod workbench;
+pub mod workspace;

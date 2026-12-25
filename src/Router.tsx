@@ -45,6 +45,7 @@ import InspectorPage from "@/pages/inspector";
 import AlertsPage from "@/pages/alerts";
 import SecurityPage from "@/pages/security";
 import { ModulePlaceholder } from "@/pages/module";
+import DetachedWorkspacePage from "@/pages/detached/DetachedWorkspacePage";
 
 /** 已实现模块的 key → 页面组件 */
 const IMPLEMENTED_PAGES: Record<string, ComponentType> = {
@@ -69,7 +70,7 @@ const IMPLEMENTED_PAGES: Record<string, ComponentType> = {
 /** 路由路径按模块注册表的顺序生成，与左侧导航轨严格同序 */
 const moduleRoutes: RouteObject[] = MODULES.map((mod) => {
   // 终端由公共工作区保活，路由仍负责路径匹配与导航。
-  if (mod.key === "terminal") return { path: mod.key, element: <></> };
+  if (mod.key === "terminal" || mod.key === "sftp") return { path: mod.key, element: <></> };
   const Page = IMPLEMENTED_PAGES[mod.key];
   return {
     path: mod.key,
@@ -93,6 +94,10 @@ function NotFound() {
 }
 
 const router = createHashRouter([
+  {
+    path: "/detached/:kind/:id",
+    element: <DetachedWorkspacePage />,
+  },
   {
     path: "/",
     element: <AppLayout />,

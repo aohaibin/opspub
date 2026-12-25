@@ -348,6 +348,22 @@ impl Database {
                 [],
                 |row| row.get(0),
             )?;
+            // 在覆盖资产前保存本地的代次证据。快照只提供待对照的值。
+            tx.execute_batch(
+                "CREATE TEMP TABLE restore_ssh_credential_generations (
+                    asset_instance_id TEXT PRIMARY KEY NOT NULL,
+                    generation TEXT NOT NULL,
+                    auth_type TEXT NOT NULL
+                 );",
+            )?;
+            tx.execute(
+                "INSERT INTO temp.restore_ssh_credential_generations
+                 SELECT asset_instance_id, ssh_credential_generation, auth_type
+                 FROM main.servers
+                 WHERE protocol = 'ssh' AND auth_type IN ('password', 'key')
+                   AND ssh_credential_generation != ?1",
+                [server_identity::SSH_CREDENTIAL_REBIND_REQUIRED],
+            )?;
             for table in tables {
                 let identifier = table.replace('"', "\"\"");
                 // 旧库补列会改变物理列顺序，按源列名映射目标，防止结果与时间静默错位。
@@ -369,8 +385,20 @@ impl Database {
                      SELECT {columns} FROM backup_db.\"{identifier}\";"
                 ))?;
             }
+            tx.execute(
+                "UPDATE main.servers AS restored
+                 SET ssh_credential_generation = ?1
+                 WHERE restored.protocol != 'ssh' OR NOT EXISTS (
+                     SELECT 1 FROM temp.restore_ssh_credential_generations AS live
+                     WHERE live.asset_instance_id = restored.asset_instance_id COLLATE BINARY
+                       AND live.generation = restored.ssh_credential_generation COLLATE BINARY
+                       AND live.auth_type = restored.auth_type
+                 )",
+                [server_identity::SSH_CREDENTIAL_REBIND_REQUIRED],
+            )?;
             tx.execute_batch(
-                "DELETE FROM main.sqlite_sequence;
+                "DROP TABLE temp.restore_ssh_credential_generations;
+                 DELETE FROM main.sqlite_sequence;
                  INSERT INTO main.sqlite_sequence SELECT * FROM backup_db.sqlite_sequence
                  WHERE name <> 'mcp_tokens';
                  UPDATE main.mcp_token_asset_scopes SET restore_disabled = 1
@@ -720,6 +748,50 @@ impl Database {
         fingerprint: &str,
         arch: &str,
     ) -> Result<(), AppError> {
+        self.record_ssh_result_transaction(id, status, message, fingerprint, arch, |tx| {
+            Ok(tx.commit()?)
+        })
+    }
+
+    pub(crate) fn record_ssh_result_with_binding(
+        &self,
+        id: i64,
+        status: &str,
+        message: &str,
+        fingerprint: &str,
+        arch: &str,
+        publish: impl FnOnce(
+            server_identity::SshRouteRead,
+            server_identity::CommitSshBinding<'_>,
+        ) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.record_ssh_result_transaction(id, status, message, fingerprint, arch, |tx| {
+            let route = server_identity::read_ssh_route_in_transaction(&tx, id, None)?;
+            let committed = std::cell::Cell::new(false);
+            publish(
+                route,
+                Box::new(|generation| {
+                    server_identity::commit_ssh_binding(tx, id, generation)?;
+                    committed.set(true);
+                    Ok(())
+                }),
+            )?;
+            if !committed.get() {
+                return Err(AppError::Custom("SSH 验证结果未提交".into()));
+            }
+            Ok(())
+        })
+    }
+
+    fn record_ssh_result_transaction(
+        &self,
+        id: i64,
+        status: &str,
+        message: &str,
+        fingerprint: &str,
+        arch: &str,
+        finish: impl FnOnce(rusqlite::Transaction<'_>) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         let mut conn = self
             .conn
             .lock()
@@ -739,8 +811,7 @@ impl Database {
                 rusqlite::params![status, message, fingerprint, arch, id],
             )
         })?;
-        tx.commit()?;
-        Ok(())
+        finish(tx)
     }
 
     // ─── 数据库连接 DAO ────────────────────────────────────────────────

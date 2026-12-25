@@ -1,7 +1,7 @@
 use super::{single_link_identity, windows_impl, DriverError};
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Write},
     mem::{offset_of, size_of},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
@@ -34,6 +34,24 @@ impl StoreDirectory {
         require_ntfs(&directory)?;
         let path = windows_impl::path_from_handle(&directory)?;
         Ok(Self { _ancestors: ancestors, directory, path })
+    }
+
+    pub(in crate::services) fn write_new(&self, name: &str, contents: &[u8]) -> Result<(), DriverError> {
+        // The selected hierarchy is pinned without write/delete sharing. Use its volume GUID
+        // path, then create the leaf exclusively so the kernel refuses existing files and links.
+        let _root = self.lock_for_child_access()?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .access_mode(GENERIC_WRITE.0 | DELETE.0)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .create_new(true)
+            .open(self.path.join(name))?;
+        let mut created = StagedFile { directory: self, file, keep: false };
+        created.file.write_all(contents)?;
+        created.file.sync_all()?;
+        created.keep();
+        Ok(())
     }
 
     pub(in crate::services) fn publish_minio_download<T, E>(

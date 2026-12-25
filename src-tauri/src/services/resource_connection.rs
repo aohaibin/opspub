@@ -37,6 +37,8 @@ impl ResourceAdapter {
         let driver = match engine.as_str() {
             "postgresql" => "psql",
             "redis" => "redis-cli",
+            #[cfg(feature = "consul-product")]
+            "consul" => "consul-http",
             "mongodb" => "mongosh",
             "elasticsearch" | "opensearch" => "search-http",
             "minio" => "minio-s3",
@@ -45,15 +47,15 @@ impl ResourceAdapter {
             // shipped yet, so this adapter deliberately exposes no operations.
             "dm" => "dm-agent-unavailable",
             "sqlite" => "sqlite-native",
-            "mysql" | "mariadb" => "mysql-native",
+            "mysql" | "mariadb" | "tidb" => "mysql-native",
             "oracle" => "oracle-native",
             "sqlserver" => "sqlserver-native",
             _ => return Err(unsupported("当前数据库引擎尚未接入")),
         };
         let mut capabilities = ResourceCapabilities::for_engine(&engine);
-        // 现有 mongosh 服务在指定库内列集合，尚无跨库枚举接口。
         if engine == "mongodb" {
-            capabilities.list_namespaces = false;
+            // 导出只保存已读取并脱敏的当前页。
+            capabilities.export = true;
         }
         Ok(Self {
             driver,
@@ -84,6 +86,17 @@ impl ResourceAdapter {
                 "达梦连接使用未知驱动或连接模式，当前已禁用所有数据库操作",
             ));
         }
+        if adapter.driver == "consul-http" {
+            // 旧版本没有可执行的 Consul 连接，不能将未知驱动升级为有权读取凭据的连接。
+            if connection.driver != adapter.driver
+                || connection.category != adapter.category
+                || connection.connection_mode != adapter.mode
+            {
+                return Err(unsupported("Consul 连接类型或驱动无效"));
+            }
+            validate_consul(connection)?;
+            ResourceParams::from_adapter(connection, &adapter)?;
+        }
         let driver = connection.driver.trim();
         // v25 迁移使用了 mariadb-native，部分旧引擎别名也会被迁移为 unavailable。
         let legacy_driver = matches!(driver, "" | "unavailable")
@@ -103,17 +116,30 @@ impl ResourceAdapter {
 pub(super) fn effective_capabilities(
     connection: &DatabaseConnection,
 ) -> Result<ResourceCapabilities, AppError> {
-    let registered = ResourceAdapter::for_connection(connection)?.capabilities;
+    let adapter = ResourceAdapter::for_connection(connection)?;
+    let registered = adapter.capabilities;
     let saved = &connection.capabilities;
+    // v25 的空快照和旧 mongosh 登记具有相同默认权限，后者关闭了命名空间和导出。
+    let legacy_mongo = if adapter.driver == "mongosh" {
+        let mut legacy = ResourceCapabilities::for_engine("mongodb");
+        legacy.list_namespaces = saved.list_namespaces;
+        saved == &legacy
+    } else {
+        false
+    };
+    // 目录和健康读取还分别依赖 listObjects 和 testConnection。
+    let consul = adapter.driver == "consul-http";
     Ok(ResourceCapabilities {
         test_connection: registered.test_connection && saved.test_connection,
-        list_namespaces: registered.list_namespaces && saved.list_namespaces,
-        list_objects: registered.list_objects && saved.list_objects,
+        list_namespaces: registered.list_namespaces && (saved.list_namespaces || legacy_mongo),
+        list_objects: registered.list_objects && saved.list_objects && (!consul || saved.execute_read),
         inspect_object: registered.inspect_object && saved.inspect_object,
-        execute_read: registered.execute_read && saved.execute_read,
+        execute_read: registered.execute_read && saved.execute_read
+            && (!consul || saved.list_objects || saved.test_connection),
         execute_write: registered.execute_write && saved.execute_write,
-        export: registered.export && saved.export,
+        export: registered.export && (saved.export || legacy_mongo),
         schema_mutation: registered.schema_mutation && saved.schema_mutation,
+        compatibility: registered.compatibility.clone(),
     })
 }
 
@@ -170,7 +196,7 @@ pub(super) fn sql_requirements(
     let engine = normalize_engine(engine);
     // 解析器可能跳过 MySQL 可执行注释或无法识别 psql 客户端元命令。
     if sql.contains('\0')
-        || (matches!(engine.as_str(), "mysql" | "mariadb")
+        || (matches!(engine.as_str(), "mysql" | "mariadb" | "tidb")
             && ["/*!", "/*M!", "/*m!"]
                 .iter()
                 .any(|marker| sql.contains(marker)))
@@ -178,7 +204,7 @@ pub(super) fn sql_requirements(
         return Err(unclassified_sql());
     }
     let dialect: &dyn Dialect = match engine.as_str() {
-        "mysql" | "mariadb" => &MySqlDialect {},
+        "mysql" | "mariadb" | "tidb" => &MySqlDialect {},
         "postgresql" => &PostgreSqlDialect {},
         "sqlite" => &SQLiteDialect {},
         "sqlserver" => &MsSqlDialect {},
@@ -471,7 +497,39 @@ fn resolve_route<'a>(
     Ok(ResourceRoute::Direct { host, port })
 }
 
+pub(super) const CONSUL_TLS: &str = r#"{"enabled":true,"verify":true}"#;
+
+fn validate_consul(connection: &DatabaseConnection) -> Result<(), AppError> {
+    if connection.ssh_tunnel
+        || connection.server_id != 0
+        || !connection.username.is_empty()
+        || !connection.namespace.is_empty()
+        || !connection.database_name.is_empty()
+        || connection.db_index != 0
+        || !connection.prod_databases.is_empty()
+        || !connection.prod_db_list.is_empty()
+        || connection.name.len() > 255
+        || connection.name.chars().any(char::is_control)
+        || connection.host.len() > 253
+        || connection.ai_tier.len() > 32
+        || connection.ai_tier.chars().any(char::is_control)
+    {
+        return Err(invalid("Consul 仅支持直连 HTTPS 和已保存的凭据引用"));
+    }
+    Ok(())
+}
+
 fn resolve_tls(value: &str, adapter: &ResourceAdapter) -> Result<TlsMode, AppError> {
+    if adapter.driver == "consul-http" {
+        if value.len() > 256 || !value.trim_start().starts_with('{') {
+            return Err(invalid("Consul 需要启用 HTTPS 并验证证书"));
+        }
+        return match serde_json::from_str::<TlsOptions>(value) {
+            Ok(TlsOptions { enabled: Some(true), verify: Some(true) }) =>
+                Ok(TlsMode::Required { verify: true }),
+            _ => Err(invalid("Consul 需要启用 HTTPS 并验证证书")),
+        };
+    }
     if value.trim().is_empty() {
         return Ok(TlsMode::DriverDefault);
     }

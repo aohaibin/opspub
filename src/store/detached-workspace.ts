@@ -1,75 +1,64 @@
-import { listen } from "@tauri-apps/api/event";
-import { invoke } from "@tauri-apps/api/core";
 import { message } from "antd";
 import { create } from "zustand";
-import { getErrorMessage } from "@/lib/api";
+import { getErrorMessage } from "@/lib/api/client";
+import { workspaceApi } from "@/lib/api/workspace";
 import type { DetachedSftpTabSnapshot } from "@/pages/sftp/workspace-state";
 
-export type DetachedWorkspaceKind = "terminal" | "sftp";
-
+export type DetachedWorkspaceKind = "terminal" | "sftp" | "sql";
+export const kindName = { terminal: "终端", sftp: "SFTP", sql: "SQL" };
 export interface DetachedWorkspaceItem {
   key: string;
   kind: DetachedWorkspaceKind;
   id: string;
   title: string;
-  native: true;
+  label: string;
+  minimized?: boolean;
+  pinned?: boolean;
 }
 
 interface DetachedWorkspaceState {
   items: DetachedWorkspaceItem[];
-  detach: (kind: DetachedWorkspaceKind, id: string, title: string, sftpSnapshot?: DetachedSftpTabSnapshot) => Promise<void>;
+  foremost: string;
+  detach: (kind: DetachedWorkspaceKind, id: string, title: string, snapshot?: DetachedSftpTabSnapshot) => Promise<string | undefined>;
   dock: (kind: DetachedWorkspaceKind, id: string) => Promise<void>;
-  dockAll: () => Promise<void>;
+  dockAll: (kind?: DetachedWorkspaceKind) => Promise<void>;
   focus: (kind: DetachedWorkspaceKind, id: string) => Promise<void>;
   remove: (kind: DetachedWorkspaceKind, id: string) => void;
 }
 
-const makeKey = (kind: DetachedWorkspaceKind, id: string) => `${kind}:${id}`;
-
+const keyOf = (kind: DetachedWorkspaceKind, id: string) => kind + ":" + id;
+const opening = new Set<string>();
 export const useDetachedWorkspaceStore = create<DetachedWorkspaceState>((set, get) => ({
-  items: [],
-  detach: async (kind, id, title, sftpSnapshot?: DetachedSftpTabSnapshot) => {
+  items: [], foremost: "",
+  detach: async (kind, id, title, snapshot) => {
+    const key = keyOf(kind, id);
+    if (opening.has(key)) return;
+    opening.add(key);
     try {
-      await invoke<string>("open_detached_workspace_window", {
-        kind,
-        id,
-        title,
-        sftpState: sftpSnapshot ? JSON.stringify(sftpSnapshot) : undefined,
-      });
-      const item: DetachedWorkspaceItem = { key: makeKey(kind, id), kind, id, title, native: true };
-      set((state) => ({ items: state.items.some((entry) => entry.key === item.key)
-        ? state.items.map((entry) => entry.key === item.key ? item : entry)
-        : [...state.items, item] }));
+      const label = await workspaceApi.open(kind, id, title, snapshot);
+      set((state) => ({ foremost: key, items: state.items.some((entry) => entry.key === key)
+        ? state.items : [...state.items, { key, kind, id, title, label }] }));
+      return label;
     } catch (error) {
       message.error(getErrorMessage(error));
-    }
+    } finally { opening.delete(key); }
   },
   dock: async (kind, id) => {
-    try {
-      await invoke<void>("dock_detached_workspace_window", { kind, id });
-      get().remove(kind, id);
-    } catch (error) {
-      message.error(getErrorMessage(error));
-    }
+    // 以 Destroyed 为准：子窗口可能因正在传输或有未保存内容而取消关闭。
+    try { await workspaceApi.dock(kind, id); }
+    catch (error) { message.error(getErrorMessage(error)); }
   },
-  dockAll: async () => {
-    const items = [...get().items];
-    await Promise.allSettled(items.map((item) => invoke<void>("dock_detached_workspace_window", { kind: item.kind, id: item.id })));
-    set({ items: [] });
+  dockAll: async (kind) => {
+    for (const item of get().items) if (!kind || item.kind === kind) await get().dock(item.kind, item.id);
   },
   focus: async (kind, id) => {
     try {
-      await invoke<void>("focus_detached_workspace_window", { kind, id });
+      await workspaceApi.focus(kind, id);
+      set({ foremost: keyOf(kind, id) });
     } catch (error) {
       message.error(getErrorMessage(error));
-      get().remove(kind, id);
+      if ((error as {code?: string})?.code === "WINDOW_NOT_FOUND") get().remove(kind, id);
     }
   },
-  remove: (kind, id) => set((state) => ({ items: state.items.filter((item) => item.key !== makeKey(kind, id)) })),
+  remove: (kind, id) => set((state) => ({ items: state.items.filter((item) => item.key !== keyOf(kind, id)) })),
 }));
-
-export async function subscribeDetachedWorkspaceEvents(onClosed: (kind: DetachedWorkspaceKind, id: string) => void) {
-  return listen<{ kind: DetachedWorkspaceKind; id: string }>("detached-workspace-closed", ({ payload }) => {
-    if (payload.kind === "terminal" || payload.kind === "sftp") onClosed(payload.kind, payload.id);
-  });
-}

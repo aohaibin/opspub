@@ -73,6 +73,7 @@ import { getErrorMessage } from "@/lib/api/client";
 import { useSshSessionStore } from "@/store/ssh";
 import { isTransferActive, transferDirectoryKey, useSftpTransferStore, type UploadSource } from "@/store/sftp-transfers";
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
+import { useSessionWindow } from "@/components/workspace/useSessionWindow";
 import { useDetachedWorkspaceStore } from "@/store/detached-workspace";
 import { ServerFormModal } from "@/pages/servers/components/ServerFormModal";
 import { AI_POLICY_META, normalizeAIPolicy } from "@/pages/servers/lib/serverMeta";
@@ -225,7 +226,11 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
   const configuredDownloadDir = useSettingsStore((state) => state.sftpDownloadDir);
   const sftpToolbarConfig = useSettingsStore((state) => state.windowConfig.sftp);
   const allowRecursiveDrag = useSettingsStore((state) => state.sftpDragRecursive);
-  const showHiddenFiles = useSettingsStore((state) => state.sftpShowHidden);
+  const defaultHidden = useSettingsStore((state) => state.sftpShowHidden);
+  const [hiddenOverride, setHiddenOverride] = useState<boolean>();
+  const showHiddenFiles = hiddenOverride ?? defaultHidden;
+  const [bookmarks, setBookmarks] = useState<string[]>([]);
+  const [sort, setSort] = useState<{key:"name"|"size"|"modified"; direction:number}>();
   const routeServerId =
     (location.state as { serverId?: number } | null)?.serverId ?? null;
   // 服务器资产列表
@@ -249,14 +254,15 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
   const hasTransfers = useSftpTransferStore((state) => state.tasks.length > 0);
   const transferDirectoryVersions = useSftpTransferStore((state) => state.directoryVersions);
   const setSharedCredentials = useSshSessionStore((state) => state.setCredentials);
+  const detachedServer = useSftpWorkspaceStore(state => state.tabs.find(t => t.id === detachedTabId)?.serverId);
   const credentialsByServer = useMemo<Record<number, SftpCredentials>>(
-    () => Object.fromEntries(
+    () => detachedServer ? { [detachedServer]: {serverId: detachedServer} } : Object.fromEntries(
       Object.entries(sharedCredentials).map(([id, credentials]) => [
         Number(id),
         { serverId: Number(id), ...credentials },
       ])
     ),
-    [sharedCredentials],
+    [sharedCredentials, detachedServer],
   );
   const [remoteClipboard, setRemoteClipboard] = useState<{
     tabId: string;
@@ -329,13 +335,22 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
 
   // 权限修改弹窗
   const [permissionModalOpen, setPermissionModalOpen] = useState(false);
-  const [permissionTargetItem, setPermissionTargetItem] = useState<{ tabId: string; name: string; mode: string } | null>(null);
+  const [permissionTargetItem, setPermissionTargetItem] = useState<{ tabId: string; name: string; mode: string; batch?: string[]; path?: string } | null>(null);
   const [permissionValue, setPermissionValue] = useState("0755");
 
   // 在线编辑器与新建文件都通过 SFTP 上传覆盖，避免只修改前端演示数据。
   const [editorOpen, setEditorOpen] = useState(false);
-  const [editorTarget, setEditorTarget] = useState<{ tabId: string; name: string } | null>(null);
+  const [editorTarget, setEditorTarget] = useState<{ tabId: string; name: string; path: string } | null>(null);
   const [editorContent, setEditorContent] = useState("");
+  const originalContent = useRef("");
+  const cancelEditor = () => {
+    if (editorSaving) return;
+    if (editorContent === originalContent.current) return setEditorOpen(false);
+    Modal.confirm({title:"放弃未保存的编辑？", okText:"放弃修改", cancelText:"继续编辑", onOk:() => setEditorOpen(false)});
+  };
+  useEffect(() => {
+    if (detachedMode) window.dispatchEvent(new CustomEvent("workspace-file",{detail: editorOpen ? editorContent.slice(-6000) : ""}));
+  }, [detachedMode, editorOpen, editorContent]);
   const [editorLoading, setEditorLoading] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
   const [newFileModalOpen, setNewFileModalOpen] = useState(false);
@@ -540,8 +555,13 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
   }, [active, handleConnectServer, initialized, loadingServers, location.key, routeServerId, serverLoadError, servers, sshServer]);
 
   // 明确关闭标签才会断开后端会话，页面卸载不会关闭连接。
-  const handleCloseTab = async (tab: SftpSessionTab, event: React.MouseEvent) => {
-    event.stopPropagation();
+  const handleCloseTab = async (tab: SftpSessionTab, event?: React.MouseEvent) => {
+    event?.stopPropagation();
+    if (event && detachedTabIds.has(tab.id)) {
+      await focusWorkspace("sftp",tab.id);
+      message.info("请在独立窗口确认断开会话，避免丢失编辑或中断传输");
+      return;
+    }
     try {
       if (tab.serverId !== null) await sftpApi.close(tab.serverId);
       dockWorkspace("sftp", tab.id);
@@ -552,6 +572,14 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
       message.error(getErrorMessage(error));
     }
   };
+
+  const companionTab = active && routeServerId != null ? tabs.find(t => t.serverId === routeServerId) : undefined;
+  useSessionWindow("sftp", !detachedMode, companionTab ? {
+    id: companionTab.id, title: companionTab.serverName, snapshot: toDetachedSftpTabSnapshot(companionTab),
+  } : undefined, id => {
+    const tab = tabs.find(t => t.id === id);
+    if (tab) void handleCloseTab(tab);
+  }, id => { if (tabs.some(t => t.id === id)) selectTab(id, "left"); });
 
   // 添加新标签（选择服务器）
   const handleAddTab = () => openPicker("left");
@@ -598,7 +626,7 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
     const zone = event.currentTarget.closest<HTMLElement>("[data-detach-dock-zone='sftp']");
     const rect = zone?.getBoundingClientRect();
     const releasedOutside = Boolean(rect && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom));
-    if (tabId && releasedOutside) {
+    if (tabId && !detachedTabIds.has(tabId) && releasedOutside && (event.screenX || event.screenY)) {
       const tab = tabs.find((item) => item.id === tabId);
       const snapshot = tab ? toDetachedSftpTabSnapshot(tab) : undefined;
       if (tab && snapshot) void detachWorkspace("sftp", tab.id, tab.serverName, snapshot);
@@ -610,6 +638,11 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
 
   // 确认全部关闭
   const handleConfirmCloseAll = async () => {
+    if (detachedItems.length) {
+      setCloseAllModalOpen(false);
+      message.info("请先将 SFTP 独立窗口归位，再关闭全部会话");
+      return;
+    }
     if (connectingServers.size > 0) {
       message.info("请等待 SFTP 建连完成");
       return;
@@ -704,8 +737,11 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
         credentials,
         `${tab.currentPath}/${item.name}`.replace(/\/+/g, "/"),
       );
-      setEditorTarget({ tabId: tab.id, name: item.name });
-      setEditorContent(new TextDecoder().decode(new Uint8Array(bytes)));
+      const content = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(new Uint8Array(bytes));
+      if (content.includes("\0")) throw new Error("二进制文件不支持在线编辑，请下载后查看");
+      setEditorTarget({ tabId: tab.id, name: item.name, path:tab.currentPath });
+      originalContent.current = content;
+      setEditorContent(content);
       setEditorOpen(true);
     } catch (error) {
       message.error(getErrorMessage(error));
@@ -726,7 +762,7 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
     try {
       await sftpApi.upload({
         request: credentials,
-        remoteDir: tab.currentPath,
+        remoteDir: editorTarget.path,
         fileName: editorTarget.name,
         content: Array.from(new TextEncoder().encode(editorContent)),
       });
@@ -1001,7 +1037,7 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
   // 修改权限确认
   const handleConfirmPermissions = async () => {
     if (!permissionTargetItem) return;
-    const modeText = permissionValue.trim() || "0755";
+    const modeText = permissionValue.trim();
     if (!/^[0-7]{3,4}$/.test(modeText)) {
       message.warning("请输入 3 或 4 位八进制权限掩码");
       return;
@@ -1010,11 +1046,10 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
     const credentials = tab?.serverId ? credentialsByServer[tab.serverId] : undefined;
     if (!tab || !credentials) return;
     try {
-      await sftpApi.chmod(
-        credentials,
-        `${tab.currentPath}/${permissionTargetItem.name}`.replace(/\/+/g, "/"),
-        Number.parseInt(modeText, 8),
-      );
+      const names = permissionTargetItem.batch ?? [permissionTargetItem.name];
+      for (const name of names) {
+        await sftpApi.chmod(credentials, ((permissionTargetItem.path ?? tab.currentPath) + "/" + name).replace(/\/+/g,"/"), Number.parseInt(modeText, 8));
+      }
       setPermissionModalOpen(false);
       await loadRemoteDirectory(tab.id, tab.currentPath, credentials);
       message.success(`已更新【${permissionTargetItem.name}】权限为 ${modeText}`);
@@ -1557,13 +1592,16 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
     const currentDirectory = directory?.path === tab.currentPath ? directory : undefined;
     const allFiles = currentDirectory?.files ?? [];
     const visibleFiles = showHiddenFiles ? allFiles : allFiles.filter((file) => !file.name.startsWith("."));
-    const displayFiles = filterKw
+    const filteredFiles = filterKw
       ? visibleFiles.filter((f) => f.name.toLowerCase().includes(filterKw))
       : visibleFiles;
 
+    const displayFiles = !detachedMode || !sort ? filteredFiles : [...filteredFiles].sort((a,b) =>
+      Number(b.isDir) - Number(a.isDir) || sort.direction * (sort.key === "size" ? a.size-b.size :
+        a[sort.key].localeCompare(b[sort.key], "zh-CN", {numeric:true})));
     const visibleSelected = displayFiles.filter((file) => selectedNames.includes(file.name)).length;
     const isAllSelected = displayFiles.length > 0 && visibleSelected === displayFiles.length;
-    const selectedItems = allFiles.filter((item) => selectedNames.includes(item.name));
+    const selectedItems = (detachedMode ? displayFiles : allFiles).filter((item) => selectedNames.includes(item.name));
 
     // 拖拽事件监听
     const handleDragEnter = (e: React.DragEvent) => {
@@ -1792,6 +1830,21 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
           </div>
         </div>
 
+        {detachedMode && <div className="dw-line dw-tools">
+          {[...new Set(["/",tab.history[0],"/var/log","/etc","/tmp",...bookmarks])].filter(Boolean).map(path =>
+            <button key={path} aria-pressed={path===tab.currentPath} onClick={() => handleNavigateToPath(tab.id,path)}>{path}</button>)}
+          <button title="本窗口目录书签" onClick={() => setBookmarks(prev => prev.includes(tab.currentPath)
+            ? prev.filter(p => p !== tab.currentPath) : [...prev,tab.currentPath])}>{bookmarks.includes(tab.currentPath)?"★ 取消收藏":"☆ 收藏"}</button>
+          <button aria-pressed={showHiddenFiles} onClick={() => setHiddenOverride(!showHiddenFiles)}>隐藏文件</button>
+          {selectedItems.length > 0 && <>
+            <button onClick={() => void downloadToLocalFolder(tab, selectedItems)}>下载已选 ({selectedItems.length})</button>
+            <button onClick={() => {
+              setPermissionTargetItem({tabId:tab.id, name:selectedItems.length+" 项", mode:"", path:tab.currentPath, batch:selectedItems.map(f=>f.name)});
+              setPermissionValue(""); setPermissionModalOpen(true);
+            }}>修改权限</button>
+            <button onClick={() => setSelectedNames([])}>取消选择</button>
+          </>}
+        </div>}
         {/* 操作工具栏：上传文件大按钮(主题色) + 紧随其后 4 个工具图标按钮 + 搜索过滤 (截图 1 / 截图 2) */}
         <div className="shrink-0 flex flex-wrap items-center justify-between px-3 py-1.5 bg-surface-950/60 border-b border-slate-800/60 gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
@@ -1847,9 +1900,9 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
                     }}
                   />
                 </th>
-                <th className="py-2 px-3 font-medium">名称</th>
-                <th className="py-2 px-3 font-medium w-24">大小</th>
-                <th className="py-2 px-3 font-medium w-36 @max-[540px]/sftp-pane:hidden">修改时间</th>
+                <th className="py-2 px-3 font-medium">{detachedMode ? <button type="button" onClick={() => setSort({key:"name",direction:sort?.key==="name"?-sort.direction:1})}>名称{sort?.key==="name"?(sort.direction>0?" ↑":" ↓"):" ↕"}</button> : "名称"}</th>
+                <th className="py-2 px-3 font-medium w-24">{detachedMode ? <button type="button" onClick={() => setSort({key:"size",direction:sort?.key==="size"?-sort.direction:1})}>大小{sort?.key==="size"?(sort.direction>0?" ↑":" ↓"):" ↕"}</button> : "大小"}</th>
+                <th className="py-2 px-3 font-medium w-36 @max-[540px]/sftp-pane:hidden">{detachedMode ? <button type="button" onClick={() => setSort({key:"modified",direction:sort?.key==="modified"?-sort.direction:1})}>修改时间{sort?.key==="modified"?(sort.direction>0?" ↑":" ↓"):" ↕"}</button> : "修改时间"}</th>
                 <th className="py-2 px-3 font-medium w-36 @max-[540px]/sftp-pane:hidden">权限 / 属主</th>
                 <th className="py-2 px-3 font-medium w-28 text-right">操作</th>
               </tr>
@@ -2002,6 +2055,12 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
     );
   };
 
+  const renderAway = (tab:SftpSessionTab) => <div className="dw-away">
+    <FolderSync size={26}/><strong>{tab.serverName} · SFTP 已拆为独立窗口</strong>
+    <div><button onClick={() => void focusWorkspace("sftp", tab.id)}>聚焦窗口</button>
+    <button onClick={() => void dockWorkspace("sftp", tab.id)}>停靠归位</button></div>
+  </div>;
+
   const focusPane = (pane: SftpPane) => {
     if (useSftpWorkspaceStore.getState().activePane !== pane) {
       useSftpWorkspaceStore.setState({ activePane: pane });
@@ -2010,7 +2069,7 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
 
   return (
     <>
-    <div hidden={!active} className="ops-page ops-sftp-page flex flex-col h-full overflow-hidden select-none bg-[var(--bg-primary)] text-slate-200 font-sans">
+    <div data-workspace-busy={detachedMode && (editorOpen || editorSaving || editorLoading || permissionModalOpen) || undefined} hidden={!active} className="ops-page ops-sftp-page flex flex-col h-full overflow-hidden select-none bg-[var(--bg-primary)] text-slate-200 font-sans">
       {active && !detachedMode && <WorkspaceSidebarSlot>
         <SftpSidebar
           sessions={tabs.filter((tab) => tab.serverId !== null)}
@@ -2030,7 +2089,7 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
       {/* ========================================================================= */}
       {/* 1. 顶栏 Header：文件传输标题 + 右上角分栏切换按钮（严格跟随主题色走） */}
       {/* ========================================================================= */}
-      <div className="ops-sftp-header shrink-0 flex items-center justify-between px-4 py-2.5 border-b border-slate-800/80 bg-surface-950/80 backdrop-blur-md">
+      <div hidden={detachedMode} className="ops-sftp-header shrink-0 flex items-center justify-between px-4 py-2.5 border-b border-slate-800/80 bg-surface-950/80 backdrop-blur-md">
         <div className="flex items-center space-x-2">
           <div className="flex items-center space-x-2">
             <span className="p-1 rounded bg-[var(--accent,#0d9488)]/15 text-[var(--accent,#0d9488)]">
@@ -2151,6 +2210,9 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
 
         {/* 顶部第二行右侧：全部关闭 (X) 按钮 */}
         <div className="flex items-center space-x-1">
+          {sidebarTab?.serverId && !detachedTabIds.has(sidebarTab.id) &&
+            <button className="dw-tab-action" onClick={() => void detachWorkspace("sftp",sidebarTab.id,sidebarTab.serverName,toDetachedSftpTabSnapshot(sidebarTab))}><ExternalLink size={13}/>拆为独立窗口</button>}
+          {detachedItems.length > 0 && <button className="dw-tab-action" onClick={() => void useDetachedWorkspaceStore.getState().dockAll("sftp")}><CornerDownLeft size={13}/>全部归位</button>}
           <Tooltip title="关闭所有已打开的会话标签">
             <button
               type="button"
@@ -2175,7 +2237,14 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
       {/* 3. 主视口内容区：支持单栏模式 / 左右双栏分屏模式 */}
       {/* ========================================================================= */}
       <div className="ops-sftp-main flex-1 flex flex-col min-h-0 relative overflow-hidden">
-        {layoutMode === "dual-h" ? (
+        {detachedMode && editorOpen ? <div className="dw-column">
+          <div className="dw-line dw-tools"><strong>在线编辑 · {editorTarget?.name}</strong>
+            <button onClick={() => window.dispatchEvent(new Event("workspace-ai"))}>AI 体检</button>
+            <button disabled={editorSaving} onClick={cancelEditor}>取消</button>
+            <button className="dw-primary" disabled={editorSaving} onClick={() => void saveRemoteEditor()}>{editorSaving?"保存中…":"保存到服务器"}</button>
+          </div>
+          <textarea className="dw-sql" aria-label="在线编辑" spellCheck={false} value={editorContent} disabled={editorSaving} onChange={e=>setEditorContent(e.target.value)}/>
+        </div> : layoutMode === "dual-h" ? (
           /* 左右双栏分屏视图 */
           <div className="flex-1 grid grid-cols-2 gap-2.5 p-2.5 min-h-0 overflow-hidden">
             {/* 左栏 */}
@@ -2184,7 +2253,7 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
               onFocusCapture={() => focusPane("left")}
               onPointerDownCapture={() => focusPane("left")}
             >
-              {!activeLeftTab || activeLeftTab.serverId === null || detachedTabIds.has(activeLeftTab.id)
+              {activeLeftTab && detachedTabIds.has(activeLeftTab.id) ? renderAway(activeLeftTab) : !activeLeftTab || activeLeftTab.serverId === null
                 ? renderServerPicker("left")
                 : renderExplorerPane("left", activeLeftTab, true)}
             </div>
@@ -2195,7 +2264,7 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
               onFocusCapture={() => focusPane("right")}
               onPointerDownCapture={() => focusPane("right")}
             >
-              {!activeRightTab || activeRightTab.serverId === null || detachedTabIds.has(activeRightTab.id)
+              {activeRightTab && detachedTabIds.has(activeRightTab.id) ? renderAway(activeRightTab) : !activeRightTab || activeRightTab.serverId === null
                 ? renderServerPicker("right")
                 : renderExplorerPane("right", activeRightTab, true)}
             </div>
@@ -2203,7 +2272,7 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
         ) : (
           /* 单栏模式视图 */
           <div className="flex-1 flex flex-col min-h-0 relative">
-            {!activeLeftTab || activeLeftTab.serverId === null || detachedTabIds.has(activeLeftTab.id)
+            {activeLeftTab && detachedTabIds.has(activeLeftTab.id) ? renderAway(activeLeftTab) : !activeLeftTab || activeLeftTab.serverId === null
               ? renderServerPicker("left")
               : renderExplorerPane("left", activeLeftTab, false)}
           </div>
@@ -2287,6 +2356,7 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
         destroyOnClose
       >
         <div className="py-2 space-y-3 text-xs">
+          {permissionTargetItem?.batch && <div className="max-h-24 overflow-auto break-all">{permissionTargetItem.batch.join("、")}</div>}
           <span className="text-slate-400 block">请输入八进制权限掩码 (例如 0755 / 0644):</span>
           <Input
             value={permissionValue}
@@ -2307,9 +2377,9 @@ export default function SftpPage({ active = true, detachedTabId }: { active?: bo
       {/* 新建服务器 Modal */}
       <Modal
         title={editorTarget ? `在线编辑 · ${editorTarget.name}` : "在线编辑"}
-        open={editorOpen}
+        open={!detachedMode && editorOpen}
         width={820}
-        onCancel={() => setEditorOpen(false)}
+        onCancel={cancelEditor}
         onOk={() => void saveRemoteEditor()}
         okText="保存到服务器"
         cancelText="取消"

@@ -206,7 +206,7 @@ function App() {
           )}
         </ErrorBoundary>
         {!isDetachedWindow && <AppUpdater />}
-        {!isDetachedWindow && <GlobalNativeTooltip />}
+        <GlobalNativeTooltip />
       </ConfigProvider>
     </StyleProvider>
   );

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { Alert, AutoComplete, Button, Input, InputNumber, Modal, Select, Tag as AntTag, message, Switch } from "antd";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -16,7 +17,6 @@ import {
   CircleHelp,
   Copy,
   Database,
-  ExternalLink,
   FileText,
   Download,
   Cloud,
@@ -25,12 +25,13 @@ import {
   HardDrive,
   Info,
   KeyRound,
+  ExternalLink,
   Lock,
-  MessageSquare,
   Minus,
   Network,
   Plus,
   Palette,
+  QrCode,
   Radio as RadioIcon,
   Plug,
   RefreshCw,
@@ -66,6 +67,7 @@ import { modelServiceApi } from "@/lib/api/model-service";
 import { sftpApi } from "@/lib/api/sftp";
 import type { ModelPreset, ModelProfile, ModelProfileInput, ModelProtocol, ModelVendor } from "@/types";
 import { translateSettings } from "./translations";
+import qqGroupQr from "@/assets/qq-group-qr.jpg";
 import "./settings.css";
 
 type SettingsSection =
@@ -1391,9 +1393,30 @@ function PreviewTerminal({ title, background, foreground, selected }: { title: s
   return <div className="rounded-md p-2.5 font-mono text-xs leading-relaxed" style={{ background, color: foreground }}><div className="mb-1 font-semibold">{title}</div><div aria-hidden>$ <span className={selected ? "motion-safe:animate-pulse" : ""}>█</span></div></div>;
 }
 
+const QQ_GROUP_ID = "1044578293";
+const WECHAT_GROUP_DOC_URL = "https://docs.qq.com/doc/DVmprbU5BamV4aUZh";
+
+/** 官方品牌矢量图标（路径取自项目已安装的 @ant-design/icons，内联渲染避免 CSS layer 影响） */
+function QqBrandIcon({ size = 22 }: { size?: number }) {
+  return (
+    <svg viewBox="64 64 896 896" width={size} height={size} fill="currentColor" aria-hidden="true">
+      <path d="M824.8 613.2c-16-51.4-34.4-94.6-62.7-165.3C766.5 262.2 689.3 112 511.5 112 331.7 112 256.2 265.2 261 447.9c-28.4 70.8-46.7 113.7-62.7 165.3-34 109.5-23 154.8-14.6 155.8 18 2.2 70.1-82.4 70.1-82.4 0 49 25.2 112.9 79.8 159-26.4 8.1-85.7 29.9-71.6 53.8 11.4 19.3 196.2 12.3 249.5 6.3 53.3 6 238.1 13 249.5-6.3 14.1-23.8-45.3-45.7-71.6-53.8 54.6-46.2 79.8-110.1 79.8-159 0 0 52.1 84.6 70.1 82.4 8.5-1.1 19.5-46.4-14.5-155.8z" />
+    </svg>
+  );
+}
+
+function WechatBrandIcon({ size = 22 }: { size?: number }) {
+  return (
+    <svg viewBox="64 64 896 896" width={size} height={size} fill="currentColor" aria-hidden="true">
+      <path d="M690.1 377.4c5.9 0 11.8.2 17.6.5-24.4-128.7-158.3-227.1-319.9-227.1C209 150.8 64 271.4 64 420.2c0 81.1 43.6 154.2 111.9 203.6a21.5 21.5 0 019.1 17.6c0 2.4-.5 4.6-1.1 6.9-5.5 20.3-14.2 52.8-14.6 54.3-.7 2.6-1.7 5.2-1.7 7.9 0 5.9 4.8 10.8 10.8 10.8 2.3 0 4.2-.9 6.2-2l70.9-40.9c5.3-3.1 11-5 17.2-5 3.2 0 6.4.5 9.5 1.4 33.1 9.5 68.8 14.8 105.7 14.8 6 0 11.9-.1 17.8-.4-7.1-21-10.9-43.1-10.9-66 0-135.8 132.2-245.8 295.3-245.8zm-194.3-86.5c23.8 0 43.2 19.3 43.2 43.1s-19.3 43.1-43.2 43.1c-23.8 0-43.2-19.3-43.2-43.1s19.4-43.1 43.2-43.1zm-215.9 86.2c-23.8 0-43.2-19.3-43.2-43.1s19.3-43.1 43.2-43.1 43.2 19.3 43.2 43.1-19.4 43.1-43.2 43.1zm586.8 415.6c56.9-41.2 93.2-102 93.2-169.7 0-124-120.8-224.5-269.9-224.5-149 0-269.9 100.5-269.9 224.5S540.9 847.5 690 847.5c30.8 0 60.6-4.4 88.1-12.3 2.6-.8 5.2-1.2 7.9-1.2 5.2 0 9.9 1.6 14.3 4.1l59.1 34c1.7 1 3.3 1.7 5.2 1.7a9 9 0 006.4-2.6 9 9 0 002.6-6.4c0-2.2-.9-4.4-1.4-6.6-.3-1.2-7.6-28.3-12.2-45.3-.5-1.9-.9-3.8-.9-5.7.1-5.9 3.1-11.2 7.6-14.5zM600.2 587.2c-19.9 0-36-16.1-36-35.9 0-19.8 16.1-35.9 36-35.9s36 16.1 36 35.9c0 19.8-16.2 35.9-36 35.9zm179.9 0c-19.9 0-36-16.1-36-35.9 0-19.8 16.1-35.9 36-35.9s36 16.1 36 35.9a36.08 36.08 0 01-36 35.9z" />
+    </svg>
+  );
+}
+
 function CommunitySettings() {
   const language = useSettingsStore((state) => state.language);
   const copy = (zh: string, en: string) => language === "en-US" ? en : zh;
+  const [qqQrOpen, setQqQrOpen] = useState(false);
 
   async function copyValue(value: string, label: string) {
     try {
@@ -1404,45 +1427,157 @@ function CommunitySettings() {
     }
   }
 
-  async function openExternal(url: string) {
+  async function openExternal(event: MouseEvent<HTMLAnchorElement>) {
+    // 浏览器保留原生链接行为；桌面端交给系统浏览器，避免替换当前工作区。
+    if (!isTauri()) return;
+    event.preventDefault();
     try {
-      await openUrl(url);
+      await openUrl(event.currentTarget.href);
     } catch (error) {
       message.error(getErrorMessage(error));
     }
   }
 
-  const rows: Array<{ key: string; icon: ReactNode; label: string; value: string; url?: string; note?: string; copyLabel?: string }> = [
-    { key: "author", icon: <User size={16} />, label: copy("作者", "Author"), value: copy("软宁 Java 全栈 AI 架构师", "Ruoning · Java Full-stack AI Architect") },
-    { key: "bilibili", icon: <Video size={16} />, label: copy("B 站主页", "Bilibili profile"), value: copy("点击访问 B 站主页", "Visit Bilibili profile"), url: "https://space.bilibili.com/" },
-    { key: "tutorial", icon: <Video size={16} />, label: copy("视频讲解", "Video tutorials"), value: copy("B 站使用教程 / 功能演示", "Bilibili tutorials / product demos"), url: "https://www.bilibili.com/" },
-    { key: "group", icon: <MessageSquare size={16} />, label: copy("QQ 交流群", "QQ Community"), value: "4545458", note: copy("Bug 反馈 / 使用交流 / 新功能讨论", "Bug reports / usage / feature discussion"), copyLabel: copy("加群", "Copy group ID") },
-    { key: "qq", icon: <MessageSquare size={16} />, label: copy("QQ 号", "QQ ID"), value: "2397344434", note: copy("添加时请备注「来自 OpsPub」", "Mention “from OpsPub” when adding"), copyLabel: copy("复制 QQ 号", "Copy QQ ID") },
-    { key: "wechat", icon: <MessageSquare size={16} />, label: copy("微信号", "WeChat ID"), value: "aohai3045", note: copy("添加时请备注「来自 OpsPub」", "Mention “from OpsPub” when adding"), copyLabel: copy("复制微信号", "Copy WeChat ID") },
-    { key: "website", icon: <Globe size={16} />, label: copy("官网", "Website"), value: "https://www.opspub.com/", url: "https://www.opspub.com/" },
-    { key: "download", icon: <Download size={16} />, label: copy("下载", "Downloads"), value: "https://www.opspub.com/download", url: "https://www.opspub.com/download" },
+  const projectLinks: Array<{ key: string; icon: ReactNode; tone: string; title: string; desc: string; url: string }> = [
+    { key: "website", icon: <Globe size={18} />, tone: "is-brand", title: copy("官网与文档", "Website & Docs"), desc: "https://www.opspub.com/", url: "https://www.opspub.com/" },
+    { key: "download", icon: <Download size={18} />, tone: "is-info", title: copy("下载中心", "Downloads"), desc: "https://www.opspub.com/download", url: "https://www.opspub.com/download" },
+    { key: "bilibili", icon: <Video size={18} />, tone: "is-pink", title: copy("B 站主页", "Bilibili profile"), desc: copy("关注更新与开发动态", "Follow updates and dev logs"), url: "https://space.bilibili.com/" },
+    { key: "tutorial", icon: <Video size={18} />, tone: "is-pink", title: copy("视频讲解", "Video tutorials"), desc: copy("B 站使用教程与功能演示", "Tutorials and feature walkthroughs"), url: "https://www.bilibili.com/" },
   ];
 
-  return <div className="space-y-2 rounded-xl border border-[var(--border)] bg-surface-900 p-4 shadow-[var(--shadow-sm)] sm:p-5">
-    <h3 className="border-b border-[var(--border)] pb-2 text-base font-bold text-[var(--text-primary)]">{copy("作者 & 社区", "Author & Community")}</h3>
-    <div className="divide-y divide-[var(--border)]">
-      {rows.map((row) => <div key={row.key} className="flex min-h-14 items-center justify-between gap-3 py-3">
-        <div className="flex min-w-0 items-center gap-3.5">
-          <span className="shrink-0 text-[var(--text-secondary)]">{row.icon}</span>
-          <div className="min-w-0">
-            <div className="text-xs leading-tight text-[var(--text-secondary)]">{row.label}</div>
-            {row.url ? <button type="button" onClick={() => void openExternal(row.url!)} className="mt-0.5 inline-flex max-w-full items-center gap-1 truncate text-left text-sm font-medium text-[var(--info)] transition hover:text-[var(--accent-hover)] hover:underline">{row.value}</button> : <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-sm text-[var(--text-primary)]">
-              <span className={row.key === "author" ? "font-medium" : "font-mono font-bold tracking-wide text-[var(--text-primary)]"}>{row.value}</span>
-              {row.note && <span className="text-xs text-[var(--text-secondary)]">{row.note}</span>}
-            </div>}
+  const contacts: Array<{ key: string; label: string; value: string; note: string; copyLabel: string }> = [
+    { key: "qq", label: copy("QQ 号", "QQ ID"), value: "2397344434", note: copy("添加时请备注「来自 OpsPub」", "Mention “from OpsPub” when adding"), copyLabel: copy("复制 QQ 号", "Copy QQ ID") },
+    { key: "wechat", label: copy("微信号", "WeChat ID"), value: "aohai3045", note: copy("添加时请备注「来自 OpsPub」", "Mention “from OpsPub” when adding"), copyLabel: copy("复制微信号", "Copy WeChat ID") },
+  ];
+
+  return <div className="ops-community-sections">
+    <section className="ops-settings-card ops-about-card" aria-labelledby="settings-community-join-heading">
+      <div className="ops-community-section-head">
+        <h3 id="settings-community-join-heading">{copy("加入交流", "Join Community")}</h3>
+      </div>
+      <div className="ops-community-grid">
+        {/* QQ 群主入口点击弹二维码；复制群号为独立兄弟按钮避免嵌套交互控件 */}
+        <div className="ops-community-tile ops-community-tile-interactive">
+          <button type="button" className="ops-community-tile-main" aria-haspopup="dialog" onClick={() => setQqQrOpen(true)} aria-label={copy(`查看 QQ 群 ${QQ_GROUP_ID} 二维码`, `View QQ Group ${QQ_GROUP_ID} QR code`)}>
+            <span className="ops-community-icon is-qq" aria-hidden><QqBrandIcon size={22} /></span>
+            <span className="min-w-0 flex-1 text-left">
+              <span className="ops-community-title">
+                <span>{copy("QQ 群", "QQ Group")}</span>
+                <span className="ops-community-pill">{copy("二维码", "QR")}</span>
+              </span>
+              <span className="ops-community-desc">{copy(`群号 ${QQ_GROUP_ID}：提问、反馈和闲聊。`, `Group ${QQ_GROUP_ID}: Q&A, feedback, and chat.`)}</span>
+            </span>
+          </button>
+          <div className="ops-community-tile-actions">
+            <button type="button" className="ops-community-action-btn" onClick={() => void copyValue(QQ_GROUP_ID, copy("QQ 群号", "QQ Group ID"))} aria-label={copy("复制 QQ 群号", "Copy QQ Group ID")} title={copy("复制群号", "Copy group ID")}>
+              <Copy size={14} />
+            </button>
+            <button type="button" className="ops-community-action-btn" aria-haspopup="dialog" onClick={() => setQqQrOpen(true)} aria-label={copy("打开 QQ 群二维码", "Open QQ Group QR code")} title={copy("扫码入群", "Show QR code")}>
+              <QrCode size={14} />
+            </button>
           </div>
         </div>
-        {row.url ? <button type="button" onClick={() => void openExternal(row.url!)} aria-label={copy("在浏览器中打开", "Open in browser")} className="shrink-0 rounded-md p-1.5 text-[var(--text-secondary)] transition hover:bg-surface-800 hover:text-[var(--text-primary)]"><ExternalLink size={16} /></button> : row.copyLabel ? <div className="flex shrink-0 items-center gap-2">
-          {row.key === "group" && <button type="button" onClick={() => void copyValue(row.value, copy("群号", "Group ID"))} className="rounded-md px-2 py-1 text-xs font-medium text-[var(--info)] transition hover:bg-surface-800 hover:text-[var(--accent-hover)]">{row.copyLabel}</button>}
-          <button type="button" onClick={() => void copyValue(row.value, row.label)} aria-label={row.copyLabel} className="rounded-md p-1.5 text-[var(--text-secondary)] transition hover:bg-surface-800 hover:text-[var(--text-primary)]"><Copy size={15} /></button>
-        </div> : null}
-      </div>)}
-    </div>
+
+        {/* 微信群使用语义化外链，桌面端走 Tauri opener 插件直接跳转系统浏览器 */}
+        <a
+          href={WECHAT_GROUP_DOC_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="ops-community-tile ops-community-tile-link"
+          onClick={openExternal}
+        >
+          <span className="ops-community-icon is-wechat" aria-hidden><WechatBrandIcon size={22} /></span>
+          <span className="min-w-0 flex-1">
+            <span className="ops-community-title">{copy("微信群", "WeChat Group")}</span>
+            <span className="ops-community-desc">{copy("点开腾讯文档，扫码加入。", "Open Tencent Docs to scan and join.")}</span>
+          </span>
+          <ExternalLink size={15} className="ops-community-link-icon" aria-hidden />
+        </a>
+      </div>
+    </section>
+
+    <section className="ops-settings-card ops-about-card" aria-labelledby="settings-community-projects-heading">
+      <div className="ops-community-section-head">
+        <h3 id="settings-community-projects-heading">{copy("项目与教程", "Projects & Tutorials")}</h3>
+      </div>
+      <div className="ops-community-grid">
+        {projectLinks.map((item) => (
+          <a
+            key={item.key}
+            href={item.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="ops-community-tile ops-community-tile-link"
+            onClick={openExternal}
+          >
+            <span className={`ops-community-icon ${item.tone}`} aria-hidden>{item.icon}</span>
+            <span className="min-w-0 flex-1">
+              <span className="ops-community-title">{item.title}</span>
+              <span className="ops-community-desc">{item.desc}</span>
+            </span>
+            <ExternalLink size={15} className="ops-community-link-icon" aria-hidden />
+          </a>
+        ))}
+      </div>
+    </section>
+
+    <section className="ops-settings-card ops-about-card" aria-labelledby="settings-community-author-heading">
+      <div className="ops-community-section-head">
+        <h3 id="settings-community-author-heading">{copy("作者与联系", "Author & Contact")}</h3>
+      </div>
+      <div className="ops-community-grid">
+        <div className="ops-community-tile ops-community-author">
+          <span className="ops-community-icon is-author" aria-hidden><User size={18} /></span>
+          <div className="min-w-0 flex-1">
+            <span className="ops-community-title">{copy("软宁 Java 全栈 AI 架构师", "Ruoning · Java Full-stack AI Architect")}</span>
+            <span className="ops-community-desc">{copy("专注运维自动化与 AI 工程落地，欢迎交流问题反馈与功能建议。", "Focused on ops automation and practical AI engineering.")}</span>
+          </div>
+        </div>
+        {contacts.map((contact) => (
+          <div key={contact.key} className="ops-community-tile ops-community-tile-interactive">
+            <div className="flex min-w-0 flex-1 items-center gap-3">
+              <span className={`ops-community-icon ${contact.key === "wechat" ? "is-wechat" : "is-qq"}`} aria-hidden>
+                {contact.key === "wechat" ? <WechatBrandIcon /> : <QqBrandIcon />}
+              </span>
+              <div className="min-w-0">
+                <div className="ops-community-title">
+                  <span>{contact.label}</span>
+                  <span className="ops-community-value">{contact.value}</span>
+                </div>
+                <div className="ops-community-desc">{contact.note}</div>
+              </div>
+            </div>
+            <button type="button" className="ops-community-action-btn" onClick={() => void copyValue(contact.value, contact.label)} aria-label={contact.copyLabel} title={contact.copyLabel}>
+              <Copy size={14} />
+            </button>
+          </div>
+        ))}
+      </div>
+    </section>
+
+    <Modal
+      open={qqQrOpen}
+      onCancel={() => setQqQrOpen(false)}
+      rootClassName="ops-modal ops-qq-modal"
+      styles={{ mask: { backdropFilter: "blur(3px)" } }}
+      title={copy("加入 OpsPub QQ 交流群", "Join OpsPub QQ Group")}
+      width={368}
+      centered
+      footer={
+        <div className="ops-qq-modal-footer">
+          <span className="font-mono text-[var(--text-secondary)]">{copy("群号", "ID")}: <strong className="text-[var(--text-primary)]">{QQ_GROUP_ID}</strong></span>
+          <div className="flex items-center gap-2">
+            <Button className="ops-qq-modal-btn" onClick={() => setQqQrOpen(false)}>{copy("关闭", "Close")}</Button>
+            <Button className="ops-qq-modal-btn is-primary" type="primary" icon={<Copy size={14} />} onClick={() => void copyValue(QQ_GROUP_ID, copy("QQ 群号", "QQ Group ID"))}>{copy("复制群号", "Copy ID")}</Button>
+          </div>
+        </div>
+      }
+    >
+      <div className="ops-qq-qr-box">
+        <img src={qqGroupQr} alt={copy(`OpsPub 交流群二维码（群号 ${QQ_GROUP_ID}）`, `OpsPub QQ group QR code (${QQ_GROUP_ID})`)} className="ops-qq-qr-img" />
+        <p className="text-center text-[var(--text-secondary)]">{copy("使用手机 QQ 扫描上方二维码加入交流群", "Scan with QQ mobile to join the group")}</p>
+      </div>
+    </Modal>
   </div>;
 }
 

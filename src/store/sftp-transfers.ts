@@ -143,7 +143,7 @@ function broadcastTransferState() {
   const state = useSftpTransferStore.getState();
   void emit(TRANSFER_STATE_EVENT, {
     sourceWindow: currentWindowLabel,
-    tasks: state.tasks,
+    tasks: state.tasks.filter(task => task.ownerWindow === currentWindowLabel),
     display: state.display,
     directoryVersions: state.directoryVersions,
   });
@@ -157,9 +157,9 @@ function mergeRemoteTransferState(payload: {
 }) {
   if (payload.sourceWindow === currentWindowLabel) return;
   const current = useSftpTransferStore.getState();
-  const remoteOwners = new Set(payload.tasks.map((task) => task.ownerWindow));
-  const localTasks = current.tasks.filter((task) => !remoteOwners.has(task.ownerWindow));
-  const remoteTasks = payload.tasks.filter((task) => task.ownerWindow !== currentWindowLabel);
+  // 只替换发送窗口拥有的任务，包括发送空列表时；其他窗口仍在执行的传输必须保留。
+  const localTasks = current.tasks.filter(task => task.ownerWindow !== payload.sourceWindow);
+  const remoteTasks = payload.tasks.filter(task => task.ownerWindow === payload.sourceWindow);
   applyingRemoteState = true;
   useSftpTransferStore.setState({
     tasks: [...localTasks, ...remoteTasks],

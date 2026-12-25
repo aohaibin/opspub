@@ -10,7 +10,7 @@ use crate::models::{
 };
 use crate::services::database_connection::{
     DatabaseConnectionService, MinioBucket, MinioDownloadResult, MinioDownloadTarget, MinioObjectMetadata,
-    MinioObjectPage,
+    MinioObjectPage, MongoBrowsePage, MongoBrowseTarget, MongoExportTarget,
 };
 use crate::state::AppState;
 
@@ -72,12 +72,9 @@ pub async fn test_saved_database_connection(
     app: tauri::AppHandle,
     id: i64,
 ) -> Result<DatabaseProbeResult, CommandError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        DatabaseConnectionService::test_saved(&state.db, id).map_err(CommandError::from)
-    })
-    .await
-    .map_err(database_task_error)?
+    DatabaseConnectionService::test_saved(&app.state::<AppState>().db, id)
+        .await
+        .map_err(CommandError::from)
 }
 
 #[cfg(test)]
@@ -480,6 +477,126 @@ pub async fn get_redis_value(
         code: "INTERNAL".into(),
         message: format!("Redis 值查询任务异常结束: {error}"),
     })?
+}
+
+#[tauri::command]
+pub async fn browse_mongo(
+    window: WebviewWindow,
+    connection_id: i64,
+    target: MongoBrowseTarget,
+    cursor: Option<u32>,
+    limit: Option<u32>,
+) -> Result<MongoBrowsePage, CommandError> {
+    let owner = window.label().to_owned();
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::browse_mongo(
+            &state.db,
+            &state.mongo_exports,
+            &owner,
+            connection_id,
+            target,
+            cursor,
+            limit,
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn revoke_mongo_export(
+    window: WebviewWindow,
+    export_token: uuid::Uuid,
+) -> Result<(), CommandError> {
+    let owner = window.label().to_owned();
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .mongo_exports
+            .revoke(&owner, export_token)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
+}
+
+#[tauri::command]
+pub async fn export_mongo_page(
+    window: WebviewWindow,
+    connection_id: i64,
+    export_token: uuid::Uuid,
+) -> Result<Option<usize>, CommandError> {
+    let owner = window.label().to_owned();
+    let prepare_owner = owner.clone();
+    let app = window.app_handle().clone();
+    let prepare_app = app.clone();
+    let page = tauri::async_runtime::spawn_blocking(move || {
+        let state = prepare_app.state::<AppState>();
+        DatabaseConnectionService::prepare_mongo_export(
+            &state.db,
+            &state.mongo_exports,
+            &prepare_owner,
+            connection_id,
+            export_token,
+        )
+    })
+    .await
+    .map_err(database_task_error)?
+    .map_err(CommandError::from)?;
+
+    let title = if page.truncated() {
+        "导出当前页 MongoDB 文档（含裁切）"
+    } else {
+        "导出当前页 MongoDB 文档"
+    };
+    let (send, receive) = tokio::sync::oneshot::channel();
+    // The renderer supplies neither a destination path nor the JSON to be written.
+    let dialog = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .set_file_name("mongo-page.json")
+        .add_filter("JSON", &["json"]);
+    #[cfg(any(windows, target_os = "macos"))]
+    let dialog = dialog.set_parent(&window);
+    dialog.save_file(move |selected| {
+        // Capture the selected parent while handling the native result, before handing off.
+        let target = selected
+            .map(|selected| {
+                let path = selected.into_path().map_err(|_| {
+                    crate::error::AppError::InvalidInput("请选择本地 .json 文件。".into())
+                })?;
+                MongoExportTarget::bind(&path)
+            })
+            .transpose();
+        let _ = send.send(target);
+    });
+    let Some(target) = receive
+        .await
+        .map_err(database_task_error)?
+        .map_err(CommandError::from)?
+    else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        DatabaseConnectionService::save_mongo_export(
+            &state.db,
+            &state.mongo_exports,
+            &owner,
+            connection_id,
+            export_token,
+            &page,
+            &target,
+        )
+        .map(Some)
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(database_task_error)?
 }
 
 #[tauri::command]

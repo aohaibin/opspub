@@ -22,6 +22,7 @@ pub mod device_channel;
 pub mod inspection;
 pub mod mcp;
 pub mod mobile_companion;
+pub(crate) mod mysql_compat;
 pub mod model_service;
 pub mod policy;
 pub mod remote_desktop;

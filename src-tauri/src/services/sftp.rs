@@ -12,8 +12,8 @@ use ssh2::{FileStat, Session};
 use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{
-    SftpArchiveRequest, SftpChmodRequest, SftpCopyRequest, SftpFileEntry, SftpPathRequest,
-    SftpLocalUploadEntry, SftpRenameRequest, SftpRequest, SftpSessionInfo, SftpUploadRequest, TerminalOpenRequest,
+    SftpArchiveRequest, SftpChmodRequest, SftpCopyRequest, SftpFileEntry, SftpLocalUploadEntry,
+    SftpPathRequest, SftpRenameRequest, SftpRequest, SftpSessionInfo, SftpUploadRequest,
 };
 use crate::services::server::ServerService;
 
@@ -619,15 +619,7 @@ fn connect(
     db: &Database,
     request: SftpRequest,
 ) -> Result<(crate::models::Server, Session), AppError> {
-    ServerService::connect_terminal(
-        db,
-        &TerminalOpenRequest {
-            server_id: request.server_id,
-            password: request.password,
-            private_key_path: request.private_key_path,
-            passphrase: request.passphrase,
-        },
-    )
+    ServerService::connect_bound_session(db, request.server_id)
 }
 
 fn normalize_path(path: &str) -> Result<String, AppError> {

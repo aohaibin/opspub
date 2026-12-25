@@ -155,6 +155,11 @@ export default function ConnectionDialog({ editing, preset, defaultServerId, ser
                 : [{ value: editing.engine, label: editing.engine }]} />
             </Form.Item>
           </div>
+          {engine === "tidb" && (
+            <div className="-mt-2 mb-2 text-xs text-[var(--text-secondary)]" role="status">
+              TiDB 使用 MySQL 协议连接，当前能力为只读查询、结构浏览和 CSV/SQL 导出。
+            </div>
+          )}
           {engine === "dm" && (
             <div className="-mt-2 mb-2 text-xs text-[var(--text-secondary)]" role="status">
               {legacyDmCli

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AiApproval, AiApprovalDetail, AiLockState, CopilotRequest, CopilotResponse } from "@/types";
 
 export const copilotApi = {
+  askWorkspace: (profileId: string, prompt: string) => invoke<string>("ask_workspace_assistant", { profileId, prompt }),
   chat: (request: CopilotRequest) => invoke<CopilotResponse>("copilot_chat", { request }),
   explainCommand: (profileId: string, commandText: string) => invoke<string>("explain_copilot_command", { profileId, commandText }),
   getLock: () => invoke<AiLockState>("get_ai_lock"),

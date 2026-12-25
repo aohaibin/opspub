@@ -20,6 +20,7 @@ use crate::database_agent_protocol::Call;
 use crate::database_agent_protocol::{Capability, Reply, Request, RpcError, PROTOCOL_VERSION};
 
 pub(crate) mod desktop;
+mod helper_install_manifest;
 pub(crate) mod host_audit;
 mod host_broker;
 pub(crate) mod host_cancellation;

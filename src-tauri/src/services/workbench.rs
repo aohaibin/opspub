@@ -2,7 +2,7 @@ use std::io::Read;
 
 use crate::database::Database;
 use crate::error::AppError;
-use crate::models::{TerminalOpenRequest, WorkbenchCommandRequest, WorkbenchCommandResult};
+use crate::models::{WorkbenchCommandRequest, WorkbenchCommandResult};
 use crate::services::server::ServerService;
 
 pub struct WorkbenchService;
@@ -47,15 +47,7 @@ impl WorkbenchService {
             return Err(AppError::InvalidInput("远程命令不能为空".into()));
         }
 
-        let (_, session) = ServerService::connect_terminal(
-            db,
-            &TerminalOpenRequest {
-                server_id: request.server_id,
-                password: request.password,
-                private_key_path: request.private_key_path,
-                passphrase: request.passphrase,
-            },
-        )?;
+        let (_, session) = ServerService::connect_bound_session(db, request.server_id)?;
         session.set_timeout(timeout_secs.saturating_mul(1000));
         let mut channel = session
             .channel_session()

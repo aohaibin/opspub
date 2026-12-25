@@ -7,7 +7,7 @@ use crate::error::{AppError, CommandError};
 use crate::models::{
     DatabaseConnection, DatabaseConnectionInput, DatabaseProbeResult, ResourceCapabilities,
 };
-use crate::services::database_connection::DatabaseConnectionService;
+use crate::services::database_connection::{consul, DatabaseConnectionService};
 use crate::services::resource_connection::{self, ResourceAdapter, ResourceConnectionPage};
 use crate::state::AppState;
 
@@ -56,19 +56,26 @@ pub async fn test_resource_connection(
     app: AppHandle,
     request: ResourceArg<ResourceConnectionTestRequest>,
 ) -> Result<DatabaseProbeResult, CommandError> {
-    run_resource_operation(app, move |db| {
-        let result = match request.0 {
-            ResourceConnectionTestRequest::Draft { input } => {
-                validate_input(&input)?;
-                DatabaseConnectionService::test_draft(db, input)
-            }
-            ResourceConnectionTestRequest::Saved { id } => {
-                DatabaseConnectionService::test_saved(db, id)
-            }
-        };
-        probe_response(result)
-    })
-    .await
+    match request.0 {
+        ResourceConnectionTestRequest::Draft { input } => {
+            validate_input(&input)?;
+            run_resource_operation(app, move |db| {
+                probe_response(DatabaseConnectionService::test_draft(db, input))
+            })
+            .await
+        }
+        ResourceConnectionTestRequest::Saved { id } => {
+            probe_response(DatabaseConnectionService::test_saved(&app.state::<AppState>().db, id).await)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn read_consul_metadata(
+    state: State<'_, AppState>,
+    request: ResourceArg<consul::ReadRequest>,
+) -> Result<consul::ReadResult, CommandError> {
+    consul::read(&state.db, request.0).await.map_err(resource_error)
 }
 
 #[tauri::command]
@@ -260,9 +267,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn draft_and_saved_probe_requests_use_distinct_credential_paths() {
-        let db = Database::init(":memory:").expect("init app database");
+    #[tokio::test]
+    async fn draft_and_saved_probe_requests_use_distinct_credential_paths() {
+        let db = std::sync::Arc::new(Database::init(":memory:").expect("init app database"));
         let file = tempfile::NamedTempFile::new().expect("create test SQLite file");
         let mut input = sqlite_input(file.path());
         let request = serde_json::from_value(json!({"kind":"draft","input":input}))
@@ -284,7 +291,7 @@ mod tests {
             panic!("expected saved request");
         };
         assert!(
-            probe_response(DatabaseConnectionService::test_saved(&db, id))
+            probe_response(DatabaseConnectionService::test_saved(&db, id).await)
                 .expect("probe saved")
                 .ok
         );

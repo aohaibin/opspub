@@ -23,12 +23,12 @@ fn window_label(kind: &str, id: &str) -> String {
 }
 
 fn validate_kind(kind: &str) -> Result<(), CommandError> {
-    if matches!(kind, "terminal" | "sftp") {
+    if matches!(kind, "terminal" | "sftp" | "sql") {
         Ok(())
     } else {
         Err(CommandError {
             code: "INVALID_INPUT".into(),
-            message: "只支持终端和 SFTP 独立窗口".into(),
+            message: "只支持终端、SFTP 和 SQL 查询窗口".into(),
         })
     }
 }
@@ -42,6 +42,7 @@ pub async fn open_detached_workspace_window(
     id: String,
     title: String,
     sftp_state: Option<String>,
+    preferred_size: Option<[u32; 2]>,
 ) -> Result<String, CommandError> {
     validate_kind(&kind)?;
     if id.trim().is_empty() {
@@ -58,7 +59,7 @@ pub async fn open_detached_workspace_window(
         let _ = window.set_focus();
         if kind == "sftp" {
             if let Some(state) = sftp_state {
-                let _ = window.emit("detached-sftp-state", state);
+                let _ = window.emit_to(label.as_str(), "detached-sftp-state", state);
             }
         }
         return Ok(label);
@@ -66,20 +67,31 @@ pub async fn open_detached_workspace_window(
 
     let route_id = urlencoding::encode(&id);
     let state_query = sftp_state
-        .filter(|state| !state.trim().is_empty())
+        .filter(|state| kind == "sftp" && !state.trim().is_empty())
         .map(|state| format!("?state={}", urlencoding::encode(&state)))
         .unwrap_or_default();
     // Tauri 将 App 路径与应用地址做 URL join，片段不会参与资源请求。
     // 让 HashRouter 首次挂载就进入目标会话，避免加载回调里再同步查询 URL 和导航。
     let route = format!("index.html#/detached/{kind}/{route_id}{state_query}");
+    // 创建时直接使用逻辑尺寸，避免新窗口先闪到默认大小再跳变。换屏后以可用工作区为上限。
+    let [width, height] = preferred_size
+        .filter(|[w, h]| *w >= 540 && *h >= 360)
+        .unwrap_or([if kind == "terminal" { 1120 } else { 1180 }, 760]);
+    let (max_width, max_height) = app.primary_monitor().ok().flatten().map_or(
+        (1120.0, 760.0),
+        |monitor| {
+            let area = monitor.work_area().size.to_logical::<f64>(monitor.scale_factor());
+            (area.width.floor().max(540.0), area.height.floor().max(360.0))
+        },
+    );
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(route.into()))
         .disable_drag_drop_handler()
         .title(format!("OpsPub · {title}"))
-        .inner_size(if kind == "terminal" { 1120.0 } else { 1180.0 }, 760.0)
-        .min_inner_size(760.0, 480.0)
+        .inner_size(f64::from(width).min(max_width), f64::from(height).min(max_height))
+        .min_inner_size(540.0, 360.0)
         .center()
         .resizable(true)
-        .decorations(true)
+        .decorations(false)
         .focused(true)
         .build()
         .map_err(|error| CommandError {
@@ -143,6 +155,8 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         ("terminal", encoded)
     } else if let Some(encoded) = label.strip_prefix("detached-sftp-") {
         ("sftp", encoded)
+    } else if let Some(encoded) = label.strip_prefix("detached-sql-") {
+        ("sql", encoded)
     } else {
         return;
     };

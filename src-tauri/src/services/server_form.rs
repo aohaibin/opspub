@@ -1,4 +1,7 @@
-use super::{credential::CredentialService, server, server_transport};
+use super::{
+    credential::CredentialService, server, server_transport,
+    ssh_credentials::write_bound_ssh_credential_for_route,
+};
 use crate::{
     database::Database,
     error::AppError,
@@ -192,16 +195,18 @@ pub(crate) fn draft_server(db: &Database, input: &ServerFormRequest) -> Result<S
 
 fn credentials(db: &Database, input: &ServerFormRequest) -> Result<StoredSshCredential, AppError> {
     let mut saved = StoredSshCredential::default();
-    if let Some(id) = input.id {
-        // 仅连接身份完全相同时复用凭据，避免将旧密码发送给新主机或新账号。
-        if db.get_server_by_id(id)?.is_some_and(|s| {
-            s.username == input.username
-                && s.auth_type == input.auth_type
-                && s.hostname == input.hostname
-                && s.port == input.port
-                && s.protocol == input.protocol
-        }) {
-            saved = CredentialService::get(id)?.unwrap_or_default();
+    if input.auth_type != "agent" && input.credentials.is_none() {
+        if let Some(id) = input.id {
+            // 仅连接身份完全相同时复用凭据，避免将旧密码发送给新主机或新账号。
+            if db.get_server_by_id(id)?.is_some_and(|s| {
+                s.username == input.username
+                    && s.auth_type == input.auth_type
+                    && s.hostname == input.hostname
+                    && s.port == input.port
+                    && s.protocol == input.protocol
+            }) {
+                saved = CredentialService::get(id)?.unwrap_or_default();
+            }
         }
     }
     if let Some(value) = &input.credentials {
@@ -297,6 +302,7 @@ impl ServerFormService {
         let _guard = self.save_lock.lock().map_err(|_| invalid("保存服务忙"))?;
         validate(db, &mut input)?;
         let supplied_credentials = input.credentials.is_some();
+        let submitted_credential = input.credentials.clone();
         let credential = credentials(db, &input)?;
         input.credentials = Some(credential.clone());
         let target = draft_server(db, &input)?;
@@ -315,7 +321,16 @@ impl ServerFormService {
         if input.protocol == "rdp" {
             fingerprint.clear();
         }
-        let before = input.id.map(CredentialService::get).transpose()?.flatten();
+        let publish_bound_after_save =
+            input.protocol == "ssh" && input.verification_token.is_some();
+        let touches_legacy_credentials =
+            (supplied_credentials && input.auth_type != "agent" && !publish_bound_after_save)
+                || (input.id.is_some() && input.protocol == "rdp" && credential.password.is_none());
+        let before = if touches_legacy_credentials {
+            input.id.map(CredentialService::get).transpose()?.flatten()
+        } else {
+            None
+        };
         if input.protocol == "ssh"
             && input.auth_type == "password"
             && credential
@@ -343,32 +358,85 @@ impl ServerFormService {
         {
             return Err(invalid("请输入私钥文本或选择私钥文件"));
         }
+        let bound_credential = if publish_bound_after_save {
+            match input.auth_type.as_str() {
+                "password" => submitted_credential
+                    .as_ref()
+                    .and_then(|value| value.password.as_deref())
+                    .filter(|value| !value.is_empty())
+                    .map(|password| StoredSshCredential {
+                        password: Some(password.to_owned()),
+                        ..Default::default()
+                    }),
+                "key" => submitted_credential.as_ref().and_then(|value| {
+                    if value
+                        .private_key_text
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
+                    {
+                        Some(StoredSshCredential {
+                            private_key_text: value.private_key_text.clone(),
+                            passphrase: value.passphrase.clone(),
+                            ..Default::default()
+                        })
+                    } else if value
+                        .private_key_path
+                        .as_deref()
+                        .is_some_and(|path| !path.trim().is_empty())
+                    {
+                        Some(StoredSshCredential {
+                            private_key_path: value.private_key_path.clone(),
+                            passphrase: value.passphrase.clone(),
+                            ..Default::default()
+                        })
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut touched = None;
-        let result = db.save_server_form(
+        let result = db.save_server_form_with_commit(
             &input,
             &fingerprint,
             input.verification_token.is_some(),
-            |id| {
-                if supplied_credentials && input.auth_type != "agent" {
-                    touched = Some(id);
-                    let filtered = match input.auth_type.as_str() {
-                        "password" => StoredSshCredential {
-                            password: credential.password.clone(),
-                            ..Default::default()
-                        },
-                        _ => StoredSshCredential {
-                            password: None,
-                            ..credential.clone()
-                        },
-                    };
-                    CredentialService::save(id, &filtered)?;
-                } else if input.auth_type == "agent"
-                    || (input.id.is_some()
+            |id, route, commit| {
+                if let Some(binding) = bound_credential {
+                    let route = route.ok_or_else(|| invalid("SSH 绑定路由不可用"))?;
+                    write_bound_ssh_credential_for_route(
+                        route,
+                        &input.auth_type,
+                        &binding,
+                        commit,
+                    )?;
+                } else {
+                    if supplied_credentials
+                        && input.auth_type != "agent"
+                        && !publish_bound_after_save
+                    {
+                        touched = Some(id);
+                        let filtered = match input.auth_type.as_str() {
+                            "password" => StoredSshCredential {
+                                password: credential.password.clone(),
+                                ..Default::default()
+                            },
+                            _ => StoredSshCredential {
+                                password: None,
+                                ..credential.clone()
+                            },
+                        };
+                        CredentialService::save(id, &filtered)?;
+                    } else if input.id.is_some()
                         && input.protocol == "rdp"
-                        && credential.password.is_none())
-                {
-                    touched = Some(id);
-                    CredentialService::delete(id)?;
+                        && credential.password.is_none()
+                    {
+                        touched = Some(id);
+                        CredentialService::delete(id)?;
+                    }
+                    commit(None)?;
                 }
                 Ok(())
             },
@@ -382,14 +450,13 @@ impl ServerFormService {
                 }
             }
         }
-        if result.is_ok() {
-            if let Some(token) = &input.verification_token {
-                if let Ok(mut tickets) = self.verified.lock() {
-                    tickets.remove(token);
-                }
+        let id = result?;
+        if let Some(token) = &input.verification_token {
+            if let Ok(mut tickets) = self.verified.lock() {
+                tickets.remove(token);
             }
         }
-        result
+        Ok(id)
     }
 }
 
@@ -458,6 +525,24 @@ mod tests {
         assert!(db
             .save_server_form(&request, "", false, |_| Ok(()))
             .is_err());
+    }
+
+    #[test]
+    fn explicitly_empty_credentials_do_not_read_or_inherit_legacy_material() {
+        let db = Database::init(":memory:").expect("db");
+        let id = db
+            .save_server_form(&input(), "", false, |_| Ok(()))
+            .expect("save fixture");
+        let mut request = input();
+        request.id = Some(id);
+        request.credentials = Some(StoredSshCredential::default());
+
+        let resolved = credentials(&db, &request).expect("resolve explicit empty request");
+
+        assert!(resolved.password.is_none());
+        assert!(resolved.private_key_path.is_none());
+        assert!(resolved.private_key_text.is_none());
+        assert!(resolved.passphrase.is_none());
     }
 
     #[test]

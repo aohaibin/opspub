@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type DatabaseEngine = "sqlite" | "mysql" | "mariadb" | "postgresql" | "oracle" | "sqlserver" | "redis" | "mongodb" | "elasticsearch" | "opensearch" | "clickhouse" | "minio";
+export type DatabaseEngine = "sqlite" | "mysql" | "mariadb" | "tidb" | "postgresql" | "oracle" | "sqlserver" | "dm" | "redis" | "mongodb" | "elasticsearch" | "opensearch" | "clickhouse" | "minio";
 
 export type ResourceCategory = "sql" | "key-value" | "document" | "search" | "message-queue" | "object-storage";
 export type ConnectionMode = "native" | "remote-cli" | "agent";
@@ -14,6 +14,7 @@ export interface ResourceCapabilities {
   executeWrite: boolean;
   export: boolean;
   schemaMutation: boolean;
+  compatibility?: string;
 }
 
 export interface DatabaseConnection {

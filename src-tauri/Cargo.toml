@@ -15,6 +15,10 @@ name = "tauri_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
+default = []
+# 仅编译适配器不会开放连接中心，产品构建须单独选择。
+consul-metadata = []
+consul-product = ["consul-metadata"]
 # MQTT 5 临时观测候选，独立验收前仅在 Rust 内部编译。
 mqtt-observation = ["dep:rumqttc", "dep:bytes", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:zeroize"]
 

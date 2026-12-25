@@ -775,7 +775,7 @@ pub enum ResourceCategory {
 impl ResourceCategory {
     pub fn for_engine(engine: &str) -> Self {
         match engine.trim().to_ascii_lowercase().as_str() {
-            "redis" | "valkey" => Self::KeyValue,
+            "redis" | "valkey" | "consul" => Self::KeyValue,
             "mongo" | "mongodb" | "couchdb" => Self::Document,
             "elasticsearch" | "opensearch" => Self::Search,
             "kafka" | "rabbitmq" | "mqtt" | "nats" => Self::MessageQueue,
@@ -816,12 +816,24 @@ pub struct ResourceCapabilities {
     pub execute_write: bool,
     pub export: bool,
     pub schema_mutation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<String>,
 }
 
 impl ResourceCapabilities {
     pub fn for_engine(engine: &str) -> Self {
         let engine = engine.trim().to_ascii_lowercase();
         match engine.as_str() {
+            "tidb" => Self {
+                test_connection: true,
+                list_namespaces: true,
+                list_objects: true,
+                inspect_object: true,
+                execute_read: true,
+                export: true,
+                compatibility: Some("mysql-protocol-compatible".into()),
+                ..Self::default()
+            },
             "sqlite"
             | "mysql"
             | "mariadb"
@@ -843,6 +855,14 @@ impl ResourceCapabilities {
                     engine.as_str(),
                     "sqlite" | "mysql" | "mariadb" | "sqlserver" | "mssql" | "microsoft sql server"
                 ),
+                compatibility: None,
+            },
+            #[cfg(feature = "consul-product")]
+            "consul" => Self {
+                test_connection: true,
+                list_objects: true,
+                execute_read: true,
+                ..Self::default()
             },
             "redis" => Self {
                 test_connection: true,
@@ -902,6 +922,9 @@ pub struct DatabaseConnectionInput {
     pub password: Option<String>,
     #[serde(default)]
     pub minio_tls_enabled: Option<bool>,
+    // Consul 只接受固定的 HTTPS 配置，保留其余引擎对扩展字段的兼容行为。
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub is_prod_protect: bool,
     #[serde(default)]

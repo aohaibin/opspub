@@ -848,3 +848,305 @@
     flex: 1 1 100%;
   }
 }
+
+/* 关于页 · 加入交流 / 项目与教程 / 作者与联系 卡片网格 */
+.ops-community-sections {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  --community-panel: color-mix(in srgb, var(--surface-950) 58%, var(--bg-secondary));
+  --community-tile: color-mix(in srgb, var(--community-panel) 65%, var(--bg-secondary));
+  --community-hover: color-mix(in srgb, var(--community-tile) 65%, var(--bg-hover));
+}
+
+:root[data-theme="light"] .ops-community-sections {
+  --community-panel: var(--surface-900);
+  --community-tile: color-mix(in srgb, var(--surface-950) 60%, var(--surface-900));
+  --community-hover: color-mix(in srgb, var(--bg-active) 60%, var(--surface-900));
+}
+
+.ops-community-sections > .ops-about-card {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 20px;
+  border-radius: var(--radius-xl);
+  background: var(--community-panel);
+  box-shadow: 0 10px 25px -10px rgb(0 0 0 / 45%);
+}
+
+:root[data-theme="light"] .ops-community-sections > .ops-about-card {
+  box-shadow: 0 4px 20px -6px rgb(15 23 42 / 8%);
+}
+
+.ops-community-section-head h3 {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.ops-community-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+/* 和实际网格共用列数，侧栏挤窄内容区后也不会创建隐式第二列。 */
+.ops-community-author {
+  grid-column: 1 / -1;
+}
+
+.ops-community-tile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 13px 14px;
+  border: 1px solid color-mix(in srgb, var(--border) 72%, var(--bg-tertiary));
+  border-radius: 10px;
+  background: var(--community-tile);
+  color: var(--text-primary);
+  text-decoration: none;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.ops-community-tile-interactive {
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ops-community-tile-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.ops-community-tile-link:hover,
+.ops-community-tile-link:focus-visible,
+.ops-community-tile-interactive:hover,
+.ops-community-tile-interactive:focus-within {
+  border-color: var(--accent);
+  background: var(--community-hover);
+}
+
+.ops-community-tile-link:focus-visible,
+.ops-community-tile-main:focus-visible,
+.ops-community-action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.ops-community-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: 36px;
+  block-size: 36px;
+  border-radius: 9px;
+  color: #ffffff;
+}
+
+.ops-community-icon.is-qq {
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  color: #12b7f5;
+}
+
+.ops-community-icon.is-wechat {
+  background: #07c160;
+  color: #ffffff;
+}
+
+.ops-community-icon.is-brand {
+  background: linear-gradient(135deg, #14b8a6, #0f766e);
+}
+
+.ops-community-icon.is-info {
+  background: linear-gradient(135deg, #6366f1, #4338ca);
+}
+
+.ops-community-icon.is-pink {
+  background: linear-gradient(135deg, #fb7185, #e11d48);
+}
+
+.ops-community-icon.is-author {
+  background: linear-gradient(135deg, #818cf8, #4f46e5);
+}
+
+.ops-community-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: calc(13px * var(--ui-font-scale, 1));
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.ops-community-value {
+  font: 700 var(--font-size-sm)/1.4 var(--font-mono);
+  letter-spacing: .03em;
+  user-select: text;
+}
+
+.ops-community-desc {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ops-community-pill {
+  padding: 1px 6px;
+  border: 1px solid var(--nav-active-border);
+  border-radius: 999px;
+  background: var(--nav-active-bg);
+  color: var(--nav-active-text);
+  font-size: max(10px, calc(10px * var(--ui-font-scale, 1)));
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.ops-community-tile-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.ops-community-action-btn {
+  display: grid;
+  flex: none;
+  place-items: center;
+  inline-size: 28px;
+  block-size: 28px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.ops-community-action-btn:hover {
+  border-color: var(--border);
+  background: var(--surface-900);
+  color: var(--text-primary);
+}
+
+.ops-community-link-icon {
+  flex: none;
+  color: var(--text-secondary);
+  transition: color var(--transition-fast), transform var(--transition-fast);
+}
+
+.ops-community-tile-link:is(:hover, :focus-visible) .ops-community-link-icon {
+  color: var(--accent-hover);
+  transform: translate(1px, -1px);
+}
+
+.ops-qq-modal .ant-modal-container,
+.ops-qq-modal .ant-modal-content {
+  border-radius: var(--radius-xl);
+}
+
+.ops-qq-modal .ant-modal-title {
+  padding-inline-end: 28px;
+  font-size: var(--font-size-lg);
+  font-weight: 700;
+  letter-spacing: .025em;
+}
+
+.ops-qq-qr-box {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding-block: 4px;
+  font-size: var(--font-size-sm);
+}
+
+.ops-qq-qr-box p {
+  margin: 0;
+}
+
+.ops-qq-qr-img {
+  width: 248px;
+  max-width: 100%;
+  border-radius: 14px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  box-shadow: 0 8px 24px -10px rgba(15, 23, 42, 0.18);
+}
+
+/* 弹窗挂在 body 下，显式兜底按钮外观以避免生产构建 @layer 顺序差异导致无边框/无内边距 */
+.ops-qq-modal-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--font-size-sm);
+}
+
+.ops-qq-modal-footer > div {
+  margin-inline-start: auto;
+}
+
+.ops-qq-modal .ops-qq-modal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.ops-qq-modal .ops-qq-modal-btn:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.ops-qq-modal .ops-qq-modal-btn.is-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.ops-qq-modal .ops-qq-modal-btn.is-primary:hover {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
+  color: #ffffff;
+}
+
+.ops-qq-modal .ant-modal-close {
+  color: var(--text-secondary);
+}
+
+.ops-qq-modal .ant-modal-close:hover {
+  color: var(--text-primary);
+}
+
+@container settings (max-width: 760px) {
+  .ops-community-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

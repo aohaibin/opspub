@@ -1,0 +1,6 @@
+{
+  "identifier": "workspace-resize",
+  "description": "只允许独立工作区从自绘边框发起原生缩放",
+  "windows": ["detached-terminal-*", "detached-sftp-*", "detached-sql-*"],
+  "permissions": ["core:window:allow-start-resize-dragging"]
+}

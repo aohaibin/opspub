@@ -15,19 +15,24 @@ use tokio_util::compat::TokioAsyncWriteCompatExt;
 
 use crate::database::Database;
 use crate::error::{AppError, RemoteDatabaseFailure};
-use crate::models::{ConnectionMode, ResourceCategory};
+use crate::models::{ConnectionMode, ResourceCapabilities, ResourceCategory};
 use crate::models::{
     DatabaseColumnInput, DatabaseColumnItem, DatabaseConnection, DatabaseConnectionInput,
     DatabaseProbeResult, DatabaseQueryRequest, DatabaseQueryResult, DatabaseTableItem,
     MongoCollectionItem, RedisKeyDetail, RedisKeyItem, RedisKeyPage, RedisScanPosition,
 };
-use crate::models::TerminalOpenRequest;
 use crate::services::resource_connection::{
     effective_capabilities, normalize_engine, require_capability, sql_requirements,
     ResourceAdapter, ResourceParams, ResourceRoute, SshTarget, TlsMode,
 };
+use crate::services::mysql_compat::collect_rows;
 use crate::services::server::ServerService;
 
+#[cfg(feature = "consul-metadata")]
+mod consul_metadata;
+pub(crate) mod consul;
+mod mongo_browser;
+mod mongo_export;
 mod minio_browser;
 mod redis_browser;
 mod search_browser;
@@ -45,6 +50,8 @@ mod mqtt_observation;
 #[allow(dead_code)]
 mod mqtt_protocol;
 
+pub use mongo_browser::{MongoBrowsePage, MongoBrowseTarget};
+pub use mongo_export::{MongoExportPage, MongoExportTarget, MongoExports};
 pub use minio_browser::{
     MinioBrowses, MinioBucket, MinioDownloadResult, MinioDownloadTarget, MinioObjectMetadata,
     MinioObjectPage,
@@ -129,7 +136,8 @@ impl DatabaseConnectionService {
             &record.tls_config,
             request_id,
             |id| {
-                if password.is_some() {
+                // Consul 不接收 IPC 明文，先分配独立引用，由系统凭据管理器配置令牌。
+                if password.is_some() || record.engine == "consul" {
                     // 事务回滚后 SQLite 可重用 ID，独立条目避免重试读到清理失败的凭据。
                     versioned_credential_account(id)
                 } else {
@@ -147,7 +155,13 @@ impl DatabaseConnectionService {
         if let (Err(_), Some(account)) = (&result, staged_account) {
             cleanup_credential(&account, &remove);
         }
-        result
+        // 幂等重放可能返回别的引擎的旧记录，也必须经过当前产品门禁。
+        let mut saved = result?;
+        if normalize_engine(&saved.engine) == "consul" || record.engine == "consul" {
+            consul::ensure_same_target(&saved, &record)?;
+            saved.capabilities = effective_capabilities(&saved)?;
+        }
+        Ok(saved)
     }
 
     pub fn update(
@@ -170,11 +184,23 @@ impl DatabaseConnectionService {
             .map_err(|_| AppError::Custom("数据库连接写入锁不可用".into()))?;
         let mut record = input_to_record(&input)?;
         let current = lookup_connection(db, id)?;
+        if normalize_engine(&current.engine) == "consul" || record.engine == "consul" {
+            consul::ensure_same_target(&current, &record)?;
+        }
         if record.engine != "minio" || input.minio_tls_enabled.is_none() {
             record.tls_config.clone_from(&current.tls_config);
         }
-        ResourceParams::from_connection(&record).map_err(legacy_config_error)?;
-        if normalize_engine(&current.engine) == record.engine {
+        if record.engine == "dm" {
+            // Editing a legacy DM row is CRUD-only. Preserve its original mode,
+            // driver, and credential reference without enabling its old CLI path.
+            record.connection_mode = current.connection_mode;
+            record.driver.clone_from(&current.driver);
+            record.ssh_tunnel = current.ssh_tunnel;
+            record.capabilities = ResourceCapabilities::default();
+        } else {
+            ResourceParams::from_connection(&record).map_err(legacy_config_error)?;
+        }
+        if normalize_engine(&current.engine) == record.engine && record.engine != "dm" {
             record.capabilities = effective_capabilities(&current)?;
         }
         let capabilities_json = serde_json::to_string(&record.capabilities)?;
@@ -196,11 +222,17 @@ impl DatabaseConnectionService {
             } else {
                 None
             };
+        // 表单和 input_to_record 会归一化 DM 别名，编辑同一引擎时按原文回写，避免隐式迁移。
+        let stored_engine = if record.engine == "dm" && normalize_engine(&current.engine) == "dm" {
+            &current.engine
+        } else {
+            &record.engine
+        };
         let updated = db.update_database_connection(
             id,
             record.name.trim(),
             record.server_id,
-            &record.engine,
+            stored_engine,
             record.host.trim(),
             record.port,
             record.username.trim(),
@@ -241,6 +273,9 @@ impl DatabaseConnectionService {
         let Some(connection) = db.get_database_connection(id)? else {
             return Ok(false);
         };
+        if normalize_engine(&connection.engine) == "consul" {
+            ResourceAdapter::for_engine("consul")?;
+        }
         let deleted = db.delete_database_connection(id)?;
         // 连接只管理自己的条目。其他引用可能由多个资源共享。
         if deleted {
@@ -257,18 +292,48 @@ impl DatabaseConnectionService {
         db: &Database,
         input: DatabaseConnectionInput,
     ) -> Result<DatabaseProbeResult, AppError> {
+        Self::test_draft_with(db, input, read_draft_password, get_password, run_probe)
+    }
+
+    fn test_draft_with(
+        db: &Database,
+        input: DatabaseConnectionInput,
+        draft_password: impl FnOnce(&str) -> Result<String, AppError>,
+        saved_password: impl FnOnce(&Database, &DatabaseConnection) -> Result<Option<String>, AppError>,
+        probe: impl FnOnce(&Database, &DatabaseConnection, Option<&str>) -> Result<String, AppError>,
+    ) -> Result<DatabaseProbeResult, AppError> {
         let mut record = input_to_record(&input)?;
         let started = Instant::now();
         let saved = input
             .connection_id
             .map(|id| lookup_connection(db, id))
             .transpose()?;
+        if record.engine == "consul" {
+            return Err(AppError::ResourceUnsupported("请先保存 Consul 连接再测试".into()));
+        }
+        if record.engine == "dm" {
+            return Err(AppError::ResourceUnsupported(
+                "达梦受控 Agent/helper 当前不可用，无法测试连接；此操作不会回退到 SSH/disql".into(),
+            ));
+        }
         if let Some(saved) = &saved {
+            // 旧版草稿允许携带 connectionId，必须在继承配置和访问任何凭据前核对引擎。
+            let saved_engine = normalize_engine(&saved.engine);
+            if saved_engine != record.engine {
+                return Err(AppError::ResourceInvalidConfig(
+                    "草稿引擎与已保存连接的引擎不一致，请检查连接 ID".into(),
+                ));
+            }
+            if saved_engine == "consul" {
+                return Err(AppError::ResourceUnsupported("Consul 不支持草稿测试".into()));
+            }
+            if saved_engine == "dm" {
+                return Err(AppError::ResourceUnsupported("已保存的达梦连接不能用于草稿测试".into()));
+            }
             if record.engine != "minio" || input.minio_tls_enabled.is_none() {
                 record.tls_config.clone_from(&saved.tls_config);
             }
-            if (record.engine == "minio" || normalize_engine(&saved.engine) == "minio")
-                && input.password.as_deref().is_none_or(str::is_empty)
+            if record.engine == "minio" && input.password.as_deref().is_none_or(str::is_empty)
             {
                 return Err(AppError::ResourceInvalidConfig(
                     "请使用已保存连接测试 MinIO，或为草稿输入独立凭据".into(),
@@ -278,25 +343,35 @@ impl DatabaseConnectionService {
         }
         let password = match input.password.filter(|value| !value.is_empty()) {
             Some(password) if !is_sqlite_engine(&record.engine) => {
-                Some(read_draft_password(&password)?)
+                Some(draft_password(&password)?)
             }
             _ => match saved {
                 Some(connection) if !is_sqlite_engine(&record.engine) => {
-                    get_password(db, &connection)?
+                    saved_password(db, &connection)?
                 }
                 _ => None,
             },
         };
-        let result = run_probe(db, &record, password.as_deref());
+        let result = probe(db, &record, password.as_deref());
         Ok(probe_result(result, started.elapsed()))
     }
 
-    pub fn test_saved(db: &Database, id: i64) -> Result<DatabaseProbeResult, AppError> {
-        let connection = get_connection(db, id)?;
-        require_capability(connection.capabilities.test_connection, "测试连接")?;
-        let started = Instant::now();
-        let result = run_probe(db, &connection, get_password(db, &connection)?.as_deref());
-        Ok(probe_result(result, started.elapsed()))
+    pub async fn test_saved(db: &Arc<Database>, id: i64) -> Result<DatabaseProbeResult, AppError> {
+        let mut connection = consul::load_saved(db, id).await?;
+        if normalize_engine(&connection.engine) == "consul" {
+            return consul::probe(db, connection).await;
+        }
+        let db = Arc::clone(db);
+        tokio::task::spawn_blocking(move || {
+            connection.capabilities = effective_capabilities(&connection)?;
+            apply_connection_params(&mut connection)?;
+            require_capability(connection.capabilities.test_connection, "测试连接")?;
+            let started = Instant::now();
+            let result = run_probe(&db, &connection, get_password(&db, &connection)?.as_deref());
+            Ok(probe_result(result, started.elapsed()))
+        })
+        .await
+        .map_err(|_| AppError::Custom("数据库测试任务异常结束".into()))?
     }
 
     pub fn execute_query(
@@ -498,7 +573,9 @@ impl DatabaseConnectionService {
             "sqlite" => "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view', 'index', 'trigger') AND name NOT LIKE 'sqlite_%' ORDER BY name",
             "postgresql" => "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') UNION ALL SELECT routine_name, routine_type FROM information_schema.routines WHERE routine_schema NOT IN ('pg_catalog', 'information_schema') UNION ALL SELECT trigger_name, 'TRIGGER' FROM information_schema.triggers WHERE trigger_schema NOT IN ('pg_catalog', 'information_schema') UNION ALL SELECT indexname, 'INDEX' FROM pg_indexes WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1",
             "mysql" | "mariadb" => "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() UNION ALL SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() UNION ALL SELECT TRIGGER_NAME, 'TRIGGER' FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() UNION ALL SELECT DISTINCT INDEX_NAME, 'INDEX' FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME <> 'PRIMARY' ORDER BY 1",
+            "tidb" => "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME",
             "oracle" => "SELECT object_name, object_type FROM user_objects WHERE object_type IN ('TABLE', 'VIEW', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'INDEX') ORDER BY object_name",
+            "dm" => "SELECT OBJECT_NAME, OBJECT_TYPE FROM USER_OBJECTS WHERE OBJECT_TYPE IN ('TABLE', 'VIEW', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'INDEX') ORDER BY OBJECT_NAME",
             "sqlserver" => "SELECT TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES UNION ALL SELECT name, CASE type WHEN 'TR' THEN 'TRIGGER' WHEN 'P' THEN 'PROCEDURE' WHEN 'FN' THEN 'FUNCTION' WHEN 'IF' THEN 'FUNCTION' WHEN 'TF' THEN 'FUNCTION' WHEN 'PK' THEN 'INDEX' WHEN 'UQ' THEN 'INDEX' ELSE type_desc END FROM sys.objects WHERE type IN ('TR', 'P', 'FN', 'IF', 'TF', 'PK', 'UQ') ORDER BY 1",
             "clickhouse" => "SHOW TABLES",
             _ => return Err(AppError::InvalidInput("当前连接不支持结构查询".into())),
@@ -618,7 +695,7 @@ impl DatabaseConnectionService {
                 "PRAGMA table_info('{}')",
                 table_name.replace('\'', "''")
             ),
-            "mysql" | "mariadb" => format!(
+            "mysql" | "mariadb" | "tidb" => format!(
                 "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
                 sql_literal(table_name)
             ),
@@ -628,6 +705,10 @@ impl DatabaseConnectionService {
             ),
             "oracle" => format!(
                 "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.NULLABLE, c.DATA_DEFAULT, CASE WHEN EXISTS (SELECT 1 FROM user_cons_columns ucc JOIN user_constraints uc ON uc.CONSTRAINT_NAME = ucc.CONSTRAINT_NAME WHERE uc.CONSTRAINT_TYPE = 'P' AND ucc.TABLE_NAME = c.TABLE_NAME AND ucc.COLUMN_NAME = c.COLUMN_NAME) THEN 'YES' ELSE 'NO' END, '', cmt.COMMENTS FROM user_tab_columns c LEFT JOIN user_col_comments cmt ON cmt.TABLE_NAME = c.TABLE_NAME AND cmt.COLUMN_NAME = c.COLUMN_NAME WHERE c.TABLE_NAME = UPPER({}) ORDER BY c.COLUMN_ID",
+                sql_literal(table_name)
+            ),
+            "dm" => format!(
+                "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.NULLABLE, c.DATA_DEFAULT, CASE WHEN EXISTS (SELECT 1 FROM USER_CONS_COLUMNS ucc JOIN USER_CONSTRAINTS uc ON uc.CONSTRAINT_NAME = ucc.CONSTRAINT_NAME WHERE uc.CONSTRAINT_TYPE = 'P' AND ucc.TABLE_NAME = c.TABLE_NAME AND ucc.COLUMN_NAME = c.COLUMN_NAME) THEN 'YES' ELSE 'NO' END, '', cmt.COMMENTS FROM USER_TAB_COLUMNS c LEFT JOIN USER_COL_COMMENTS cmt ON cmt.TABLE_NAME = c.TABLE_NAME AND cmt.COLUMN_NAME = c.COLUMN_NAME WHERE c.TABLE_NAME = UPPER({}) ORDER BY c.COLUMN_ID",
                 sql_literal(table_name)
             ),
             "sqlserver" => format!(
@@ -747,7 +828,7 @@ impl DatabaseConnectionService {
             .map(|v| format!(" DEFAULT {}", sql_literal(v)))
             .unwrap_or_default();
         let sql = match engine.as_str() {
-            "oracle" => format!(
+            "oracle" | "dm" => format!(
                 "ALTER TABLE {table} ADD ({column} {} {nullable}{default_clause})",
                 input.data_type.trim()
             ),
@@ -806,7 +887,7 @@ impl DatabaseConnectionService {
                     definition.push_str(&format!(" DEFAULT {}", default));
                 }
                 if column.auto_increment {
-                    definition.push_str(if engine == "mysql" || engine == "mariadb" {
+                    definition.push_str(if matches!(engine.as_str(), "mysql" | "mariadb" | "tidb") {
                         " AUTO_INCREMENT"
                     } else {
                         " GENERATED BY DEFAULT AS IDENTITY"
@@ -1023,31 +1104,69 @@ impl DatabaseConnectionService {
         minio_connection(db, id, "下载对象", |capabilities| capabilities.export)
     }
 
+    pub fn browse_mongo(
+        db: &Database,
+        exports: &MongoExports,
+        owner: &str,
+        id: i64,
+        target: MongoBrowseTarget,
+        cursor: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<MongoBrowsePage, AppError> {
+        let documents = matches!(target, MongoBrowseTarget::Documents { .. });
+        let selection = documents.then(|| exports.begin(owner)).transpose()?;
+        let connection = mongo_connection(db, id)?;
+        check_mongo_scope(&connection, &target)?;
+        let password = get_password(db, &connection)?;
+        let mut page = mongo_browser::browse(target, limit, cursor, password.as_deref(), |expression| {
+            run_mongo_read(db, &connection, password.as_deref(), expression)
+        })?;
+        if let Some(token) = selection.filter(|_| connection.capabilities.export && !page.items.is_empty()) {
+            exports.remember(owner, token, connection, &mut page)?;
+        } else {
+            mongo_browser::check_ipc_response(&page)?;
+        }
+        Ok(page)
+    }
+
+    pub fn prepare_mongo_export(
+        db: &Database,
+        exports: &MongoExports,
+        owner: &str,
+        id: i64,
+        token: uuid::Uuid,
+    ) -> Result<Arc<MongoExportPage>, AppError> {
+        let connection = mongo_connection(db, id)?;
+        require_capability(connection.capabilities.export, "导出当前页")?;
+        exports.get(owner, &connection, token)
+    }
+
+    pub fn save_mongo_export(
+        db: &Database,
+        exports: &MongoExports,
+        owner: &str,
+        id: i64,
+        token: uuid::Uuid,
+        page: &Arc<MongoExportPage>,
+        target: &MongoExportTarget,
+    ) -> Result<usize, AppError> {
+        let _writes = DATABASE_CONNECTION_WRITES.lock()
+            .map_err(|_| AppError::Custom("数据库连接状态不可用".into()))?;
+        let connection = mongo_connection(db, id)?;
+        require_capability(connection.capabilities.export, "导出当前页")?;
+        exports.save_current(owner, &connection, token, page, target)
+    }
+
     pub fn list_mongo_collections(
         db: &Database,
         id: i64,
     ) -> Result<Vec<MongoCollectionItem>, AppError> {
-        let connection = get_connection(db, id)?;
-        require_capability(connection.capabilities.execute_read, "查询")?;
+        let connection = mongo_connection(db, id)?;
         require_capability(connection.capabilities.list_objects, "列出对象")?;
-        if normalize_engine(&connection.engine) != "mongodb" {
-            return Err(AppError::InvalidInput("当前连接不是 MongoDB".into()));
-        }
         let password = get_password(db, &connection)?;
-        let command = mongo_command(
-            &connection,
-            "db.getCollectionNames().join('\\n')",
-            password.is_some(),
-        )?;
-        let output = execute_remote(db, &connection, &command, password.as_deref())?;
-        Ok(output
-            .lines()
-            .filter(|name| !name.trim().is_empty())
-            .map(|name| MongoCollectionItem {
-                name: name.trim().to_string(),
-                document_count: None,
-            })
-            .collect())
+        mongo_browser::legacy_collections(password.as_deref(), |expression| {
+            run_mongo_read(db, &connection, password.as_deref(), expression)
+        })
     }
 
     pub fn query_mongo_collection(
@@ -1056,36 +1175,21 @@ impl DatabaseConnectionService {
         collection: &str,
         limit: u32,
     ) -> Result<String, AppError> {
-        if !collection
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || "_.$-".contains(ch))
-        {
-            return Err(AppError::InvalidInput(
-                "MongoDB 集合名称包含非法字符".into(),
-            ));
-        }
-        let connection = get_connection(db, id)?;
-        require_capability(connection.capabilities.execute_read, "查询")?;
-        if normalize_engine(&connection.engine) != "mongodb" {
-            return Err(AppError::InvalidInput("当前连接不是 MongoDB".into()));
-        }
-        let limit = limit.clamp(1, 500);
-        let expression = format!(
-            "JSON.stringify(db.getCollection({}).find({{}}).limit({}).toArray())",
-            js_quote(collection),
-            limit
-        );
+        let connection = mongo_connection(db, id)?;
         let password = get_password(db, &connection)?;
-        let command = mongo_command(&connection, &expression, password.is_some())?;
-        let output = execute_remote(db, &connection, &command, password.as_deref())?;
-        Ok(output.trim().to_string())
+        mongo_browser::legacy_documents(
+            collection,
+            limit,
+            password.as_deref(),
+            |expression| run_mongo_read(db, &connection, password.as_deref(), expression),
+        )
     }
 }
 
 fn is_sql_engine(engine: &str) -> bool {
     matches!(
         normalize_engine(engine).as_str(),
-        "sqlite" | "mysql" | "mariadb" | "postgresql" | "oracle" | "sqlserver" | "clickhouse"
+        "sqlite" | "mysql" | "mariadb" | "tidb" | "postgresql" | "oracle" | "sqlserver" | "clickhouse" | "dm"
     )
 }
 
@@ -1120,7 +1224,7 @@ fn is_sqlite_engine(engine: &str) -> bool {
 }
 
 fn is_mysql_engine(engine: &str) -> bool {
-    matches!(normalize_engine(engine).as_str(), "mysql" | "mariadb")
+    matches!(normalize_engine(engine).as_str(), "mysql" | "mariadb" | "tidb")
 }
 
 fn is_oracle_engine(engine: &str) -> bool {
@@ -1150,7 +1254,11 @@ fn is_protected_database(connection: &DatabaseConnection, database_name: Option<
 
 fn input_to_record(input: &DatabaseConnectionInput) -> Result<DatabaseConnection, AppError> {
     let engine = normalize_engine(&input.engine);
-    let adapter = ResourceAdapter::for_engine(&engine).map_err(legacy_config_error)?;
+    let adapter = if engine == "consul" {
+        ResourceAdapter::for_engine(&engine)?
+    } else {
+        ResourceAdapter::for_engine(&engine).map_err(legacy_config_error)?
+    };
     let mut record = DatabaseConnection {
         id: 0,
         name: input.name.trim().into(),
@@ -1176,10 +1284,15 @@ fn input_to_record(input: &DatabaseConnectionInput) -> Result<DatabaseConnection
         credentials_ref: String::new(),
         tls_config: "{}".into(),
     };
+    if record.engine == "consul" {
+        consul::configure(input, &mut record)?;
+    }
     if let Some(enabled) = input.minio_tls_enabled.filter(|_| record.engine == "minio") {
         record.tls_config = serde_json::json!({ "enabled": enabled }).to_string();
     }
-    apply_connection_params(&mut record).map_err(legacy_config_error)?;
+    if record.engine != "dm" {
+        apply_connection_params(&mut record).map_err(legacy_config_error)?;
+    }
     Ok(record)
 }
 
@@ -1297,6 +1410,10 @@ impl DatabaseCredentialRef {
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn entry_for(account: &str) -> Result<Entry, AppError> {
+    #[cfg(all(test, feature = "consul-product"))]
+    if let Some(entry) = consul::tests::fixture_entry(account) {
+        return entry;
+    }
     Entry::new(DATABASE_CREDENTIAL_SERVICE, account)
         .map_err(|_| AppError::Custom("访问数据库系统凭据失败".into()))
 }
@@ -1325,6 +1442,9 @@ fn get_password(
     db: &Database,
     connection: &DatabaseConnection,
 ) -> Result<Option<String>, AppError> {
+    if normalize_engine(&connection.engine) == "consul" {
+        return Err(AppError::ResourceUnsupported("Consul 仅允许专用只读请求".into()));
+    }
     if is_sqlite_engine(&connection.engine) {
         return Ok(None);
     }
@@ -1415,7 +1535,11 @@ fn run_probe(
     }
     if is_mysql_engine(&connection.engine) {
         execute_mysql_query(db, connection, password, "SELECT 1", None)?;
-        return Ok("MySQL/MariaDB 连接成功".to_string());
+        return Ok(if normalize_engine(&connection.engine) == "tidb" {
+            "TiDB 连接成功（MySQL 协议兼容）".to_string()
+        } else {
+            "MySQL/MariaDB 连接成功".to_string()
+        });
     }
     if is_oracle_engine(&connection.engine) || is_sqlserver_engine(&connection.engine) {
         execute_native_sql_query(db, connection, password, "SELECT 1", None)?;
@@ -1474,7 +1598,7 @@ fn build_sql_command(
         .unwrap_or(&connection.database_name);
     let host = shell_quote(&connection.host);
     let user = shell_quote(&connection.username);
-    let sql = shell_quote(sql);
+    let sql = sql.to_string();
     let port = connection.port;
     match normalize_engine(&connection.engine).as_str() {
         "postgresql" => {
@@ -1493,19 +1617,76 @@ fn build_sql_command(
             let database = database.replace('\\', "\\\\").replace('\'', "\\'");
             let database = shell_quote(&format!("dbname='{database}'"));
             Ok(format!(
-                "psql -X {prompt} -A -F '\t' -P footer=off -h {host} -p {port} -U {user} --dbname={database} -c {sql}"
+                "psql -X {prompt} -A -F '\t' -P footer=off -h {host} -p {port} -U {user} --dbname={database} -c {}",
+                shell_quote(&sql)
             ))
         }
         "clickhouse" => {
             let prompt = if prompt { "--ask-password" } else { "" };
             Ok(format!(
-                "clickhouse-client --host {host} --port {port} --user {user} {prompt} --format TSVWithNames --query {sql}"
+                "clickhouse-client --host {host} --port {port} --user {user} {prompt} --format TSVWithNames --query {}",
+                shell_quote(&sql)
             ))
         }
         _ => Err(AppError::InvalidInput(
             "SQL CLI unavailable for this engine".into(),
         )),
     }
+}
+
+fn mongo_connection(db: &Database, id: i64) -> Result<DatabaseConnection, AppError> {
+    let connection = get_connection(db, id)?;
+    if normalize_engine(&connection.engine) != "mongodb" {
+        return Err(AppError::InvalidInput("当前连接不是 MongoDB".into()));
+    }
+    require_capability(connection.capabilities.execute_read, "查询")?;
+    Ok(connection)
+}
+
+fn check_mongo_scope(
+    connection: &DatabaseConnection,
+    target: &MongoBrowseTarget,
+) -> Result<(), AppError> {
+    let capabilities = &connection.capabilities;
+    let configured = if connection.database_name.is_empty() {
+        "test"
+    } else {
+        connection.database_name.as_str()
+    };
+    match target {
+        MongoBrowseTarget::Databases => {
+            require_capability(capabilities.list_namespaces, "列出数据库")
+        }
+        MongoBrowseTarget::Collections { database } => {
+            require_capability(capabilities.list_objects, "列出集合")?;
+            require_capability(
+                database == configured || capabilities.list_namespaces,
+                "浏览未配置的数据库",
+            )
+        }
+        MongoBrowseTarget::Documents { database, .. } => require_capability(
+            database == configured || capabilities.list_namespaces,
+            "浏览未配置的数据库",
+        ),
+    }
+}
+
+fn run_mongo_read(
+    db: &Database,
+    connection: &DatabaseConnection,
+    password: Option<&str>,
+    expression: &str,
+) -> Result<String, AppError> {
+    let command = mongo_command(connection, expression, password.is_some())?;
+    let (stdout, stderr, status) = execute_remote_output(
+        db,
+        connection,
+        &command,
+        password,
+        Some(CliOutputLimit::Mongo),
+    )?;
+    // 先解析 JSON 再脱敏，避免转义形式的密码漏过或替换破坏 JSON 结构。
+    checked_cli_output("mongodb", stdout, &stderr, status, None).map_err(AppError::from)
 }
 
 fn mongo_command(
@@ -1614,8 +1795,13 @@ fn bounded_redis_output(
     output_limit: usize,
     json_scan: bool,
 ) -> Result<Vec<u8>, AppError> {
-    let (stdout, stderr, status) =
-        execute_remote_output(db, connection, command, password, Some(output_limit))?;
+    let (stdout, stderr, status) = execute_remote_output(
+        db,
+        connection,
+        command,
+        password,
+        Some(CliOutputLimit::Redis(output_limit)),
+    )?;
     check_redis_cli_status(&stderr, status, json_scan)?;
     Ok(stdout)
 }
@@ -1672,7 +1858,7 @@ fn sql_literal(value: &str) -> String {
 fn quote_identifier(engine: &str, value: &str) -> Result<String, AppError> {
     validate_identifier(value)?;
     let quote = match engine {
-        "mysql" | "mariadb" => '`',
+        "mysql" | "mariadb" | "tidb" => '`',
         "sqlserver" => '[',
         _ => '"',
     };
@@ -1690,6 +1876,7 @@ fn display_database_engine(engine: &str) -> &'static str {
     match normalize_engine(engine).as_str() {
         "oracle" => "Oracle",
         "sqlserver" => "SQL Server",
+        "dm" => "达梦 DM",
         _ => "SQL 数据库",
     }
 }
@@ -1979,17 +2166,15 @@ fn execute_mysql_query(
         .iter()
         .map(|column| column.name_str().to_string())
         .collect::<Vec<_>>();
-    let mut rows = Vec::new();
-    for row in &mut result {
-        let row =
-            row.map_err(|error| AppError::Custom(format!("读取 MySQL/MariaDB 结果失败: {error}")))?;
-        rows.push(
+    let rows = collect_rows(&connection.engine, (&mut result).map(|row| {
+        row.map(|row| {
             row.unwrap_raw()
                 .into_iter()
                 .map(|value| value.map(mysql_value_to_string).unwrap_or_default())
-                .collect(),
-        );
-    }
+                .collect::<Vec<_>>()
+        })
+        .map_err(|error| AppError::Custom(format!("读取 MySQL/MariaDB 结果失败: {error}")))
+    }))?;
     drop(result);
     drop(conn);
     drop(tunnel);
@@ -2131,15 +2316,7 @@ fn open_database_tunnel_with_protocol(
     target: SshTarget<'_>,
     minio_socks: bool,
 ) -> Result<MysqlTunnel, AppError> {
-    let (_, session) = ServerService::connect_terminal(
-        db,
-        &TerminalOpenRequest {
-            server_id: target.server_id,
-            password: None,
-            private_key_path: None,
-            passphrase: None,
-        },
-    )?;
+    let (_, session) = ServerService::connect_bound_session(db, target.server_id)?;
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|error| AppError::Custom(format!("创建本地数据库隧道失败: {error}")))?;
     listener
@@ -2305,10 +2482,6 @@ fn mysql_value_to_string(value: MysqlValue) -> String {
     }
 }
 
-fn js_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
-}
-
 fn parse_tabular_output(stdout: &str, sql: &str) -> (Vec<String>, Vec<Vec<String>>) {
     let lines: Vec<&str> = stdout
         .lines()
@@ -2328,17 +2501,29 @@ fn parse_tabular_output(stdout: &str, sql: &str) -> (Vec<String>, Vec<Vec<String
     (columns, rows)
 }
 
+fn is_dm_cli_noise(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("Connected to")
+        || line.ends_with("rows selected.")
+        || line.ends_with("row selected.")
+        || (!line.is_empty()
+            && line
+                .chars()
+                .all(|character| matches!(character, '-' | '+' | '=' | ' ' | '\t')))
+}
+
 fn parse_single_column_output(stdout: &str) -> Vec<String> {
     let mut lines = stdout
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
+        .filter(|line| !is_dm_cli_noise(line))
         .map(str::to_string)
         .collect::<Vec<_>>();
     if lines.first().is_some_and(|line| {
         matches!(
             line.to_ascii_lowercase().as_str(),
-            "database" | "datname" | "name"
+            "database" | "datname" | "name" | "username" | "schema_name"
         )
     }) {
         lines.remove(0);
@@ -2499,29 +2684,27 @@ fn execute_remote(
     .map_err(AppError::from)
 }
 
+#[derive(Clone, Copy)]
+enum CliOutputLimit {
+    Redis(usize),
+    Mongo,
+}
+
 fn execute_remote_output(
     db: &Database,
     connection: &DatabaseConnection,
     command: &str,
     password: Option<&str>,
-    redis_output_limit: Option<usize>,
+    output_limit: Option<CliOutputLimit>,
 ) -> Result<(Vec<u8>, Vec<u8>, i32), AppError> {
     validate_cli_password(password)?;
-    let (_, session) = ServerService::connect_terminal(
-        db,
-        &TerminalOpenRequest {
-            server_id: connection.server_id,
-            password: None,
-            private_key_path: None,
-            passphrase: None,
-        },
-    )
-    .map_err(|error| match error {
-        AppError::SshCredentialRebindRequired => error,
-        AppError::NotFound(_) => AppError::NotFound("数据库归属服务器不存在".into()),
-        AppError::Io(error) => ssh_io_failure(error.kind(), None).into(),
-        _ => RemoteDatabaseFailure::UnknownTransport.into(),
-    })?;
+    let (_, session) = ServerService::connect_bound_session(db, connection.server_id)
+        .map_err(|error| match error {
+            AppError::SshCredentialRebindRequired => error,
+            AppError::NotFound(_) => AppError::NotFound("数据库归属服务器不存在".into()),
+            AppError::Io(error) => ssh_io_failure(error.kind(), None).into(),
+            _ => RemoteDatabaseFailure::UnknownTransport.into(),
+        })?;
     let mut channel = session
         .channel_session()
         .map_err(|error| ssh_failure(error.code()))?;
@@ -2542,19 +2725,27 @@ fn execute_remote_output(
     // 无 PTY。stderr 仅在 Rust 进程内用于固定分类，输出、错误和日志均不返回诊断原文。
     let idle_timeout = Duration::from_millis(u64::from(session.timeout().max(1)));
     session.set_blocking(false);
-    let mut redis_limit = redis_output_limit.map(redis_browser::ReadLimit::new);
-    let mut redis_error = None;
+    let mut read_limit = output_limit.map(|limit| {
+        redis_browser::ReadLimit::new(match limit {
+            CliOutputLimit::Redis(bytes) => bytes,
+            CliOutputLimit::Mongo => mongo_browser::OUTPUT_LIMIT,
+        })
+    });
+    let mut limit_error = None;
     let output = read_cli_streams(
         |stream, buffer| {
-            if redis_limit.as_ref().is_some_and(redis_browser::ReadLimit::expired) {
+            if read_limit.as_ref().is_some_and(redis_browser::ReadLimit::expired) {
                 return Err(RemoteDatabaseFailure::Timeout);
             }
             match stream {
                 CliStream::Stdout => {
                     let count = read_cli_stream(&mut stdout, buffer, last_error)?;
-                    if let Some(limit) = &mut redis_limit {
+                    if let Some(limit) = &mut read_limit {
                         if let Err(error) = limit.accept(count) {
-                            redis_error = Some(error);
+                            limit_error = Some(match output_limit {
+                                Some(CliOutputLimit::Mongo) => mongo_browser::output_too_large(),
+                                _ => error,
+                            });
                             return Err(RemoteDatabaseFailure::UnknownTransport);
                         }
                     }
@@ -2567,7 +2758,7 @@ fn execute_remote_output(
         idle_timeout,
     );
     session.set_blocking(true);
-    if let Some(error) = redis_error {
+    if let Some(error) = limit_error {
         return Err(error);
     }
     let (stdout, stderr) = output?;
@@ -2614,7 +2805,9 @@ mod tests {
         ResourceCategory, ResourceParams, ResourceRoute, SshTarget, TlsMode,
     };
     use crate::error::CommandError;
-    use crate::models::ResourceCapabilities;
+    use crate::models::{DatabaseQueryRequest, ResourceCapabilities};
+    use crate::services::mysql_compat::result_row_limit;
+    use crate::services::resource_connection::sql_requirements;
     use rusqlite::Connection;
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2707,9 +2900,9 @@ mod tests {
         connection
     }
 
-    #[test]
-    fn old_sqlite_input_can_be_saved_reopened_probed_and_deleted() {
-        let db = Database::init(":memory:").expect("init app database");
+    #[tokio::test]
+    async fn old_sqlite_input_can_be_saved_reopened_probed_and_deleted() {
+        let db = std::sync::Arc::new(Database::init(":memory:").expect("init app database"));
         let file = tempfile::NamedTempFile::new().expect("create SQLite file");
         let input = serde_json::from_value::<DatabaseConnectionInput>(json!({
             "name": "Old SQLite", "engine": "sqlite", "serverId": 0,
@@ -2718,7 +2911,7 @@ mod tests {
         .expect("decode old input");
         let connection = DatabaseConnectionService::create(&db, input.clone()).expect("create");
         assert!(
-            DatabaseConnectionService::test_saved(&db, connection.id)
+            DatabaseConnectionService::test_saved(&db, connection.id).await
                 .expect("probe saved connection")
                 .ok
         );
@@ -2731,15 +2924,15 @@ mod tests {
         assert!(DatabaseConnectionService::delete(&db, connection.id).expect("delete"));
     }
 
-    #[test]
-    fn unregistered_engine_has_no_capabilities_and_structured_error() {
+    #[tokio::test]
+    async fn unregistered_engine_has_no_capabilities_and_structured_error() {
         let mut connection = mysql_record();
         connection.engine = "new-engine".into();
         assert!(matches!(
             ResourceParams::from_connection(&connection),
             Err(AppError::ResourceUnsupported(_))
         ));
-        let db = Database::init(":memory:").expect("init app database");
+        let db = std::sync::Arc::new(Database::init(":memory:").expect("init app database"));
         db.add_database_connection(
             "Future engine",
             3,
@@ -2768,7 +2961,7 @@ mod tests {
         let records = DatabaseConnectionService::list(&db).expect("list future engine");
         assert_eq!(records[0].engine, "new-engine");
         assert_eq!(records[0].capabilities, ResourceCapabilities::default());
-        let error = DatabaseConnectionService::test_saved(&db, records[0].id)
+        let error = DatabaseConnectionService::test_saved(&db, records[0].id).await
             .err()
             .expect("reject unsupported engine");
         assert_eq!(CommandError::from(error).code, "RESOURCE_UNSUPPORTED");
@@ -2782,6 +2975,7 @@ mod tests {
         let elasticsearch = ResourceAdapter::for_engine("Elasticsearch").expect("Elasticsearch registration");
         let opensearch = ResourceAdapter::for_engine("OpenSearch").expect("OpenSearch registration");
         let postgres = ResourceAdapter::for_engine("postgres").expect("PostgreSQL registration");
+        let dm = ResourceAdapter::for_engine("达梦").expect("DM registration");
         assert_eq!(
             serde_json::to_value(mysql.capabilities).expect("encode capability snapshot"),
             json!({
@@ -2794,7 +2988,9 @@ mod tests {
         assert_eq!(redis.mode, ConnectionMode::RemoteCli);
         assert_eq!(redis.category, ResourceCategory::KeyValue);
         assert!(redis.capabilities.inspect_object && !redis.capabilities.execute_write);
-        assert!(mongo.capabilities.list_objects && !mongo.capabilities.list_namespaces);
+        assert!(mongo.capabilities.list_objects && mongo.capabilities.list_namespaces);
+        assert!(mongo.capabilities.export);
+        assert!(!mongo.capabilities.execute_write && !mongo.capabilities.schema_mutation);
         for search in [elasticsearch, opensearch] {
             assert_eq!(search.driver, "search-http");
             assert_eq!(search.mode, ConnectionMode::Native);
@@ -2808,6 +3004,63 @@ mod tests {
             assert!(!search.capabilities.execute_write && !search.capabilities.schema_mutation);
         }
         assert!(postgres.capabilities.execute_read && !postgres.capabilities.schema_mutation);
+        assert_eq!(dm.driver, "dm-agent-unavailable");
+        assert_eq!(dm.mode, ConnectionMode::Agent);
+        assert_eq!(dm.capabilities, ResourceCapabilities::default());
+    }
+
+    #[test]
+    fn mongo_browser_legacy_capability_snapshots_and_restricted_scope() {
+        let mut connection = sqlite_record(std::path::Path::new("fixture"));
+        connection.engine = "mongo".into();
+        connection.driver = "mongosh".into();
+        connection.connection_mode = ConnectionMode::RemoteCli;
+        connection.database_name = "fixture".into();
+        for list_namespaces in [false, true] {
+            connection.capabilities = ResourceCapabilities::for_engine("mongodb");
+            connection.capabilities.list_namespaces = list_namespaces;
+            let capabilities = super::effective_capabilities(&connection).unwrap();
+            assert!(capabilities.list_namespaces && capabilities.export);
+            assert!(!capabilities.execute_write && !capabilities.schema_mutation);
+        }
+
+        connection.capabilities = ResourceCapabilities {
+            execute_read: true,
+            list_objects: true,
+            ..ResourceCapabilities::default()
+        };
+        connection.capabilities = super::effective_capabilities(&connection).unwrap();
+        assert!(!connection.capabilities.list_namespaces && !connection.capabilities.export);
+        assert!(super::check_mongo_scope(&connection, &super::MongoBrowseTarget::Databases).is_err());
+        for (database, allowed) in [("fixture", true), ("other", false)] {
+            let target = super::MongoBrowseTarget::Collections { database: database.into() };
+            assert_eq!(super::check_mongo_scope(&connection, &target).is_ok(), allowed);
+        }
+    }
+
+    #[test]
+    fn tidb_uses_mysql_protocol_with_read_only_capabilities_and_marker() {
+        let tidb = ResourceAdapter::for_engine(" TiDB ").expect("TiDB registration");
+        assert_eq!(tidb.driver, "mysql-native");
+        assert_eq!(tidb.mode, ConnectionMode::Native);
+        assert_eq!(tidb.capabilities.compatibility.as_deref(), Some("mysql-protocol-compatible"));
+        assert!(tidb.capabilities.test_connection);
+        assert!(tidb.capabilities.list_namespaces);
+        assert!(tidb.capabilities.list_objects);
+        assert!(tidb.capabilities.execute_read);
+        assert!(tidb.capabilities.export);
+        assert!(!tidb.capabilities.execute_write);
+        assert!(!tidb.capabilities.schema_mutation);
+        assert_eq!(
+            serde_json::to_value(&tidb.capabilities).expect("serialize TiDB capabilities")["compatibility"],
+            "mysql-protocol-compatible"
+        );
+        assert_eq!(result_row_limit("tidb"), Some(500));
+        assert_eq!(result_row_limit("mysql"), None);
+        assert!(sql_requirements("tidb", "SELECT * FROM `items`", true).is_ok());
+        assert!(sql_requirements("tidb", "DELETE FROM `items`", true)
+            .expect("classify TiDB write")
+            .execute_write);
     }
 
     #[test]
@@ -3030,6 +3283,349 @@ mod tests {
         let error = CommandError::from(error);
         assert_eq!(error.code, "INVALID_INPUT");
         assert!(!String::from(error).contains("marker"));
+    }
+
+    #[test]
+    fn dameng_connections_are_inventory_only_and_never_build_disql_commands() {
+        let input = serde_json::from_value::<DatabaseConnectionInput>(json!({
+            "name": "DM fixture", "engine": "dameng", "serverId": 3,
+            "host": "dm.example.test", "port": 5236, "username": "SYSDBA",
+            "databaseName": "MAIN"
+        }))
+        .expect("decode DM input");
+        let connection = input_to_record(&input).expect("convert DM input");
+        assert_eq!(connection.engine, "dm");
+        assert_eq!(connection.driver, "dm-agent-unavailable");
+        assert_eq!(connection.connection_mode, ConnectionMode::Agent);
+        assert_eq!(connection.capabilities, ResourceCapabilities::default());
+        assert!(ResourceAdapter::for_connection(&connection)
+            .err()
+            .expect("unavailable Agent must fail closed")
+            .to_string()
+            .contains("helper 当前不可用"));
+        assert!(super::build_sql_command(&connection, true, "SELECT 1", None).is_err());
+        assert!(DatabaseConnectionService::test_draft(
+            &Database::init(":memory:").expect("init test database"),
+            input,
+        )
+        .err()
+        .expect("DM test must not fall back to SSH/disql")
+        .to_string()
+        .contains("不会回退到 SSH/disql"));
+    }
+
+    #[test]
+    fn legacy_dameng_disql_record_is_explicitly_disabled() {
+        let mut connection = sqlite_record(std::path::Path::new("fixture"));
+        connection.engine = "dm".into();
+        connection.driver = "disql".into();
+        connection.connection_mode = ConnectionMode::RemoteCli;
+        assert!(ResourceAdapter::for_connection(&connection)
+            .err()
+            .expect("legacy disql must not be treated as an Agent")
+            .to_string()
+            .contains("旧版达梦 disql/SSH"));
+        assert!(super::build_sql_command(&connection, true, "SELECT 1", None).is_err());
+        connection.driver = "future-dm-cli".into();
+        connection.connection_mode = ConnectionMode::Native;
+        assert!(ResourceAdapter::for_connection(&connection)
+            .err()
+            .expect("unknown DM driver must fail closed")
+            .to_string()
+            .contains("未知驱动或连接模式"));
+    }
+
+    fn legacy_dm_record(db: &Database, alias: &str) -> DatabaseConnection {
+        db.add_database_connection(
+            alias, 3, alias, "legacy.example.test", 5236, "SYSDBA", "MAIN", 0,
+            false, "", "", true, "default", "sql", "remote-cli", "{}", "disql",
+            "MAIN", "{}", None, |id| format!("resource-legacy-dm-{id}"), |_| Ok(()),
+        )
+        .expect("seed legacy DM alias")
+    }
+
+    #[test]
+    fn dm_draft_rejects_saved_ids_before_keyring_or_probe() {
+        let db = Database::init(":memory:").expect("init app database");
+        let draft = |engine: &str, id: Option<i64>, password: Option<&str>| {
+            serde_json::from_value::<DatabaseConnectionInput>(json!({
+                "name": "Draft", "engine": engine, "serverId": 3, "connectionId": id,
+                "host": "fixture.invalid", "port": 5236, "password": password
+            }))
+            .expect("decode draft")
+        };
+        let new_dm = DatabaseConnectionService::create(&db, draft("dm", None, None))
+            .expect("save DM inventory row");
+        let mut calls = [0; 3];
+        let [draft_reads, saved_reads, probes] = &mut calls;
+        // 两条凭据路径和实际探测都替换为计数器，即使门禁回归也不会访问系统或网络。
+        let mut check = |input| {
+            DatabaseConnectionService::test_draft_with(
+                &db,
+                input,
+                |_| { *draft_reads += 1; Ok(String::new()) },
+                |_, _| { *saved_reads += 1; Ok(None) },
+                |_, _, _| { *probes += 1; Ok(String::new()) },
+            )
+        };
+        for saved in [
+            new_dm,
+            legacy_dm_record(&db, "dm"),
+            legacy_dm_record(&db, "dameng"),
+            legacy_dm_record(&db, "dm8"),
+            legacy_dm_record(&db, "达梦"),
+        ] {
+            for engine in ["mysql", "postgres", "postgresql", "dm"] {
+                for password in [None, Some("fixture")] {
+                    let result = check(draft(engine, Some(saved.id), password));
+                    assert!(result.is_err());
+                }
+            }
+        }
+        assert!(check(draft("dm", None, Some("fixture"))).is_err());
+        let pg = DatabaseConnectionService::create(&db, draft("postgresql", None, None))
+            .expect("save PostgreSQL fixture");
+        assert!(matches!(
+            check(draft("mysql", Some(pg.id), None)),
+            Err(AppError::ResourceInvalidConfig(_))
+        ));
+        assert!(check(draft("dm", Some(pg.id), None)).is_err());
+        drop(check);
+        assert_eq!([*draft_reads, *saved_reads, *probes], [0, 0, 0]);
+    }
+
+    #[test]
+    fn dm_update_preserves_legacy_engine_aliases_and_credential_refs() {
+        let db = Database::init(":memory:").expect("init app database");
+        for alias in ["dameng", "dm8", "达梦"] {
+            let legacy = legacy_dm_record(&db, alias);
+            // 模拟表单仅修改名称，但提交归一化后的引擎值。
+            let edited_name = format!("{alias} edited");
+            let input = serde_json::from_value::<DatabaseConnectionInput>(json!({
+                "name": edited_name, "engine": "dm", "serverId": 3,
+                "host": "legacy.example.test", "port": 5236, "username": "SYSDBA",
+                "databaseName": "MAIN", "sshTunnel": true
+            }))
+            .expect("decode normalized DM edit");
+            let updated = DatabaseConnectionService::update(&db, legacy.id, input)
+                .expect("update legacy DM alias");
+            let saved = lookup_connection(&db, legacy.id).expect("reload edited DM row");
+            for row in [&updated, &saved] {
+                assert_eq!(row.name, edited_name);
+                assert_eq!(row.engine, alias);
+                assert_eq!(row.credentials_ref, legacy.credentials_ref);
+                assert_eq!(row.driver, "disql");
+                assert_eq!(row.connection_mode, ConnectionMode::RemoteCli);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dm_new_and_legacy_rows_remain_crud_compatible_without_cli_operations() {
+        let db = std::sync::Arc::new(Database::init(":memory:").expect("init app database"));
+        let new_input = serde_json::from_value::<DatabaseConnectionInput>(json!({
+            "name": "New DM", "engine": "dm", "serverId": 3,
+            "host": "dm.example.test", "port": 5236, "username": "SYSDBA"
+        }))
+        .expect("decode new DM input");
+        let created = DatabaseConnectionService::create(&db, new_input).expect("save DM inventory row");
+        assert_eq!(created.engine, "dm");
+        assert_eq!(created.connection_mode, ConnectionMode::Agent);
+        assert_eq!(created.driver, "dm-agent-unavailable");
+        assert_eq!(created.capabilities, ResourceCapabilities::default());
+        assert!(DatabaseConnectionService::test_saved(&db, created.id)
+            .await
+            .is_err());
+        assert!(DatabaseConnectionService::execute_query(
+            &db,
+            DatabaseQueryRequest {
+                connection_id: created.id,
+                sql: "SELECT 1".into(),
+                database_name: None,
+            },
+        )
+        .is_err());
+
+        db.add_database_connection(
+            "Legacy DM",
+            3,
+            "dm",
+            "legacy.example.test",
+            5236,
+            "SYSDBA",
+            "MAIN",
+            0,
+            false,
+            "",
+            "",
+            true,
+            "default",
+            "sql",
+            "remote-cli",
+            r#"{"testConnection":true,"executeRead":true}"#,
+            "disql",
+            "MAIN",
+            "{}",
+            None,
+            |_| "resource-legacy-dm".into(),
+            |_| Ok(()),
+        )
+        .expect("seed legacy disql row");
+        let legacy = DatabaseConnectionService::list(&db)
+            .expect("list legacy DM")
+            .into_iter()
+            .find(|item| item.name == "Legacy DM")
+            .expect("legacy row remains visible");
+        assert_eq!(legacy.driver, "disql");
+        assert_eq!(legacy.connection_mode, ConnectionMode::RemoteCli);
+        assert_eq!(legacy.capabilities, ResourceCapabilities::default());
+        assert!(DatabaseConnectionService::test_saved(&db, legacy.id)
+            .await
+            .err()
+            .expect("legacy disql test is disabled")
+            .to_string()
+            .contains("旧版达梦 disql/SSH"));
+        assert!(DatabaseConnectionService::execute_query(
+            &db,
+            DatabaseQueryRequest {
+                connection_id: legacy.id,
+                sql: "SELECT 1".into(),
+                database_name: None,
+            },
+        )
+        .is_err());
+        let edit_input = serde_json::from_value::<DatabaseConnectionInput>(json!({
+            "name": "Legacy DM edited", "engine": "dm", "serverId": 3,
+            "host": "legacy.example.test", "port": 5236, "username": "SYSDBA",
+            "databaseName": "MAIN"
+        }))
+        .expect("decode legacy edit");
+        let updated = DatabaseConnectionService::update_with_credential_store(
+            &db,
+            legacy.id,
+            edit_input,
+            |_, _| Ok(()),
+            |_| Ok(()),
+        )
+        .expect("edit legacy inventory row");
+        assert_eq!(updated.name, "Legacy DM edited");
+        assert_eq!(updated.driver, "disql");
+        assert_eq!(updated.connection_mode, ConnectionMode::RemoteCli);
+        assert_eq!(updated.credentials_ref, "resource-legacy-dm");
+        assert_eq!(updated.capabilities, ResourceCapabilities::default());
+    }
+
+    #[test]
+    fn mongo_export_snapshot_is_bound_to_owner_connection_and_sanitized_page() {
+        let exports = super::MongoExports::default();
+        let mut connection = postgresql_cli_record();
+        connection.engine = "mongodb".into();
+        connection.driver = "mongosh".into();
+        let mut page = super::mongo_browser::browse(
+            super::MongoBrowseTarget::Documents {
+                database: "fixture".into(),
+                collection: "items".into(),
+            },
+            Some(1),
+            None,
+            Some("fixture-secret"),
+            |_| Ok(r#"REEVE_MONGO_BROWSE:{"items":[{"text":"fixture-secret"}],"hasMore":true}"#.into()),
+        ).unwrap();
+        let token = exports.begin("fixture-window").unwrap();
+        exports.remember("fixture-window", token, connection.clone(), &mut page).unwrap();
+        let token = page.export_token.unwrap();
+        assert!(exports.get("other-window", &connection, token).is_err());
+        assert!(exports.get("fixture-window", &connection, uuid::Uuid::nil()).is_err());
+        let snapshot = exports.get("fixture-window", &connection, token).unwrap();
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fixture.json");
+            let target = super::MongoExportTarget::bind(&path).unwrap();
+            exports.save_current("fixture-window", &connection, token, &snapshot, &target).unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "[{\"text\":\"[REDACTED]\"}]\n");
+        }
+        #[cfg(not(windows))]
+        let _ = snapshot;
+        connection.credentials_ref = "changed".into();
+        assert!(exports.get("fixture-window", &connection, token).is_err());
+    }
+
+    #[test]
+    fn mongo_export_page_change_rejects_replay_pending_save_and_late_response() {
+        let exports = super::MongoExports::default();
+        let owner = "fixture-window";
+        let connection = postgresql_cli_record();
+        let page = || super::mongo_browser::browse(
+            super::MongoBrowseTarget::Documents { database: "fixture".into(), collection: "items".into() },
+            Some(1), None, None,
+            |_| Ok(r#"REEVE_MONGO_BROWSE:{"items":[{"text":"fixture"}],"hasMore":true}"#.into()),
+        ).unwrap();
+        let first = exports.begin(owner).unwrap();
+        exports.remember(owner, first, connection.clone(), &mut page()).unwrap();
+        let pending = exports.get(owner, &connection, first).unwrap();
+        let second = exports.begin(owner).unwrap();
+        assert!(exports.get(owner, &connection, first).is_err());
+        let mut late = page();
+        exports.remember(owner, first, connection.clone(), &mut late).unwrap();
+        assert!(late.export_token.is_none());
+        exports.remember(owner, second, connection.clone(), &mut page()).unwrap();
+        assert!(exports.get(owner, &connection, second).is_ok());
+        exports.revoke(owner, first).unwrap();
+        assert!(exports.get(owner, &connection, second).is_ok());
+
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pending.json");
+            let target = super::MongoExportTarget::bind(&path).unwrap();
+            assert!(exports.save_current(owner, &connection, first, &pending, &target).is_err());
+            assert!(!path.exists());
+            let pending = exports.get(owner, &connection, second).unwrap();
+            exports.revoke(owner, second).unwrap();
+            assert!(exports.save_current(owner, &connection, second, &pending, &target).is_err());
+            assert!(!path.exists());
+        }
+        #[cfg(not(windows))]
+        let _ = pending;
+        exports.revoke(owner, second).unwrap();
+        assert!(exports.get(owner, &connection, second).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires local Bash to check argv with a synthetic mongosh function"]
+    fn mongo_browser_mongosh_arguments_are_single_argv_values() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut connection = postgresql_cli_record();
+        connection.host = "fixture.invalid".into();
+        connection.port = 27017;
+        connection.username = "fixture'\" \\ $marker 中文".into();
+        connection.database_name = "auth'\" \\ $marker 中文".into();
+        let database = "db'\" \\ $marker 中文\nline";
+        let collection = "items'\" \\ $marker 中文\nline";
+        let shell = std::env::var_os("MONGO_TEST_BASH").unwrap_or_else(|| "bash".into());
+        super::mongo_browser::browse(
+            super::MongoBrowseTarget::Documents { database: database.into(), collection: collection.into() },
+            None, None, None,
+            |expression| {
+                let command = super::mongo_command(&connection, expression, true).unwrap();
+                let mut process = Command::new(&shell).args(["--noprofile", "--norc"])
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+                let mut stdin = process.stdin.take().unwrap();
+                writeln!(stdin, "mongosh() {{ printf '%s\\0' \"$@\"; }}\n{command}").unwrap();
+                drop(stdin);
+                let output = process.wait_with_output().unwrap();
+                assert!(output.status.success());
+                let output = String::from_utf8(output.stdout).unwrap();
+                let args: Vec<_> = output.split_terminator('\0').collect();
+                assert_eq!(args, ["--quiet", "--norc", "--eval", expression, "--host", "fixture.invalid", "--port", "27017", "--username", &connection.username, "--authenticationDatabase", &connection.database_name]);
+                assert!(expression.contains(&serde_json::to_string(database).unwrap()));
+                assert!(expression.contains(&serde_json::to_string(collection).unwrap()));
+                Ok(r#"REEVE_MONGO_BROWSE:{"items":[],"hasMore":false}"#.into())
+            },
+        ).unwrap();
     }
 
     #[test]
@@ -3820,6 +4416,17 @@ mod tests {
                 None,
                 "items",
                 "id"
+            ),
+            Err(AppError::ResourceUnsupported(_))
+        ));
+        assert!(matches!(
+            run(schema_disabled, "ALTER TABLE items ADD COLUMN extra TEXT"),
+            Err(AppError::ResourceUnsupported(_))
+        ));
+        assert!(matches!(
+            run(
+                schema_disabled,
+                "SELECT 1; ALTER TABLE items ADD COLUMN extra TEXT"
             ),
             Err(AppError::ResourceUnsupported(_))
         ));

@@ -8,6 +8,8 @@ import type { Server, TerminalSessionInfo } from "@/types";
 import { TERMINAL_FONT_FAMILIES, TERMINAL_THEMES } from "@/components/terminal/terminal-themes";
 
 interface TerminalPaneProps {
+  readOnly?: boolean;
+  fontOverride?: number;
   session: TerminalSessionInfo;
   server: Server;
   output: string;
@@ -18,6 +20,8 @@ interface TerminalPaneProps {
 }
 
 export function TerminalPane({
+  readOnly = false,
+  fontOverride,
   session,
   server,
   output,
@@ -27,7 +31,8 @@ export function TerminalPane({
   onFocus,
 }: TerminalPaneProps) {
   const themeId = useSettingsStore((state) => state.terminalTheme);
-  const fontSize = useSettingsStore((state) => state.terminalFontSize);
+  const configuredFontSize = useSettingsStore((state) => state.terminalFontSize);
+  const fontSize = fontOverride ?? configuredFontSize;
   const lineHeight = useSettingsStore((state) => state.terminalLineHeight);
   const cursorStyle = useSettingsStore((state) => state.terminalCursorStyle);
   const fontFamily = useSettingsStore((state) => state.terminalFontFamily);
@@ -118,6 +123,10 @@ export function TerminalPane({
   }, [fontSize, lineHeight, cursorStyle, fontFamily]);
 
   useEffect(() => {
+    if (terminalRef.current) terminalRef.current.options.disableStdin = readOnly;
+  }, [readOnly, session.sessionId]);
+
+  useEffect(() => {
     if (terminalRef.current) terminalRef.current.options.scrollback = scrollback;
   }, [scrollback]);
 
@@ -160,7 +169,7 @@ export function TerminalPane({
         terminal={activeTerminal}
         server={server}
         sessionId={session.sessionId}
-        connected={session.status === "connected"}
+        connected={!readOnly && session.status === "connected"}
         onInterrupt={() => onInput(session.sessionId, "\x03")}
       />
       {disconnected && (

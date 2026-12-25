@@ -1,199 +1,156 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Empty, Spin, message } from "antd";
-import { invoke } from "@tauri-apps/api/core";
-import { emitTo, listen } from "@tauri-apps/api/event";
-import { useParams, useSearchParams } from "react-router-dom";
-import { PanelLeftClose, X } from "lucide-react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { TerminalPane } from "@/components/terminal/TerminalPane";
-import { serverApi } from "@/lib/api/server";
-import { TERMINAL_OUTPUT_EVENT, TERMINAL_STATUS_EVENT, terminalApi } from "@/lib/api/terminal";
-import { getErrorMessage } from "@/lib/api";
-import type { Server, TerminalOutputEvent, TerminalSessionInfo, TerminalStatusEvent } from "@/types";
-import SftpPage from "@/pages/sftp";
-import { useSftpWorkspaceStore, type DetachedSftpTabSnapshot } from "@/pages/sftp/workspace-state";
+import { useEffect, useRef, useState } from "react";
+import { Empty, Modal, message } from "antd";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
+import { useParams } from "react-router-dom";
+import { Bot, Copy, CornerDownLeft, Database, FolderSync, GripVertical, Minus, Pin, Square, Terminal, X } from "lucide-react";
+import { getErrorMessage } from "@/lib/api/client";
+import { kindName, type DetachedWorkspaceKind } from "@/store/detached-workspace";
+import { sendMain } from "@/store/window-bridge";
+import { rememberSize } from "@/store/workspace-size";
+import { isTransferActive, useSftpTransferStore } from "@/store/sftp-transfers";
+import { SftpTransferWidget } from "@/components/layout/SftpTransferWidget";
+import { WindowAssistant, type WindowContext } from "./WindowAssistant";
+import { DetachedTerminal } from "./DetachedTerminal";
+import { DetachedSql } from "./DetachedSql";
+import { DetachedSftp } from "./DetachedSftp";
 import "@/components/workspace/detached-workspace.css";
 
-function DetachedFrame({ kind, title, id, children }: { kind: string; title: string; id: string; children: ReactNode }) {
-  const returnToMain = async () => {
-    try {
-      await invoke("dock_detached_workspace_window", { kind, id });
-    } catch (error) {
-      message.error(getErrorMessage(error));
-    }
-  };
-  const closeWindow = async () => {
-    try {
-      await getCurrentWindow().close();
-    } catch (error) {
-      // 原生关闭权限异常时仍尝试走后端兜底，避免留下不可操作的白色窗口。
-      try {
-        await invoke("dock_detached_workspace_window", { kind, id });
-      } catch (fallbackError) {
-        message.error(getErrorMessage(fallbackError ?? error));
-      }
-    }
-  };
-  return (
-    <div className="detached-native-page">
-      <header className="detached-native-toolbar">
-        <div className="detached-native-title">
-          <span className={`detached-native-badge ${kind}`}>{kind === "terminal" ? "终端" : "SFTP"}</span>
-          <strong title={title}>{title}</strong>
-          <small>独立窗口</small>
-        </div>
-        <div className="detached-native-actions">
-          <button type="button" className="detached-native-dock" onClick={() => { void returnToMain(); }}>
-            <PanelLeftClose size={14} />
-            <span>归位到标签栏</span>
-          </button>
-          <button type="button" className="detached-native-close" onClick={() => { void closeWindow(); }} aria-label="关闭独立窗口" title="关闭独立窗口">
-            <X size={15} />
-            <span>关闭</span>
-          </button>
-        </div>
-      </header>
-      <main className="detached-native-content">{children}</main>
-    </div>
-  );
-}
+const icons = {terminal: Terminal, sftp: FolderSync, sql: Database};
+const directions = {
+  n: "North", s: "South", e: "East", w: "West",
+  nw: "NorthWest", ne: "NorthEast", sw: "SouthWest", se: "SouthEast",
+} as const;
+const fail = (e: unknown) => message.error(getErrorMessage(e));
 
-function DetachedTerminal({ id }: { id: string }) {
-  const [session, setSession] = useState<TerminalSessionInfo | null>(null);
-  const [server, setServer] = useState<Server | null>(null);
-  const [output, setOutput] = useState("");
-  const outputSequence = useRef(0);
-  const [statusMessage, setStatusMessage] = useState("");
-
+function Workspace({kind, id}: {kind: DetachedWorkspaceKind; id: string}) {
+  const win = getCurrentWindow();
+  const [context, setContext] = useState<WindowContext>({title:kindName[kind]});
+  const [ai, setAi] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [maximized, setMaximized] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const drag = useRef<{x:number; y:number; moved:boolean} | null>(null);
+  const Icon = icons[kind];
+  const companion = kind === "terminal" ? "sftp" : "terminal";
+  const busy = () => useSftpTransferStore.getState().tasks.some(t => t.ownerWindow === win.label && isTransferActive(t.status));
+  const prevent = () => {
+    if (busy()) { message.warning("本窗口还有传输任务，请最小化或等待传输完成"); return true; }
+    if (document.querySelector("[data-workspace-busy]")) { message.warning("请先结束查询或完成文件编辑"); return true; }
+    return false;
+  };
+  const sync = async () => {
+    const [pin, min, max, focus] = await Promise.all([win.isAlwaysOnTop(),win.isMinimized(),win.isMaximized(),win.isFocused()]);
+    setPinned(pin);
+    setMaximized(max);
+    await sendMain({type:"state", label:win.label, pinned:pin, minimized:min, focused:focus});
+  };
   useEffect(() => {
-    let disposed = false;
-    const load = async () => {
-      try {
-        const [sessions, servers] = await Promise.all([terminalApi.list(), serverApi.list()]);
-        if (disposed) return;
-        const found = sessions.find((item) => item.sessionId === id) ?? null;
-        setSession(found);
-        setOutput(found?.output ?? "");
-        outputSequence.current = found?.outputSequence ?? 0;
-        setStatusMessage(found?.message ?? "");
-        setServer(found ? servers.find((item) => item.id === found.serverId) ?? null : null);
-      } catch (error) {
-        if (!disposed) message.error(getErrorMessage(error));
+    const refresh = () => { void sync().catch(fail); };
+    let arranged: { width: number; height: number } | undefined;
+    let pending: { width: number; height: number } | undefined;
+    let timer: number | undefined;
+    const flush = async () => {
+      window.clearTimeout(timer);
+      const size = pending;
+      if (!size) return;
+      const [min, max, scale] = await Promise.all([win.isMinimized(), win.isMaximized(), win.scaleFactor()]);
+      if (pending !== size) return;
+      pending = undefined;
+      setMaximized(max);
+      if (!min && !max && (arranged?.width !== size.width || arranged.height !== size.height)) {
+        rememberSize(kind, size.width / scale, size.height / scale);
       }
     };
-    void load();
-    const unlisteners: Array<() => void> = [];
-    const register = async <T,>(event: string, handler: (payload: T) => void) => {
-      const cleanup = await listen<T>(event, ({ payload }) => { if (!disposed) handler(payload); });
-      if (disposed) cleanup(); else unlisteners.push(cleanup);
+    const listeners = [win.onFocusChanged(refresh), listen("workspace-refresh",refresh),
+      listen<{width:number; height:number}>("workspace-arranging", ({payload}) => { arranged = payload; }),
+      win.onResized(({payload}) => {
+        // 系统边框和自绘手柄都触发原生 resize；不要每帧查询窗口状态和刷新主窗口。
+        pending = payload;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => { void flush().catch(fail); refresh(); }, 150);
+      }),
+      win.onCloseRequested(async e => {
+        if (prevent()) { e.preventDefault(); return; }
+        await flush().catch(fail);
+      })];
+    refresh();
+    const showAi = () => setAi(true);
+    window.addEventListener("workspace-ai",showAi);
+    return () => {
+      window.clearTimeout(timer);
+      pending = undefined;
+      window.removeEventListener("workspace-ai",showAi);
+      listeners.forEach(p => void p.then(off => off()));
     };
-    void register<TerminalOutputEvent>(TERMINAL_OUTPUT_EVENT, (payload) => {
-      if (payload.sessionId !== id || payload.sequence <= outputSequence.current) return;
-      outputSequence.current = payload.sequence;
-      setOutput((current) => current + payload.data);
-    });
-    void register<TerminalStatusEvent>(TERMINAL_STATUS_EVENT, (payload) => {
-      if (payload.sessionId !== id) return;
-      setSession((current) => current ? { ...current, status: payload.status, message: payload.message } : current);
-      setStatusMessage(payload.message);
-    });
-    return () => { disposed = true; unlisteners.forEach((cleanup) => cleanup()); };
-  }, [id]);
-
-  if (!session || !server) return <div className="detached-native-empty"><Spin /><span>正在恢复终端会话…</span></div>;
-  return (
-    <TerminalPane
-      session={session}
-      server={server}
-      output={output}
-      statusMessage={statusMessage}
-      onInput={(sessionId, data) => { void terminalApi.write(sessionId, data); }}
-      onResize={(sessionId, cols, rows) => { void terminalApi.resize(sessionId, cols, rows); }}
-      onFocus={() => undefined}
-    />
-  );
-}
-
-function DetachedSftp({ id }: { id: string }) {
-  const [searchParams] = useSearchParams();
-  const stateParam = searchParams.get("state");
-  const initializeDetached = useSftpWorkspaceStore((state) => state.initializeDetached);
-  const initialized = useSftpWorkspaceStore((state) => state.initialized);
-  const tabs = useSftpWorkspaceStore((state) => state.tabs);
-  const tab = tabs.find((entry) => entry.id === id);
-  const [error, setError] = useState<string>();
-  const initialState = useRef<string | undefined>(undefined);
-
-  useEffect(() => {
-    if (initialized || !stateParam) return;
-    try {
-      const snapshot = JSON.parse(stateParam) as DetachedSftpTabSnapshot;
-      if (snapshot.id !== id || snapshot.serverId == null || !snapshot.currentPath || snapshot.history.length === 0) {
-        throw new Error("独立 SFTP 窗口缺少有效的目标标签状态");
-      }
-      initializeDetached(snapshot);
-      initialState.current = JSON.stringify(snapshot);
-    } catch (cause) {
-      setError(getErrorMessage(cause));
-    }
-  }, [id, initializeDetached, initialized, stateParam]);
-
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void listen<string>("detached-sftp-state", ({ payload }) => {
-      if (disposed) return;
-      try {
-        const snapshot = JSON.parse(payload) as DetachedSftpTabSnapshot;
-        if (snapshot.id !== id || snapshot.serverId == null || !snapshot.currentPath || snapshot.history.length === 0) {
-          throw new Error("独立 SFTP 窗口缺少有效的目标标签状态");
-        }
-        initializeDetached(snapshot);
-        initialState.current = JSON.stringify(snapshot);
-        setError(undefined);
-      } catch (cause) {
-        setError(getErrorMessage(cause));
-      }
-    }).then((cleanup) => {
-      if (disposed) cleanup();
-      else unlisten = cleanup;
-    });
-    return () => { disposed = true; unlisten?.(); };
-  }, [id, initializeDetached]);
-
-  useEffect(() => {
-    if (!initialized || !tab || tab.id !== id) return;
-    const nextState = JSON.stringify({
-      id: tab.id,
-      serverId: tab.serverId,
-      serverName: tab.serverName,
-      serverHost: tab.serverHost,
-      serverUser: tab.serverUser,
-      currentPath: tab.currentPath,
-      history: tab.history,
-      historyIndex: tab.historyIndex,
-    });
-    if (nextState === initialState.current) return;
-    void emitTo("main", "detached-sftp-path", {
-      tabId: tab.id,
-      currentPath: tab.currentPath,
-      history: tab.history,
-      historyIndex: tab.historyIndex,
-    });
-  }, [id, initialized, tab]);
-
-  if (error) return <div className="detached-native-empty"><Empty description={error} /></div>;
-  if (!initialized || !tab) return <div className="detached-native-empty"><Spin /><span>正在恢复 SFTP 会话…</span></div>;
-  return <SftpPage active detachedTabId={id} />;
+  }, []);
+  const toggleMax = () => void win.toggleMaximize().then(sync).catch(fail);
+  const closeTab = async () => {
+    if (prevent()) return;
+    await sendMain({type:"close-tab",kind,id});
+    if (kind === "sql") await win.close();
+    setClosing(false);
+  };
+  return <div className="detached-native-page" data-kind={kind}>
+    {!maximized && Object.entries(directions).map(([edge, direction]) => (
+      <div key={edge} aria-hidden="true" className="dw-resize" data-resize-dir={edge}
+        onPointerDown={event => {
+          if (!event.isPrimary || event.button !== 0) return;
+          event.preventDefault();
+          event.stopPropagation();
+          void win.startResizeDragging(direction).catch(fail);
+        }}/>
+    ))}
+    <header className="dw-header">
+      <div className="dw-title" onDoubleClick={toggleMax} title="拖动移动窗口，拖回主窗口对应标签栏停靠"
+        onPointerDown={e => {
+          if (e.button !== 0) return;
+          if (maximized) { void win.startDragging().catch(fail); return; }
+          e.currentTarget.setPointerCapture(e.pointerId);
+          drag.current = {x:e.clientX,y:e.clientY,moved:false};
+        }}
+        onPointerMove={e => {
+          const start = drag.current;
+          if (!start || !(e.buttons & 1)) return;
+          if (!start.moved && Math.hypot(e.clientX-start.x,e.clientY-start.y)<4) return;
+          start.moved = true;
+          const scale = window.devicePixelRatio;
+          void win.setPosition(new PhysicalPosition(Math.round((e.screenX-start.x)*scale),Math.round((e.screenY-start.y)*scale))).catch(fail);
+          void sendMain({type:"drag",kind,id,x:e.screenX,y:e.screenY,end:false});
+        }}
+        onPointerCancel={() => {drag.current=null; void sendMain({type:"drag",kind,id,x:-99999,y:-99999,end:true});}}
+        onPointerUp={e => {
+          if (drag.current?.moved) void sendMain({type:"drag",kind,id,x:e.screenX,y:e.screenY,end:true});
+          drag.current=null;
+        }}>
+        <GripVertical size={15}/><Icon size={16}/><b>{kindName[kind]}</b><strong>{context.title}</strong>
+      </div>
+      {kind !== "sql" && context.serverId && <button title={"并排打开同机"+kindName[companion]} onClick={() => void sendMain({type:"companion",serverId:context.serverId!,kind:companion,label:win.label}).catch(fail)}>
+        {kind==="terminal"?<FolderSync size={15}/>:<Terminal size={15}/>}<span>同机{kindName[companion]}</span></button>}
+      <button title="窗口 AI 助手" aria-pressed={ai} onClick={() => setAi(!ai)}><Bot size={16}/>AI</button>
+      <button title={pinned?"取消置顶":"窗口置顶"} aria-pressed={pinned} onClick={() => void win.setAlwaysOnTop(!pinned).then(sync).catch(fail)}><Pin size={15}/></button>
+      <button className="detached-native-dock" title="停靠回主标签栏" onClick={() => void win.close().catch(fail)}><CornerDownLeft size={15}/>停靠</button>
+      <button title="最小化" onClick={() => void win.minimize().then(sync).catch(fail)}><Minus size={16}/></button>
+      <button title={maximized?"还原":"最大化"} onClick={toggleMax}>{maximized?<Copy size={14}/>:<Square size={14}/>}</button>
+      <button className="detached-native-close" aria-label="关闭独立窗口" title="关闭会话或停靠" onClick={() => setClosing(true)}><X size={17}/></button>
+    </header>
+    <div className="dw-body"><main className="detached-native-content">
+      {kind === "terminal" ? <DetachedTerminal id={id} setContext={setContext}/> : kind === "sftp"
+        ? <DetachedSftp id={id} setContext={setContext}/> : <DetachedSql id={id} setContext={setContext}/>}
+    </main>
+    <div hidden={!ai} className="dw-ai-host"><WindowAssistant context={context} kind={kind} close={() => setAi(false)}/></div></div>
+    {kind === "sftp" && <SftpTransferWidget/>}
+    <Modal open={closing} onCancel={() => setClosing(false)} title="关闭独立窗口" mask={{closable:false}}
+      footer={<div className="dw-line"><button onClick={() => setClosing(false)}>取消</button>
+        <button className="dw-danger" onClick={() => void closeTab().catch(fail)}>{kind==="sql"?"丢弃查询标签":"断开会话"}</button>
+        <button className="dw-primary" onClick={() => {setClosing(false);void win.close().catch(fail);}}>停靠并保留</button></div>}>
+      {kind==="sql"?"丢弃后无法恢复当前查询草稿。":"断开会话将同时关闭主窗口中的对应标签。"}
+    </Modal>
+  </div>;
 }
 
 export default function DetachedWorkspacePage() {
-  const { kind, id = "" } = useParams<{ kind: string; id: string }>();
-  const decodedId = id;
-  if (kind !== "terminal" && kind !== "sftp") return <div className="detached-native-empty"><Empty description="不支持的独立窗口类型" /></div>;
-  return (
-    <DetachedFrame kind={kind} title={kind === "sftp" ? "SFTP 文件传输" : "SSH 终端"} id={decodedId}>
-      {kind === "terminal" ? <DetachedTerminal id={decodedId} /> : <DetachedSftp id={decodedId} />}
-    </DetachedFrame>
-  );
+  const {kind,id} = useParams();
+  if (!id || (kind!=="terminal" && kind!=="sftp" && kind!=="sql")) return <Empty description="独立窗口参数无效"/>;
+  return <Workspace key={id} kind={kind} id={id}/>;
 }

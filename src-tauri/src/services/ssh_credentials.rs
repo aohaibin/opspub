@@ -2,12 +2,19 @@
 
 use keyring::{Entry, Error as KeyringError};
 use serde::Deserialize;
+use uuid::Uuid;
 
+use super::credential_payload::{chunk_account, generation_account};
 use super::server_identity::{ssh_identity_digest, ssh_route_digest, IDENTITY_VERSION};
 use crate::database::{
-    server_identity::{SshBindingStatus, SshIdentityHop},
+    server_identity::{
+        CommitSshBinding, SshBindingStatus, SshIdentityHop, SshRouteRead,
+        SSH_CREDENTIAL_REBIND_REQUIRED,
+    },
     Database,
 };
+use crate::error::AppError;
+use crate::models::StoredSshCredential;
 
 const SERVICE: &str = "com.opsentr.yunwei.ssh.bound";
 const FORMAT: &str = "opspub.ssh.credential";
@@ -85,8 +92,22 @@ enum ProviderReadError {
     Unavailable,
 }
 
+struct ProviderWriteError;
+
 trait CredentialProvider {
     fn read(&self, account: &str) -> Result<Option<String>, ProviderReadError>;
+}
+
+trait CredentialWriter: CredentialProvider {
+    fn write_and_commit<F>(
+        &self,
+        account: &str,
+        previous_account: Option<&str>,
+        payload: &str,
+        commit: F,
+    ) -> Result<(), ProviderWriteError>
+    where
+        F: FnOnce(Uuid) -> Result<(), AppError>;
 }
 
 struct SystemCredentialProvider;
@@ -95,6 +116,28 @@ impl CredentialProvider for SystemCredentialProvider {
     fn read(&self, account: &str) -> Result<Option<String>, ProviderReadError> {
         let entry = Entry::new(SERVICE, account).map_err(|_| ProviderReadError::Unavailable)?;
         classify_entry_read(entry.get_password())
+    }
+}
+
+impl CredentialWriter for SystemCredentialProvider {
+    fn write_and_commit<F>(
+        &self,
+        account: &str,
+        previous_account: Option<&str>,
+        payload: &str,
+        commit: F,
+    ) -> Result<(), ProviderWriteError>
+    where
+        F: FnOnce(Uuid) -> Result<(), AppError>,
+    {
+        super::credential_payload::write_account_and_commit(
+            SERVICE,
+            account,
+            previous_account,
+            payload,
+            |generation| commit(generation).map_err(|_| KeyringError::NoEntry),
+        )
+        .map_err(|_| ProviderWriteError)
     }
 }
 
@@ -124,6 +167,27 @@ fn account_for(asset_instance_id: &str) -> String {
     format!("ssh-{asset_instance_id}")
 }
 
+fn committed_account(hop: &SshIdentityHop) -> Result<String, SshCredentialError> {
+    let account = account_for(&hop.asset_instance_id);
+    let Some(generation) = hop.credential_generation.as_deref() else {
+        return Ok(account);
+    };
+    if generation == SSH_CREDENTIAL_REBIND_REQUIRED {
+        return Err(SshCredentialError::RebindRequired(RebindReason::Missing));
+    }
+    let generation = Uuid::parse_str(generation)
+        .ok()
+        .filter(|id| {
+            id.get_variant() == uuid::Variant::RFC4122
+                && id.get_version() == Some(uuid::Version::Random)
+                && id.hyphenated().to_string() == generation
+        })
+        .ok_or(SshCredentialError::RebindRequired(
+            RebindReason::InvalidEnvelope,
+        ))?;
+    Ok(generation_account(&account, generation))
+}
+
 fn read_payload(
     provider: &impl CredentialProvider,
     account: &str,
@@ -143,15 +207,115 @@ fn read_payload(
     let mut result = String::new();
     for index in 0..manifest.count {
         let chunk = provider
-            .read(&format!(
-                "{account}-payload-{}-{index}",
-                manifest.opspub_chunk_id
-            ))?
+            .read(&chunk_account(account, manifest.opspub_chunk_id, index))?
             .filter(|chunk| !chunk.is_empty() && chunk.encode_utf16().count() <= MAX_CHUNK_UNITS)
             .ok_or(RebindRequired(RebindReason::InvalidEnvelope))?;
         result.push_str(&chunk);
     }
     Ok(result)
+}
+
+pub(crate) fn write_bound_ssh_credential_for_route(
+    route: SshRouteRead,
+    auth_type: &str,
+    credential: &StoredSshCredential,
+    publish_database_result: CommitSshBinding<'_>,
+) -> Result<(), AppError> {
+    write_bound_ssh_credential_for_route_with_provider(
+        route,
+        auth_type,
+        credential,
+        &SystemCredentialProvider,
+        publish_database_result,
+    )
+}
+
+fn write_bound_ssh_credential_for_route_with_provider(
+    route: SshRouteRead,
+    auth_type: &str,
+    credential: &StoredSshCredential,
+    provider: &impl CredentialWriter,
+    publish_database_result: impl FnOnce(Option<Uuid>) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    if auth_type == "agent" {
+        return publish_database_result(None);
+    }
+    let material = match auth_type {
+        "password" => serde_json::json!({
+            "method": "password",
+            "password": credential.password.as_deref().filter(|value| !value.is_empty()),
+        }),
+        "key" => {
+            if let Some(value) = credential
+                .private_key_text
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                serde_json::json!({
+                    "method": "key_text",
+                    "private_key_text": value,
+                    "passphrase": credential.passphrase,
+                })
+            } else if let Some(value) = credential
+                .private_key_path
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                serde_json::json!({
+                    "method": "key_path",
+                    "private_key_path": value,
+                    "passphrase": credential.passphrase,
+                })
+            } else {
+                return Err(AppError::InvalidInput("SSH 私钥不能为空".into()));
+            }
+        }
+        _ => return Err(AppError::InvalidInput("不支持的 SSH 认证方式".into())),
+    };
+    if material
+        .get("password")
+        .is_some_and(|value| value.is_null())
+    {
+        return Err(AppError::InvalidInput("SSH 密码不能为空".into()));
+    }
+
+    let snapshot = route
+        .route
+        .map_err(|_| AppError::InvalidInput("SSH 资产或完整路由尚未验证".into()))?;
+    let route_digest =
+        super::server_identity::ssh_route_digest(&snapshot.hops, snapshot.local_proxy.as_deref())
+            .map_err(|_| AppError::InvalidInput("SSH 路由身份尚未验证".into()))?;
+    let target = snapshot
+        .hops
+        .first()
+        .ok_or_else(|| AppError::InvalidInput("SSH 路由为空".into()))?;
+    if target.auth_type != auth_type {
+        return Err(AppError::InvalidInput(
+            "SSH 认证方式与当前资产不匹配".into(),
+        ));
+    }
+    let identity_digest =
+        super::server_identity::ssh_identity_digest(&target.asset_instance_id, &route_digest)?;
+    let payload = serde_json::json!({
+        "format": FORMAT,
+        "version": ENVELOPE_VERSION,
+        "asset_instance_id": target.asset_instance_id,
+        "identity_version": IDENTITY_VERSION,
+        "identity_digest": identity_digest,
+        "route_digest": route_digest,
+        "material": material,
+    });
+    let payload = serde_json::to_string(&payload)?;
+    let account = account_for(&target.asset_instance_id);
+    let previous_account = committed_account(target).ok();
+    provider
+        .write_and_commit(
+            &account,
+            previous_account.as_deref(),
+            &payload,
+            |generation| publish_database_result(Some(generation)),
+        )
+        .map_err(|_| AppError::Custom("保存绑定 SSH 凭据失败".into()))
 }
 
 fn checked_material(
@@ -261,7 +425,7 @@ fn read_route_with_provider(
         };
         let identity = ssh_identity_digest(&hop.asset_instance_id, &route)
             .map_err(|_| SshCredentialError::IdentityUnavailable)?;
-        let payload = read_payload(provider, &account_for(&hop.asset_instance_id))?;
+        let payload = read_payload(provider, &committed_account(hop)?)?;
         materials.push(Some(checked_material(&payload, hop, &identity, &route)?));
     }
     let hops = snapshot

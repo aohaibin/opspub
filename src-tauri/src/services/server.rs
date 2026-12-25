@@ -351,61 +351,49 @@ impl ServerService {
             ));
         }
 
-        // 已保存凭据不会回传 WebView。空字段从系统凭据管理器补齐，允许用户
-        // 在首次确认主机指纹时直接复用新增服务器时托管的认证信息。
-        if request.password.as_deref().unwrap_or_default().is_empty()
-            || request
-                .private_key_path
-                .as_deref()
-                .unwrap_or_default()
-                .is_empty()
-            || request.passphrase.is_none()
+        let explicit_credential = explicit_binding_credential(&server.auth_type, &request);
+
+        // Legacy 补全仅适用于请求未提交任何认证材料的场景，避免把新材料与旧口令拼接。
+        if explicit_credential.is_none()
+            && server.auth_type != "agent"
+            && !request_has_ssh_material(&request)
         {
             if let Some(stored) = CredentialService::get(request.server_id)? {
-                if request.password.as_deref().unwrap_or_default().is_empty() {
-                    request.password = stored.password;
-                }
-                if request
-                    .private_key_path
-                    .as_deref()
-                    .unwrap_or_default()
-                    .is_empty()
-                    && request
-                        .private_key_text
-                        .as_deref()
-                        .unwrap_or_default()
-                        .is_empty()
-                {
-                    request.private_key_path = stored.private_key_path;
-                    request.private_key_text = stored.private_key_text;
-                }
-                if request.passphrase.is_none() {
-                    request.passphrase = stored.passphrase;
-                }
+                request.password = stored.password;
+                request.private_key_path = stored.private_key_path;
+                request.private_key_text = stored.private_key_text;
+                request.passphrase = stored.passphrase;
             }
         }
 
         match probe_ssh(db, &server, &request) {
             Ok(result) => {
                 if result.connected {
-                    if server.auth_type != "agent" {
-                        CredentialService::save(
+                    if let Some(credential) = explicit_credential {
+                        db.record_ssh_result_with_binding(
                             server.id,
-                            &StoredSshCredential {
-                                password: request.password.clone(),
-                                private_key_path: request.private_key_path.clone(),
-                                private_key_text: request.private_key_text.clone(),
-                                passphrase: request.passphrase.clone(),
+                            "verified",
+                            &result.message,
+                            &result.fingerprint,
+                            &result.arch,
+                            |route, commit| {
+                                super::ssh_credentials::write_bound_ssh_credential_for_route(
+                                    route,
+                                    &server.auth_type,
+                                    &credential,
+                                    commit,
+                                )
                             },
                         )?;
+                    } else {
+                        db.record_ssh_result(
+                            server.id,
+                            "verified",
+                            &result.message,
+                            &result.fingerprint,
+                            &result.arch,
+                        )?;
                     }
-                    db.record_ssh_result(
-                        server.id,
-                        "verified",
-                        &result.message,
-                        &result.fingerprint,
-                        &result.arch,
-                    )?;
                 }
                 Ok(result)
             }
@@ -427,11 +415,22 @@ impl ServerService {
         db: &Database,
         server_id: i64,
     ) -> Result<Session, AppError> {
-        connect_terminal_route(
+        Self::connect_bound_session(db, server_id).map(|(_, session)| session)
+    }
+
+    pub(crate) fn connect_bound_session(
+        db: &Database,
+        server_id: i64,
+    ) -> Result<(Server, Session), AppError> {
+        let server = db
+            .get_server_by_id(server_id)?
+            .ok_or_else(|| AppError::NotFound(format!("服务器 {} 不存在", server_id)))?;
+        let session = connect_terminal_route(
             server_id,
             read_validated_ssh_route(db, server_id),
             &mut SshTerminalTransport,
-        )
+        )?;
+        Ok((server, session))
     }
 
     pub(crate) fn connect_terminal(
@@ -491,6 +490,59 @@ impl ServerService {
         }
 
         Ok((server, session))
+    }
+}
+
+fn request_has_ssh_material(request: &SshProbeRequest) -> bool {
+    request
+        .password
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+        || request
+            .private_key_path
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || request
+            .private_key_text
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || request.passphrase.is_some()
+}
+
+fn explicit_binding_credential(
+    auth_type: &str,
+    request: &SshProbeRequest,
+) -> Option<StoredSshCredential> {
+    match auth_type {
+        "password"
+            if request
+                .password
+                .as_deref()
+                .is_some_and(|value| !value.is_empty()) =>
+        {
+            Some(StoredSshCredential {
+                password: request.password.clone(),
+                ..Default::default()
+            })
+        }
+        "key"
+            if request
+                .private_key_text
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+                || request
+                    .private_key_path
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()) =>
+        {
+            Some(StoredSshCredential {
+                private_key_path: request.private_key_path.clone(),
+                private_key_text: request.private_key_text.clone(),
+                passphrase: request.passphrase.clone(),
+                ..Default::default()
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1126,6 +1178,30 @@ mod tests {
             format_sha256_fingerprint(&[0x00, 0x0a, 0xff]),
             "SHA256:00:0a:ff"
         );
+    }
+
+    #[test]
+    fn only_request_material_can_be_selected_for_binding() {
+        let legacy_only = SshProbeRequest {
+            server_id: 1,
+            password: None,
+            private_key_path: None,
+            private_key_text: None,
+            passphrase: None,
+            trust_host_key: false,
+        };
+        assert!(explicit_binding_credential("password", &legacy_only).is_none());
+        assert!(!request_has_ssh_material(&legacy_only));
+
+        let explicit_key = SshProbeRequest {
+            private_key_text: Some("synthetic-key".into()),
+            passphrase: None,
+            ..legacy_only
+        };
+        let selected = explicit_binding_credential("key", &explicit_key)
+            .expect("explicit private key can be bound");
+        assert_eq!(selected.private_key_text.as_deref(), Some("synthetic-key"));
+        assert!(selected.passphrase.is_none());
     }
 
     #[test]

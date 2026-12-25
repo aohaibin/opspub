@@ -1,5 +1,8 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Dropdown, Form, Input, Modal, Switch, Table, message } from "antd";
+import { ExternalLink, CornerDownLeft } from "lucide-react";
+import { useDetachedWorkspaceStore } from "@/store/detached-workspace";
+import { sqlDrafts, sqlReturns, type SqlDraft } from "@/store/window-bridge";
 import { Link } from "react-router-dom";
 import { open as openFile, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -109,6 +112,7 @@ interface SqlTabItem {
   id: string;
   title: string;
   sql: string;
+  state?: Pick<SqlDraft, "connectionId" | "db" | "result">;
 }
 
 interface DatabaseObjectGroup {
@@ -310,9 +314,16 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const sqlEditorRef = useRef<HTMLTextAreaElement>(null);
 
   // 查询标签页
-  const [sqlTabs, setSqlTabs] = useState<SqlTabItem[]>([
-    { id: "1", title: "查询 1", sql: "" },
-  ]);
+  const sqlScope = hostScoped ? "host-" + server?.id : "database";
+  const [sqlTabs, setSqlTabs] = useState<SqlTabItem[]>(() => {
+    const initial: SqlTabItem[] = [{id:"1", title:"查询 1", sql:""}];
+    for (const draft of sqlDrafts.values()) {
+      if (draft.scope !== sqlScope) continue;
+      const id = draft.id.slice(sqlScope.length + 1);
+      if (id !== "1") initial.push({id, title:draft.title, sql:draft.sql});
+    }
+    return initial;
+  });
   const [activeTabId, setActiveTabId] = useState<string>("1");
 
   // AI Prompt 与执行库
@@ -396,7 +407,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
   // 异步回调仍可能持有旧选择，发出 SQL IPC 前按连接 ID 重新检查当前列表和工作区。
   const getSqlConnection = (id: string | null) => mounted.current && subTabRef.current === "sql"
-    ? connectionsRef.current.find((item) => item.id === id && item.workspace === "sql")
+    ? connectionsRef.current.find((item) => item.id === id && item.workspace === "sql" && item.record.capabilities?.executeRead !== false)
     : undefined;
 
   // 异步表单和确认框提交前用当前连接能力重新校验结构修改。
@@ -867,6 +878,8 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
         ? "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name;"
         : engine === "oracle"
           ? "SELECT table_name FROM user_tables ORDER BY table_name;"
+          : engine === "dm"
+            ? "SELECT OBJECT_NAME, OBJECT_TYPE FROM USER_OBJECTS WHERE OBJECT_TYPE IN ('TABLE', 'VIEW', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'INDEX') ORDER BY OBJECT_NAME;"
           : engine === "clickhouse"
             ? "SHOW TABLES;"
             : `SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = '${databaseName}';`;
@@ -1087,13 +1100,78 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
 
   // 当前活跃标签的 SQL 内容
   const currentTab = sqlTabs.find((t) => t.id === activeTabId) || sqlTabs[0];
-  const selectQueryTab = (id: string) => {
-    if (id === activeTabId) return;
+  const windows = useDetachedWorkspaceStore();
+  const sqlId = (id: string) => sqlScope + ":" + id;
+  const detached = (id: string) => windows.items.some(w => w.kind === "sql" && w.id === sqlId(id));
+  const currentDetached = detached(currentTab.id);
+  // 每个查询独立保留执行目标，避免切回标签时误用另一个连接的库和结果。
+  const snapshot = () => ({
+    connectionId: target.current.connectionId ?? "", db: target.current.databaseName, result: queryResult,
+  });
+  const remember = () => {
+    if (currentDetached || subTab !== "sql") return;
+    const state = snapshot();
+    setSqlTabs(prev => prev.map(t => t.id === activeTabId ? {...t, state} : t));
+  };
+  const activate = (id: string, state?: SqlTabItem["state"]) => {
     clearQueryResult();
     setSqlSuggestions([]);
     setActiveTabId(id);
+    if (!state) return;
+    selectTarget(state.connectionId || null, state.db);
+    setQueryResult(state.result);
+
   };
+  const selectQueryTab = (id: string) => {
+    if (detached(id)) return void windows.focus("sql", sqlId(id));
+    if (id === activeTabId) return;
+    remember();
+    activate(id, sqlTabs.find(t => t.id === id)?.state);
+  };
+  const detachSql = async (tab: SqlTabItem) => {
+    const id = sqlId(tab.id);
+    if (detached(tab.id)) return windows.focus("sql", id);
+    if (sqlDrafts.has(id)) return;
+    if (executing || exporting || aiGenerating) return void message.info("请等待当前操作完成后再拆出");
+    const state = tab.id === activeTabId ? snapshot() : tab.state ?? {...snapshot(), result: null};
+    const connection = getSqlConnection(state.connectionId);
+    if (!connection) return void message.info("请在连接树中选择可查询的数据库连接");
+    sqlDrafts.set(id, {id, scope: sqlScope, title:tab.title, sql:tab.sql, ...state});
+    const label = await windows.detach("sql", id, connection.name + " · " + tab.title);
+    if (!label) sqlDrafts.delete(id);
+  };
+  // 主页面可能在查询窗口存活期间被卸载。返回时按工作台和标签 ID 接收，不覆盖其他查询。
+  useLayoutEffect(() => {
+    const restore = (id: string, discard: boolean) => {
+      if (!id.startsWith(sqlScope + ":")) return;
+      const tabId = id.slice(sqlScope.length + 1);
+      if (discard) {
+        const next = sqlTabs.find(tab => tab.id !== tabId);
+        setSqlTabs(prev => prev.length === 1 && prev[0].id === tabId
+          ? [{id:"1", title:"查询 1", sql:""}] : prev.filter(t => t.id !== tabId));
+        if (activeTabId === tabId) activate(next?.id ?? "1", next?.state);
+        return;
+      }
+      const draft = sqlReturns.get(id);
+      if (!draft) return;
+      sqlReturns.delete(id);
+      const {connectionId, db, result, sql, title} = draft;
+      const state = {connectionId, db, result};
+      const restored = {id:tabId, title, sql, state};
+      setSqlTabs(prev => prev.some(t => t.id === tabId)
+        ? prev.map(t => t.id === tabId ? restored : t) : [...prev, restored]);
+      if (subTab === "sql" && activeTabId === tabId) activate(tabId, state);
+    };
+    const receive = (event: Event) => {
+      const {id, discard} = (event as CustomEvent).detail;
+      restore(id, discard);
+    };
+    window.addEventListener("workspace-sql-return", receive);
+    for (const id of sqlReturns.keys()) restore(id, false);
+    return () => window.removeEventListener("workspace-sql-return", receive);
+  });
   const updateCurrentTabSql = (val: string) => {
+    if (sqlDrafts.has(sqlId(activeTabId))) return;
     setSqlTabs((prev) =>
       prev.map((t) => (t.id === activeTabId ? { ...t, sql: val } : t))
     );
@@ -1152,6 +1230,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   // 关闭 SQL 标签
   const handleCloseSqlTab = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (detached(id)) return void windows.dock("sql", sqlId(id));
     if (sqlTabs.length <= 1) {
       message.warning("至少保留一个查询标签");
       return;
@@ -1483,7 +1562,8 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
   const treeEngines = subTab === "sql" || !workspaceIsDatabase
     ? connectionGroups.map(({ engine }) => engine)
     : filteredConnections.length ? [workspace.label] : [];
-  const selectedCanUseSql = selectedConnection?.workspace === "sql";
+  const selectedCanUseSql = selectedConnection?.workspace === "sql"
+    && selectedConnection.record.capabilities?.executeRead !== false;
   const selectedDiagnosis = workspaceIsDatabase && selectedConnection ? diagnosis[selectedConnection.id] : undefined;
   const selectedAgentUnavailable = workspaceIsDatabase && selectedConnection?.record.connectionMode === "agent"
     && selectedConnection.record.capabilities?.testConnection === false ? agentUnavailable : null;
@@ -1678,6 +1758,15 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                 <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500" title={`${selectedConnection.server} · ${selectedConnectionEndpoint}`}>
                   {selectedConnection.server} · {selectedConnectionEndpoint}
                 </div>
+                {["dm", "dameng", "dm8"].includes(selectedConnection.record.engine.trim().toLowerCase()) && (
+                  <div role="status" className="mt-1 text-[11px] text-amber-400">
+                    {selectedConnection.record.driver === "disql" || selectedConnection.record.connectionMode === "remote-cli"
+                      ? "旧版 disql/SSH 记录仅可查看，数据库操作已禁用。"
+                      : selectedConnection.record.driver === "dm-agent-unavailable" && selectedConnection.record.connectionMode === "agent"
+                        ? "受控 DM Agent/helper 尚未接入，数据库操作已禁用。"
+                        : "DM 记录使用未知驱动或连接模式，数据库操作已禁用。"}
+                  </div>
+                )}
               </div>
               {workspaceIsDatabase && <>
                 <span className="text-slate-500 mx-1">/</span>
@@ -1942,8 +2031,8 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
           {/* 右栏：SQL 查询编辑器与 AI 辅助 */}
           <div className="glass-card rounded-xl border border-slate-800 bg-surface-950/60 flex flex-col h-full min-h-0 min-w-0 overflow-hidden">
             {/* 标签栏 */}
-            <div className="flex items-center justify-between px-3 py-1.5 bg-surface-900/90 border-b border-slate-800 text-xs">
-              <div className="flex items-center space-x-1.5">
+            <div data-detach-dock-zone="sql" className="flex shrink-0 items-center justify-between px-3 py-1.5 bg-surface-900/90 border-b border-slate-800 text-xs">
+              <div className="flex min-w-0 items-center space-x-1.5 overflow-x-auto whitespace-nowrap">
                 <button
                   type="button"
                   onClick={handleAddNewSqlTab}
@@ -1955,6 +2044,13 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                 {sqlTabs.map((tab) => (
                   <div
                     key={tab.id}
+                    draggable={!detached(tab.id)}
+                    data-sql-out={detached(tab.id) || undefined}
+                    onDragStart={e => { e.dataTransfer.effectAllowed="move"; e.dataTransfer.setData("text/plain", tab.title); }}
+                    onDragEnd={e => {
+                      const rect = e.currentTarget.closest("[data-detach-dock-zone]")?.getBoundingClientRect();
+                      if (rect && (e.screenX || e.screenY) && (e.clientY < rect.top || e.clientY > rect.bottom || e.clientX < rect.left || e.clientX > rect.right)) void detachSql(tab);
+                    }}
                     onClick={() => selectQueryTab(tab.id)}
                     className={`px-2.5 py-1 rounded flex items-center space-x-1.5 font-medium cursor-pointer transition ${
                       tab.id === activeTabId
@@ -1963,15 +2059,25 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                     }`}
                   >
                     <span>{tab.title}</span>
-                    <X
+                    <button title={detached(tab.id) ? "停靠归位" : "拆为独立窗口"} onClick={e => {
+                      e.stopPropagation();
+                      if (detached(tab.id)) void windows.dock("sql", sqlId(tab.id));
+                      else void detachSql(tab);
+                    }}>{detached(tab.id) ? <CornerDownLeft size={13}/> : <ExternalLink size={13}/>}</button>
+                    {!detached(tab.id) && <X
                       className="w-3 h-3 text-slate-400 hover:text-rose-400 cursor-pointer"
                       onClick={(e) => handleCloseSqlTab(tab.id, e)}
-                    />
+                    />}
                   </div>
                 ))}
               </div>
             </div>
 
+            {currentDetached ? <div className="dw-away">
+              <Database size={26}/><strong>查询已拆为独立窗口</strong>
+              <div><button onClick={() => void windows.focus("sql",sqlId(currentTab.id))}>聚焦窗口</button>
+                <button onClick={() => void windows.dock("sql",sqlId(currentTab.id))}>停靠归位</button></div>
+            </div> : <>
             {/* AI 交互输入区 (截图 1) */}
             <div className="p-3 border-b border-slate-800/80 bg-surface-900/40 space-y-2">
               <div className="flex items-center space-x-2">
@@ -2054,7 +2160,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
                 >
                   <option value="">选择要执行的库</option>
                   {(selectedConnection && "database" in selectedConnection
-                    ? (databaseOptions[selectedConnection.id] ?? [])
+                    ? [...new Set([...(databaseOptions[selectedConnection.id] ?? []), ...(selectedDb ? [selectedDb] : [])])]
                     : []
                   ).map((databaseName) => (
                     <option key={databaseName} value={databaseName}>{databaseDisplayName(selectedConnection as DbConnectionItem, databaseName)}</option>
@@ -2269,6 +2375,7 @@ export const DatabaseView: React.FC<{ hostScoped?: boolean }> = ({ hostScoped = 
               </div>
             )}
             </div>
+            </>}
           </div>
         </div>
       )}

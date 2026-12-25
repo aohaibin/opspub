@@ -215,7 +215,7 @@ pub(super) mod v2_protocol {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
     use tokio_util::sync::CancellationToken;
 
-    const V2: &str = "2.0";
+    pub(in crate::services::database_agent) const V2: &str = "2.0";
     const MAX_V2_FRAME: usize = 1024 * 1024;
     const MAX_V2_OPERATION_BYTES: usize = 4 * 1024 * 1024;
     const MAX_PROJECTION_BYTES: usize = 16 * 1024;

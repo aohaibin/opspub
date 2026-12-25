@@ -62,6 +62,22 @@ pub async fn explain_copilot_command(
 }
 
 #[tauri::command]
+pub async fn ask_workspace_assistant(
+    app: tauri::AppHandle,
+    profile_id: String,
+    prompt: String,
+) -> Result<String, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        CopilotService::ask_workspace(&app, &profile_id, &prompt).map_err(CommandError::from)
+    })
+    .await
+    .map_err(|_| CommandError {
+        code: "INTERNAL".into(),
+        message: "窗口助手任务异常终止".into(),
+    })?
+}
+
+#[tauri::command]
 pub fn get_ai_lock(app: tauri::AppHandle) -> Result<AiLockState, CommandError> {
     CopilotService::get_lock(&app).map_err(Into::into)
 }

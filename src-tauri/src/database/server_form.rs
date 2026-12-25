@@ -1,6 +1,14 @@
-use super::{mcp_asset_scope, server_identity::new_asset_instance_id, Database};
+use super::{
+    mcp_asset_scope,
+    server_identity::{
+        commit_ssh_binding, new_asset_instance_id, read_ssh_route_in_transaction, CommitSshBinding,
+        SshRouteRead,
+    },
+    Database,
+};
 use crate::{error::AppError, models::server_form::ServerFormRequest};
 use rusqlite::TransactionBehavior;
+use std::cell::Cell;
 
 impl Database {
     /// 资产与连接选项在同一事务写入；凭据保存失败时不留下半条服务器记录。
@@ -10,6 +18,23 @@ impl Database {
         fingerprint: &str,
         verified: bool,
         persist_credential: impl FnOnce(i64) -> Result<(), AppError>,
+    ) -> Result<i64, AppError> {
+        self.save_server_form_with_commit(input, fingerprint, verified, |id, _, commit| {
+            persist_credential(id)?;
+            commit(None)
+        })
+    }
+
+    pub(crate) fn save_server_form_with_commit(
+        &self,
+        input: &ServerFormRequest,
+        fingerprint: &str,
+        verified: bool,
+        persist_credential: impl FnOnce(
+            i64,
+            Option<SshRouteRead>,
+            CommitSshBinding<'_>,
+        ) -> Result<(), AppError>,
     ) -> Result<i64, AppError> {
         let mut conn = self
             .conn
@@ -58,8 +83,21 @@ impl Database {
                 mcp_asset_scope::invalidate_server_identities(&tx, &[id])?;
             }
         }
-        persist_credential(id)?;
-        tx.commit()?;
+        let route = if input.protocol == "ssh" {
+            Some(read_ssh_route_in_transaction(&tx, id, None)?)
+        } else {
+            None
+        };
+        let committed = Cell::new(false);
+        let commit = Box::new(|generation| {
+            commit_ssh_binding(tx, id, generation)?;
+            committed.set(true);
+            Ok(())
+        });
+        persist_credential(id, route, commit)?;
+        if !committed.get() {
+            return Err(AppError::Custom("服务器保存事务未提交".into()));
+        }
         Ok(id)
     }
 }

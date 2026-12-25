@@ -49,6 +49,7 @@ import {
 } from "@/lib/api/terminal";
 import { useAppStore } from "@/store/app";
 import { useSshSessionStore } from "@/store/ssh";
+import { useSessionWindow } from "@/components/workspace/useSessionWindow";
 import { useDetachedWorkspaceStore } from "@/store/detached-workspace";
 import { SETTINGS_KEYS, useSettingsStore, type TerminalFontSize } from "@/store/settings";
 import { TERMINAL_FONT_SIZE_OPTIONS } from "@/components/terminal/terminal-themes";
@@ -593,6 +594,16 @@ export default function TerminalPage({ active }: { active: boolean }) {
     setTabOrder((current) => current.filter((key) => key !== `session:${sessionId}`));
   };
 
+  const companionSession = sessions.find(s => s.serverId === routeServerId && s.status === "connected");
+  useSessionWindow("terminal", true, companionSession && !awaitingRouteTarget ? {
+    id: companionSession.sessionId, title: servers.find(s => s.id === routeServerId)?.alias ?? "终端",
+  } : undefined, closeSession, id => {
+    const session = sessions.find(item => item.sessionId === id);
+    if (!session || discardedSessionIds.current.has(id)) return;
+    setActiveSessionId(id);
+    if (active) setActiveServerId(session.serverId);
+  });
+
   const closeQuickTab = (quickId: string) => {
     const remainingQuickTabs = quickTabs.filter((id) => id !== quickId);
     setQuickTabs(remainingQuickTabs);
@@ -668,7 +679,7 @@ export default function TerminalPage({ active }: { active: boolean }) {
   const handleTerminalInput = (sessionId: string, data: string) => {
     recordInputHistory(sessionId, data);
     const targets = syncInput
-      ? visibleSessions.filter((session) => session.status === "connected")
+      ? dockedVisibleSessions.filter((session) => session.status === "connected")
       : sessions.filter((session) => session.sessionId === sessionId && session.status === "connected");
     targets.forEach((session) => writeToSession(session.sessionId, data));
   };
@@ -676,6 +687,11 @@ export default function TerminalPage({ active }: { active: boolean }) {
   const insertCommand = (value: string, execute = false) => {
     if (!activeSession || activeSession.status !== "connected") {
       message.warning("请先选择一个已连接的终端会话");
+      return;
+    }
+    if (detachedSessionIds.has(activeSession.sessionId)) {
+      message.info("请在独立终端窗口中输入命令");
+      void focusWorkspace("terminal", activeSession.sessionId);
       return;
     }
     if (execute) writeToSession(activeSession.sessionId, `${value}\r`);
@@ -775,7 +791,7 @@ export default function TerminalPage({ active }: { active: boolean }) {
                     setDraggingTab(null);
                     const zone = document.querySelector<HTMLElement>("[data-detach-dock-zone='terminal']");
                     const rect = zone?.getBoundingClientRect();
-                    const outside = Boolean(rect && event.clientX > 0 && event.clientY > 0 && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom));
+                    const outside = Boolean(rect && (event.screenX || event.screenY) && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom));
                     if (outside) void detachWorkspace("terminal", session.sessionId, server?.alias ?? `服务器 #${session.serverId}`);
                   }}
                 >
@@ -792,6 +808,9 @@ export default function TerminalPage({ active }: { active: boolean }) {
               <Plus size={14} />
             </button>
           </div>
+          {activeSession && !detachedSessionIds.has(activeSession.sessionId) &&
+            <button className="dw-tab-action" onClick={() => void detachWorkspace("terminal", activeSession.sessionId, activeServer?.alias ?? "终端")}><ExternalLink size={13}/>拆为独立窗口</button>}
+          {detachedItems.length > 0 && <button className="dw-tab-action" onClick={() => void useDetachedWorkspaceStore.getState().dockAll("terminal")}><CornerDownLeft size={13}/>全部归位</button>}
         </div>
 
         {syncInput && (
@@ -819,10 +838,10 @@ export default function TerminalPage({ active }: { active: boolean }) {
             ) : dockedVisibleSessions.length === 0 && detachedSessionIds.has(activeSessionId) ? (
               <div className="ops-terminal-empty-pane">
                 <TerminalIcon size={22} />
-                <strong>终端会话已拆为独立浮窗</strong>
-                <span>SSH 会话仍在运行。可从顶部“独立窗口”管理，或将浮窗拖回标签栏。</span>
+                <strong>终端会话已拆为独立窗口</strong>
+                <span>SSH 会话仍在运行。可从顶部“独立窗口”管理，或将独立窗口拖回标签栏。</span>
                 <div className="flex items-center gap-2">
-                  <button type="button" onClick={() => focusWorkspace("terminal", activeSessionId)}>聚焦浮窗</button>
+                  <button type="button" onClick={() => focusWorkspace("terminal", activeSessionId)}>聚焦窗口</button>
                   <button type="button" onClick={() => dockWorkspace("terminal", activeSessionId)}>停靠归位</button>
                 </div>
               </div>

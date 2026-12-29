@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+    database::MqttEpoch,
     database_agent_protocol::{Capability, ConnectionRef, PageLimit, PageParams, TimeoutMs},
     error::AppError,
     models::{ConnectionMode, DatabaseConnection, ResourceCapabilities, ResourceCategory},
@@ -47,8 +48,14 @@ pub(crate) struct Trust<'a> {
     pub(crate) subject: &'a AuthenticatedSubject<'a>,
     pub(crate) policy: &'a ResourcePolicy<'a>,
     pub(crate) version: ConnectionVersion,
-    /// 宿主通过此通道撤销授权或更新代次。销毁发送端同样使授权失效。
-    pub(crate) live: &'a watch::Receiver<Option<ConnectionVersion>>,
+    live: &'a BoundAuthority,
+}
+
+/// 在宿主建立授权时绑定快照。持久代次即使相同，也不能把旧授权套到新快照上。
+#[derive(Clone)]
+struct BoundAuthority {
+    epoch: MqttEpoch,
+    host: watch::Receiver<Option<ConnectionVersion>>,
 }
 
 // 协议阶段另留出 DISCONNECT 时间。终态审计不能延长签发时的总预算。
@@ -62,7 +69,7 @@ struct Grant {
     started_at: Instant,
     broker: Broker,
     duration_ms: u64,
-    live: watch::Receiver<Option<ConnectionVersion>>,
+    live: BoundAuthority,
 }
 
 #[derive(Default)]
@@ -136,15 +143,37 @@ fn collection_result(result: &Observation) -> Result<(), FailureCategory> {
 /// 不在 MQTT 请求中执行同步读取。凭据不随引用驻留在 pending 表中。
 pub(crate) struct PreparedCredential {
     version: ConnectionVersion,
+    epoch: MqttEpoch,
     broker: Broker,
     password: DatabasePassword,
 }
 
+#[derive(Clone)]
+pub(crate) struct SavedSnapshot {
+    connection: DatabaseConnection,
+    version: ConnectionVersion,
+    epoch: MqttEpoch,
+}
+
+impl SavedSnapshot {
+    // 宿主每次建立授权都得到独立撤权端，不能把恢复前的裸接收端重绑到新快照。
+    fn bind(&self) -> Result<(watch::Sender<Option<ConnectionVersion>>, BoundAuthority), AppError> {
+        if !self.epoch.current() {
+            return Err(denied());
+        }
+        let (revoke, host) = watch::channel(Some(self.version));
+        Ok((
+            revoke,
+            BoundAuthority {
+                epoch: self.epoch.clone(),
+                host,
+            },
+        ))
+    }
+}
+
 /// 只供可信宿主预置快照，不在请求预算内执行同步 SQL。
-fn saved_snapshot(
-    db: &crate::database::Database,
-    id: i64,
-) -> Result<(DatabaseConnection, ConnectionVersion), AppError> {
+fn saved_snapshot(db: &crate::database::Database, id: i64) -> Result<SavedSnapshot, AppError> {
     let saved = db
         .mqtt_snapshot(id)
         .map_err(|_| denied())?
@@ -154,42 +183,54 @@ fn saved_snapshot(
         config_generation: saved.config_generation,
         credential_generation: saved.credential_generation,
     };
-    Ok((saved.connection, version))
+    Ok(SavedSnapshot {
+        connection: saved.connection,
+        version,
+        epoch: saved.epoch,
+    })
 }
 
 impl PreparedCredential {
+    fn matches(&self, grant: &Grant) -> bool {
+        self.version == grant.scope.binding().connection
+            && self.broker == grant.broker
+            && self.epoch.matches(&grant.live.epoch)
+    }
+
     fn from_saved_snapshot(
         db: &crate::database::Database,
-        version: ConnectionVersion,
+        expected: &SavedSnapshot,
     ) -> Result<Self, AppError> {
         let _guard = super::DATABASE_CONNECTION_WRITES
             .try_lock()
             .map_err(|_| unavailable())?;
-        Self::load_saved(db, version, DatabaseCredentialRef::read)
+        Self::load_saved(db, expected, DatabaseCredentialRef::read)
     }
 
     fn load_saved(
         db: &crate::database::Database,
-        version: ConnectionVersion,
+        expected: &SavedSnapshot,
         read: impl FnOnce(&DatabaseCredentialRef) -> Result<Option<DatabasePassword>, AppError>,
     ) -> Result<Self, AppError> {
-        let (saved, current) = saved_snapshot(db, version.id)?;
-        if current != version {
+        let current = saved_snapshot(db, expected.version.id)?;
+        if current.version != expected.version || !current.epoch.matches(&expected.epoch) {
             return Err(denied());
         }
-        Self::load(&saved, current, read)
+        Self::load(&current, read)
     }
 
     fn load(
-        saved: &DatabaseConnection,
-        version: ConnectionVersion,
+        snapshot: &SavedSnapshot,
         read: impl FnOnce(&DatabaseCredentialRef) -> Result<Option<DatabasePassword>, AppError>,
     ) -> Result<Self, AppError> {
+        let saved = &snapshot.connection;
+        let version = snapshot.version;
         let broker = validate_broker(saved, false)?;
         if saved.id != version.id
             || saved.id <= 0
             || !broker.has_private_account(saved.id)
             || broker.host.parse::<std::net::IpAddr>().is_err()
+            || !snapshot.epoch.current()
         {
             return Err(denied());
         }
@@ -197,8 +238,13 @@ impl PreparedCredential {
             .map_err(|_| denied())?
             .filter(|value| !value.is_empty() && value.len() <= 4096)
             .ok_or_else(denied)?;
+        // 同步读取不能被撤销。期间发生轮换或恢复时丢弃刚读取的凭据。
+        if !snapshot.epoch.current() {
+            return Err(denied());
+        }
         Ok(Self {
             version,
+            epoch: snapshot.epoch.clone(),
             broker,
             password,
         })
@@ -276,11 +322,12 @@ impl MqttObservationService {
     /// 宿主提供已持有的连接快照与 Topic 授权，签发过程无需读取 SQLite。
     pub(crate) fn issue(
         &self,
-        connection: &DatabaseConnection,
+        snapshot: &SavedSnapshot,
         trust: &Trust<'_>,
         topic: Option<String>,
         duration_ms: Option<u64>,
     ) -> Result<ConnectionRef, AppError> {
+        let connection = &snapshot.connection;
         let start = Instant::now();
         let duration_ms = duration_ms.unwrap_or(DEFAULT_MS);
         if trust.audit_subject <= 0 || trust.subject.id.len() > 256 {
@@ -301,8 +348,10 @@ impl MqttObservationService {
         let scope = authorize(trust, target, start, duration_ms)?;
         let live = trust.live.clone();
         if connection.id != trust.version.id
-            || *live.borrow() != Some(trust.version)
-            || !matches!(live.has_changed(), Ok(false))
+            || snapshot.version != trust.version
+            || *live.host.borrow() != Some(trust.version)
+            || !matches!(live.host.has_changed(), Ok(false))
+            || !live.epoch.matches(&snapshot.epoch)
         {
             return Err(denied());
         }
@@ -315,7 +364,9 @@ impl MqttObservationService {
             live,
         };
         let mut pending = self.pending.try_lock().map_err(|_| denied())?;
-        pending.retain(|_, grant| grant.scope.deadline() > Instant::now().into_std());
+        pending.retain(|_, grant| {
+            grant.live.epoch.current() && grant.scope.deadline() > Instant::now().into_std()
+        });
         if pending.len() >= MAX_PENDING {
             return Err(AppError::ResourceUnsupported(
                 "MQTT 连接引用数已达上限".into(),
@@ -323,6 +374,9 @@ impl MqttObservationService {
         }
         let key = format!("cr_{}", Uuid::new_v4());
         let reference = ConnectionRef::try_from(key.clone()).map_err(|_| denied())?;
+        if !grant.live.epoch.current() {
+            return Err(denied());
+        }
         pending.insert(key, grant);
         Ok(reference)
     }
@@ -349,11 +403,13 @@ impl MqttObservationService {
         let budget = Budget {
             cancel: Some(cancel),
             deadline,
-            live: Some(&grant.live),
+            live: Some(&grant.live.host),
+            epoch: Some(&grant.live.epoch),
         };
         let recheck = || {
             budget.check().map_err(|_| denied())?;
-            if !trust.live.same_channel(&grant.live)
+            if !trust.live.host.same_channel(&grant.live.host)
+                || !trust.live.epoch.matches(&grant.live.epoch)
                 || trust.audit_subject != grant.audit_subject
                 || trust.version != binding.connection
                 || authorize(
@@ -367,7 +423,7 @@ impl MqttObservationService {
             {
                 return Err(denied());
             }
-            Ok(())
+            budget.check().map_err(|_| denied())
         };
         recheck()?;
         let host = host.ok_or_else(unavailable)?;
@@ -428,8 +484,7 @@ impl MqttObservationService {
             deadline: deadline - audit_reserve,
             ..budget
         };
-        let mut result = if credential.version != binding.connection || &credential.broker != broker
-        {
+        let result = if !credential.matches(&grant) {
             Observation::ended(End::CredentialUnavailable)
         } else if recheck().is_err() {
             Observation::ended(End::AuthorizationChanged)
@@ -465,6 +520,18 @@ impl MqttObservationService {
             }
         };
         drop(credential);
+        Self::finish(id, budget, permit, terminal, result, recheck).await
+    }
+
+    async fn finish(
+        id: Uuid,
+        budget: Budget<'_>,
+        permit: Permit,
+        terminal: oneshot::Sender<Terminal>,
+        mut result: Observation,
+        recheck: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<Observation, AppError> {
+        let deadline = budget.deadline;
         if let Err(end) = budget.check() {
             result.end = end;
         }
@@ -485,6 +552,7 @@ impl MqttObservationService {
         let final_budget = Budget {
             cancel: None,
             live: None,
+            epoch: None,
             deadline,
         };
         final_budget.check().map_err(|_| unavailable())?;
@@ -498,7 +566,12 @@ impl MqttObservationService {
                 persisted,
             })
             .map_err(|_| unavailable())?;
-        if !final_budget
+        // 终态始终尝试发送。等待回执期间若工作区失效，无需等待剩余预算才拒绝交付。
+        let delivery = Budget {
+            epoch: budget.epoch,
+            ..final_budget
+        };
+        if !delivery
             .wait(ack)
             .await
             .map_err(|_| unavailable())?
@@ -506,13 +579,13 @@ impl MqttObservationService {
         {
             return Err(unavailable());
         }
-        recheck()?;
         if matches!(
             result.end,
             End::CredentialUnavailable | End::AuthorizationChanged | End::Cancelled
         ) {
             return Err(denied());
         }
+        recheck()?;
         Ok(result)
     }
 }

@@ -5,6 +5,8 @@ pub(crate) mod mcp_asset_scope;
 mod mcp_task;
 #[cfg(any(test, feature = "mqtt-observation"))]
 mod mqtt_snapshot;
+#[cfg(feature = "mqtt-observation")]
+pub(crate) use mqtt_snapshot::MqttEpoch;
 mod policy_rules;
 mod saved_connection;
 pub mod schema;
@@ -31,6 +33,8 @@ use crate::models::{
 pub struct Database {
     conn: Mutex<Connection>,
     path: PathBuf,
+    #[cfg(feature = "mqtt-observation")]
+    mqtt_epochs: mqtt_snapshot::MqttEpochs,
 }
 
 /// servers 表的完整列清单
@@ -263,6 +267,8 @@ impl Database {
         Ok(Self {
             conn: Mutex::new(conn),
             path: PathBuf::from(db_path),
+            #[cfg(feature = "mqtt-observation")]
+            mqtt_epochs: Default::default(),
         })
     }
 
@@ -290,6 +296,9 @@ impl Database {
 
     /// 将已解密的 SQLite 快照恢复到当前工作区，并保留现有连接句柄。
     pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<(), AppError> {
+        // 备份能把两个持久版本一起回退。先撤销全部旧绑定，即使校验或复制失败也不复用。
+        #[cfg(feature = "mqtt-observation")]
+        let _restore = self.mqtt_epochs.begin_restore()?;
         if !bytes.starts_with(b"SQLite format 3\0") {
             return Err(AppError::InvalidInput(
                 "备份文件不是有效的 SQLite 工作区快照".into(),
@@ -1016,6 +1025,8 @@ impl Database {
             )?;
         }
         prepare_credential(&credentials_ref)?;
+        #[cfg(feature = "mqtt-observation")]
+        self.mqtt_epochs.revoke(id)?;
         tx.commit()?;
         Ok(connection)
     }
@@ -1025,6 +1036,8 @@ impl Database {
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
+        #[cfg(feature = "mqtt-observation")]
+        self.mqtt_epochs.revoke(id)?;
         let affected = conn.execute("DELETE FROM database_connections WHERE id = ?1", [id])?;
         Ok(affected > 0)
     }
@@ -1095,6 +1108,9 @@ impl Database {
             return Ok(None);
         }
         let connection = read_written_database_connection(&tx, id, credentials_ref)?;
+        // 持有连接锁，提交前关闭旧通道，避免提交后至通知前仍能交付。提交失败也需重签。
+        #[cfg(feature = "mqtt-observation")]
+        self.mqtt_epochs.revoke(id)?;
         tx.commit()?;
         Ok(Some(connection))
     }

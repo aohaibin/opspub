@@ -21,9 +21,9 @@ const TOPIC: &str = "fixture/allowed";
 
 struct Fixture {
     db: Arc<Database>,
-    connection: DatabaseConnection,
+    snapshot: SavedSnapshot,
     _authority: watch::Sender<Option<ConnectionVersion>>,
-    live: watch::Receiver<Option<ConnectionVersion>>,
+    live: BoundAuthority,
     version: ConnectionVersion,
     scope: AuthorizationScope,
 }
@@ -35,6 +35,10 @@ impl Fixture {
 
     fn saved(host: &str, port: u16) -> Self {
         let db = Database::init(":memory:").expect("database");
+        Self::with_db(db, host, port)
+    }
+
+    fn with_db(db: Database, host: &str, port: u16) -> Self {
         let capabilities = serde_json::to_string(&ResourceCapabilities {
             test_connection: true,
             execute_read: true,
@@ -67,17 +71,18 @@ impl Fixture {
                 |_| Ok(()),
             )
             .expect("fixture connection");
-        let (connection, version) = saved_snapshot(&db, connection.id).expect("saved snapshot");
+        let connection = saved_snapshot(&db, connection.id).expect("saved snapshot");
+        let version = connection.version;
         let scope = AuthorizationScope::new(
             [ReadOperation::TestConnection, ReadOperation::InspectObject],
             [],
             [(TOPIC_SCOPE.into(), TOPIC.into())],
         )
         .expect("scope");
-        let (authority, live) = watch::channel(Some(version));
+        let (authority, live) = connection.bind().expect("live snapshot");
         Self {
             db: Arc::new(db),
-            connection,
+            snapshot: connection,
             version,
             scope,
             _authority: authority,
@@ -98,13 +103,131 @@ impl Fixture {
         let entry =
             keyring::Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
         super::super::write_password(&entry, SYNTHETIC).expect("mock credential");
-        PreparedCredential::load(&self.connection, self.version, |reference| {
+        PreparedCredential::load(&self.snapshot, |reference| {
             assert!(reference.required && reference.owned);
-            assert_eq!(reference.account, self.connection.credentials_ref);
+            assert_eq!(reference.account, self.snapshot.connection.credentials_ref);
             super::super::read_password(&entry, true)
         })
         .expect("prepared")
     }
+
+    fn edit(&self, rotate: bool) {
+        let row = &self.snapshot.connection;
+        let account = if rotate {
+            super::super::versioned_credential_account(row.id)
+        } else {
+            row.credentials_ref.clone()
+        };
+        self.db
+            .update_database_connection(
+                row.id,
+                "edited",
+                0,
+                "mqtt",
+                &row.host,
+                row.port,
+                &row.username,
+                "",
+                0,
+                false,
+                "",
+                "",
+                false,
+                "default",
+                "message-queue",
+                "native",
+                &serde_json::to_string(&row.capabilities).expect("capabilities"),
+                DRIVER,
+                "",
+                &account,
+                &row.tls_config,
+            )
+            .expect("edit")
+            .expect("existing row");
+    }
+}
+
+#[test]
+fn saved_change_during_preparation_rejects_password_and_late_binding() {
+    for rotate in [false, true] {
+        let fixture = Fixture::saved("127.0.0.1", 8883);
+        let before = &fixture.snapshot;
+        let result = PreparedCredential::load_saved(&fixture.db, before, |_| {
+            fixture.edit(rotate);
+            Ok(Some(DatabasePassword(SYNTHETIC.into())))
+        });
+        assert!(matches!(result, Err(AppError::ResourceAuthRequired(_))));
+        assert!(!before.epoch.current());
+        assert!(before.bind().is_err());
+        let after = saved_snapshot(&fixture.db, fixture.version.id).expect("fresh");
+        assert!(after.version.config_generation > before.version.config_generation);
+        assert_eq!(
+            after.version.credential_generation > before.version.credential_generation,
+            rotate
+        );
+        assert!(after.epoch.current());
+    }
+}
+
+#[tokio::test]
+async fn saved_restore_same_versions_never_revives_approval_grant_or_credential() {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("restore.db");
+    let db = Database::init(path.to_str().expect("path")).expect("db");
+    let fixture = Fixture::with_db(db, "127.0.0.1", 8883);
+    let backup = fixture.db.export_snapshot().expect("backup");
+    let expiry = std::time::Instant::now() + Duration::from_secs(120);
+    let policy = fixture.policy(expiry);
+    let subject = AuthenticatedSubject {
+        id: policy.subject_id,
+        permissions: &[ReadOperation::TestConnection],
+        valid_until: expiry,
+    };
+    let trust = Trust {
+        audit_subject: 1,
+        subject: &subject,
+        policy: &policy,
+        version: fixture.version,
+        live: &fixture.live,
+    };
+    let service = MqttObservationService::default();
+    let old = &fixture.snapshot;
+    let credential = fixture.credential();
+    let reference = service.issue(old, &trust, None, Some(MAX_MS)).expect("old");
+    // 只改工作区的其他数据。ID、配置、凭据及两个 SQLite 版本始终完全相同。
+    fixture.db.set_config("fixture", "newer").expect("newer");
+    fixture.db.restore_snapshot(&backup).expect("restore");
+    let fresh = saved_snapshot(&fixture.db, fixture.version.id).expect("restored");
+    assert!(fresh.version == old.version);
+    assert!(validate_broker(&fresh.connection, false).expect("broker") == credential.broker);
+    assert!(old.bind().is_err());
+    assert!(PreparedCredential::load_saved(&fixture.db, old, |_| panic!("old read")).is_err());
+    assert!(service.issue(old, &trust, None, None).is_err());
+    assert!(service.issue(&fresh, &trust, None, None).is_err());
+    assert!(matches!(
+        service
+            .run(&trust, reference, &CancellationToken::new(), None)
+            .await,
+        Err(AppError::ResourceAuthRequired(_))
+    ));
+
+    let (_authority, live) = fresh.bind().expect("rebind");
+    let new_trust = Trust {
+        live: &live,
+        ..trust
+    };
+    assert!(service.issue(old, &new_trust, None, None).is_err());
+    let reference = service
+        .issue(&fresh, &new_trust, None, None)
+        .expect("reissue");
+    let next = PreparedCredential::load_saved(&fixture.db, &fresh, |_| {
+        Ok(Some(DatabasePassword(SYNTHETIC.into())))
+    })
+    .expect("reprepare");
+    let grants = service.pending.lock().expect("pending");
+    let grant = grants.get(&String::from(reference)).expect("live grant");
+    assert!(!credential.matches(grant));
+    assert!(next.matches(grant));
 }
 
 #[test]
@@ -121,18 +244,172 @@ fn saved_snapshot_checks_both_generations_before_credential_access() {
             ..version
         },
     ] {
+        let mut stale_snapshot = fixture.snapshot.clone();
+        stale_snapshot.version = stale;
         assert!(matches!(
-            PreparedCredential::load_saved(&fixture.db, stale, |_| panic!("stale read")),
+            PreparedCredential::load_saved(&fixture.db, &stale_snapshot, |_| panic!("stale read")),
             Err(AppError::ResourceAuthRequired(_))
         ));
     }
     let read = Cell::new(false);
-    let result = PreparedCredential::load_saved(&fixture.db, version, |reference| {
-        assert_eq!(reference.account, fixture.connection.credentials_ref);
+    let result = PreparedCredential::load_saved(&fixture.db, &fixture.snapshot, |reference| {
+        assert_eq!(
+            reference.account,
+            fixture.snapshot.connection.credentials_ref
+        );
         read.set(true);
         Ok(None)
     });
     assert!(read.get() && result.is_err());
+}
+
+#[tokio::test]
+async fn saved_edit_after_collection_receipt_prevents_delivery() {
+    let _serial = AUDIT_FIXTURE.lock().await;
+    let dir = tempfile::tempdir().expect("temp");
+    let mut journal = Journal::open(&dir.path().join("audit.sqlite")).expect("journal");
+    for edit in [false, true] {
+        let fixture = Fixture::saved("127.0.0.1", 8883);
+        let id = Uuid::new_v4();
+        let (pending, permit) = journal
+            .begin(id, 1, fixture.version.id, ReadOperation::InspectObject)
+            .expect("begin");
+        let (terminal, rx) = oneshot::channel();
+        let budget = Budget {
+            cancel: None,
+            deadline: Instant::now() + Duration::from_secs(30),
+            live: Some(&fixture.live.host),
+            epoch: Some(&fixture.live.epoch),
+        };
+        let mut collected = Observation::ended(End::MessageLimit);
+        collected.subscribed = true;
+        collected
+            .messages
+            .push(mqtt_protocol::Message::Binary { byte_length: 1 });
+        collected.raw_bytes = 1;
+        let finish =
+            MqttObservationService::finish(id, budget, permit, terminal, collected, || {
+                budget.check().map_err(|_| denied())
+            });
+        let host = async {
+            let terminal = rx.await.expect("terminal");
+            assert_eq!(terminal.collection, Ok(()));
+            assert!(terminal.summary.contains("count=1 bytes=1"));
+            let receipt = pending.finish(terminal.collection).expect("persist");
+            assert!(terminal.persisted.send(receipt).is_ok());
+            // 在交还执行权前改配，确保回执与撤权同时就绪。
+            if edit {
+                fixture.edit(false);
+            }
+        };
+        let (outcome, ()) = tokio::join!(finish, host);
+        if edit {
+            assert!(outcome.is_err());
+        } else {
+            assert_eq!(outcome.expect("deliver").messages.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn saved_delete_wakes_stalled_admission_without_host_reply() {
+    let fixture = Fixture::saved("127.0.0.1", 8883);
+    let db = Arc::clone(&fixture.db);
+    let id = fixture.version.id;
+    let (attempt, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let expiry = std::time::Instant::now() + Duration::from_secs(60);
+        let policy = fixture.policy(expiry);
+        let subject = AuthenticatedSubject {
+            id: policy.subject_id,
+            permissions: &[ReadOperation::TestConnection],
+            valid_until: expiry,
+        };
+        let trust = Trust {
+            audit_subject: 1,
+            subject: &subject,
+            policy: &policy,
+            version: fixture.version,
+            live: &fixture.live,
+        };
+        let service = MqttObservationService::default();
+        let reference = service
+            .issue(&fixture.snapshot, &trust, None, Some(MAX_MS))
+            .expect("reference");
+        let (tls, _) = tls_pair();
+        service
+            .run(
+                &trust,
+                reference,
+                &CancellationToken::new(),
+                Some(Host { tls: &tls, attempt }),
+            )
+            .await
+    });
+    let waiting = rx.await.expect("admission");
+    assert!(!waiting.approved.is_closed());
+    assert!(db.delete_database_connection(id).expect("delete"));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("wake")
+            .expect("task"),
+        Err(AppError::ResourceAuthRequired(_))
+    ));
+    assert!(waiting.approved.is_closed());
+    assert!(saved_snapshot(&db, id).is_err());
+}
+
+#[tokio::test]
+async fn saved_rotation_wakes_waiting_protocol_and_discards_buffered_message() {
+    let fixture = Fixture::saved("127.0.0.1", 8883);
+    let live = fixture.live.clone();
+    let (client, mut stream) = duplex(1024);
+    let (seen, received) = oneshot::channel();
+    // 单独任务等待下一帧，没有宿主通知或对端写入可代替 DAO 撤权唤醒它。
+    let task = tokio::spawn(async move {
+        let seen = Mutex::new(Some(seen));
+        mqtt_protocol::run(
+            async { Ok(client) },
+            Session {
+                topic: Some(TOPIC),
+                username: "fixture-account",
+                password: Some(SYNTHETIC),
+                budget: Budget {
+                    cancel: None,
+                    deadline: Instant::now() + Duration::from_secs(30),
+                    live: Some(&live.host),
+                    epoch: Some(&live.epoch),
+                },
+            },
+            |active| async move { active.check() },
+            |_| {
+                seen.lock()
+                    .expect("seen")
+                    .take()
+                    .expect("one message")
+                    .send(())
+                    .expect("seen");
+                Ok("[REDACTED]".into())
+            },
+        )
+        .await
+    });
+    timeout(Duration::from_secs(2), async {
+        send_fixture_frames(&mut stream, true).await;
+        received.await.expect("projected");
+        fixture.edit(true);
+        let result = task.await.expect("protocol");
+        assert_eq!(result.end, End::AuthorizationChanged);
+        assert!(result.subscribed && result.disconnected_cleanly);
+        assert!(result.messages.is_empty() && result.raw_bytes == 0);
+        assert!(matches!(
+            next_packet(&mut stream).await,
+            Packet::Disconnect(_)
+        ));
+    })
+    .await
+    .expect("wake before protocol deadline");
 }
 
 #[tokio::test]
@@ -161,27 +438,22 @@ async fn saved_capabilities_and_exact_scope_gate_reference_issuance() {
         "$queue/topic",
     ] {
         assert!(service
-            .issue(&fixture.connection, &trust, Some(topic.into()), None)
+            .issue(&fixture.snapshot, &trust, Some(topic.into()), None)
             .is_err());
     }
     assert!(service
-        .issue(
-            &fixture.connection,
-            &trust,
-            Some(TOPIC.into()),
-            Some(30_001)
-        )
+        .issue(&fixture.snapshot, &trust, Some(TOPIC.into()), Some(30_001))
         .is_err());
     assert!(service
-        .issue(&fixture.connection, &trust, Some(TOPIC.into()), None)
+        .issue(&fixture.snapshot, &trust, Some(TOPIC.into()), None)
         .is_ok());
-    let mut no_read = fixture.connection.clone();
-    no_read.capabilities.execute_read = false;
+    let mut no_read = fixture.snapshot.clone();
+    no_read.connection.capabilities.execute_read = false;
     assert!(service
         .issue(&no_read, &trust, Some(TOPIC.into()), None)
         .is_err());
     assert!(service.issue(&no_read, &trust, None, None).is_ok());
-    no_read.capabilities.test_connection = false;
+    no_read.connection.capabilities.test_connection = false;
     assert!(service.issue(&no_read, &trust, None, None).is_err());
 }
 
@@ -204,15 +476,13 @@ async fn hostname_without_bounded_dns_never_requests_approval_or_credentials() {
     };
     let service = MqttObservationService::default();
     let (tls, _) = tls_pair();
-    assert!(
-        PreparedCredential::load(&fixture.connection, fixture.version, |_| {
-            panic!("no credential lookup for unresolved hostname")
-        })
-        .is_err()
-    );
+    assert!(PreparedCredential::load(&fixture.snapshot, |_| {
+        panic!("no credential lookup for unresolved hostname")
+    })
+    .is_err());
     for topic in [None, Some(TOPIC.into())] {
         let reference = service
-            .issue(&fixture.connection, &trust, topic, None)
+            .issue(&fixture.snapshot, &trust, topic, None)
             .expect("issue");
         let (attempt, rx) = oneshot::channel();
         let result = service
@@ -252,10 +522,10 @@ async fn changed_audit_subject_or_late_redemption_cannot_request_approval() {
         ..trust
     };
     assert!(service
-        .issue(&fixture.connection, &invalid, None, None)
+        .issue(&fixture.snapshot, &invalid, None, None)
         .is_err());
     let reference = service
-        .issue(&fixture.connection, &trust, None, None)
+        .issue(&fixture.snapshot, &trust, None, None)
         .expect("issue");
     let changed = Trust {
         audit_subject: 2,
@@ -270,7 +540,7 @@ async fn changed_audit_subject_or_late_redemption_cannot_request_approval() {
     let (tls, _) = tls_pair();
     let (attempt, rx) = oneshot::channel();
     let reference = service
-        .issue(&fixture.connection, &trust, None, Some(200))
+        .issue(&fixture.snapshot, &trust, None, Some(200))
         .expect("issue");
     tokio::time::sleep(Duration::from_millis(210)).await;
     assert!(service
@@ -337,7 +607,7 @@ async fn stale_generations_are_denied_before_credentials_and_transport() {
         },
     ] {
         let reference = service
-            .issue(&fixture.connection, &trust, Some(TOPIC.into()), None)
+            .issue(&fixture.snapshot, &trust, Some(TOPIC.into()), None)
             .expect("reference");
         let changed = ResourcePolicy {
             connection: version,
@@ -377,7 +647,7 @@ async fn reference_is_single_use_and_rejection_leaves_no_audit() {
         live: &fixture.live,
     };
     let reference = service
-        .issue(&fixture.connection, &trust, Some(TOPIC.into()), None)
+        .issue(&fixture.snapshot, &trust, Some(TOPIC.into()), None)
         .expect("reference");
     let handle = String::from(reference);
     let cancel = CancellationToken::new();
@@ -415,7 +685,7 @@ async fn pre_cancelled_reference_avoids_credentials_and_transport() {
         live: &fixture.live,
     };
     let reference = service
-        .issue(&fixture.connection, &trust, None, None)
+        .issue(&fixture.snapshot, &trust, None, None)
         .expect("reference");
     let cancel = CancellationToken::new();
     cancel.cancel();
@@ -442,11 +712,11 @@ async fn unsupported_credential_path_releases_single_use_grant() {
         live: &fixture.live,
     };
     let service = MqttObservationService::default();
-    let mut connection = fixture.connection.clone();
-    connection.username = "fixture-account".into();
-    connection.credentials_ref = "fixture-credential-ref".into();
+    let mut snapshot = fixture.snapshot.clone();
+    snapshot.connection.username = "fixture-account".into();
+    snapshot.connection.credentials_ref = "fixture-credential-ref".into();
     let reference = service
-        .issue(&connection, &trust, None, Some(500))
+        .issue(&snapshot, &trust, None, Some(500))
         .expect("reference");
     assert!(matches!(
         service
@@ -477,6 +747,7 @@ async fn assert_no_connect_after_recheck_timeout() {
                 cancel: None,
                 deadline,
                 live: None,
+                epoch: None,
             },
         },
         |_| {
@@ -571,7 +842,7 @@ async fn blocked_sync_dependency_is_never_acquired_by_observation() {
     let start = Instant::now();
     let reference = service
         .issue(
-            &fixture.connection,
+            &fixture.snapshot,
             &trust,
             None,
             Some(duration.as_millis() as u64),
@@ -627,7 +898,7 @@ async fn blocked_sync_dependency_is_never_acquired_by_observation() {
     assert_eq!(connections.len(), 1, "temporary credential row rolled back");
     assert_eq!(
         connections[0].credentials_ref,
-        fixture.connection.credentials_ref
+        fixture.snapshot.connection.credentials_ref
     );
 }
 
@@ -709,6 +980,17 @@ async fn next_packet(stream: &mut (impl AsyncRead + Unpin)) -> Packet {
 async fn serve(listener: &TcpListener, tls: tokio_rustls::TlsAcceptor, observe: bool) {
     let (tcp, _) = listener.accept().await.expect("loopback");
     let mut stream = tls.accept(tcp).await.expect("TLS");
+    send_fixture_frames(&mut stream, observe).await;
+    assert!(matches!(
+        next_packet(&mut stream).await,
+        Packet::Disconnect(_)
+    ));
+}
+
+async fn send_fixture_frames(
+    mut stream: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
+    observe: bool,
+) {
     let Packet::Connect(connect, None, Some(login)) = next_packet(&mut stream).await else {
         panic!("expected authenticated CONNECT without will")
     };
@@ -744,10 +1026,6 @@ async fn serve(listener: &TcpListener, tls: tokio_rustls::TlsAcceptor, observe: 
         frames.extend_from_slice(SYNTHETIC.as_bytes());
         stream.write_all(&frames).await.expect("suback and publish");
     }
-    assert!(matches!(
-        next_packet(&mut stream).await,
-        Packet::Disconnect(_)
-    ));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -817,7 +1095,7 @@ async fn exercise(mode: Mode, ms: u64) -> Result<Observation, AppError> {
     let start = Instant::now();
     let reference = service
         .issue(
-            &fixture.connection,
+            &fixture.snapshot,
             &trust,
             observe.then(|| TOPIC.into()),
             Some(ms),
@@ -1151,7 +1429,7 @@ async fn dropped_run_and_lost_terminal_recover_interrupted_before_readmission() 
             let cancel = CancellationToken::new();
             let (attempt, request) = oneshot::channel();
             let reference = service
-                .issue(&fixture.connection, &trust, None, None)
+                .issue(&fixture.snapshot, &trust, None, None)
                 .expect("issue");
             let mut run = Box::pin(service.run(
                 &trust,
@@ -1241,17 +1519,14 @@ async fn full_budget_stalled_admission_never_opens_transport() {
 fn reject_shared_credential_and_unsafe_route_before_reading_keyring() {
     let fixture = Fixture::saved("127.0.0.1", 8883);
     for change in 0..5 {
-        let mut saved = fixture.connection.clone();
+        let mut saved = fixture.snapshot.clone();
         match change {
-            0 => saved.credentials_ref = "resource-shared".into(),
-            1 => saved.credentials_ref.clear(),
-            2 => saved.ssh_tunnel = true,
-            3 => saved.tls_config = r#"{"enabled":true,"verify":false}"#.into(),
-            _ => saved.username.clear(),
+            0 => saved.connection.credentials_ref = "resource-shared".into(),
+            1 => saved.connection.credentials_ref.clear(),
+            2 => saved.connection.ssh_tunnel = true,
+            3 => saved.connection.tls_config = r#"{"enabled":true,"verify":false}"#.into(),
+            _ => saved.connection.username.clear(),
         }
-        assert!(
-            PreparedCredential::load(&saved, fixture.version, |_| panic!("credential access"))
-                .is_err()
-        );
+        assert!(PreparedCredential::load(&saved, |_| panic!("credential access")).is_err());
     }
 }

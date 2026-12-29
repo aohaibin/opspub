@@ -171,6 +171,8 @@ mod tests {
         let conn = Connection::open_in_memory().expect("open database");
         schema::migrate(&conn).expect("migrate database");
         Database {
+            #[cfg(feature = "mqtt-observation")]
+            mqtt_epochs: Default::default(),
             conn: Mutex::new(conn),
             path: std::path::PathBuf::new(),
         }

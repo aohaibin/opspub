@@ -1063,6 +1063,8 @@ mod tests {
         )
         .expect("token");
         Database {
+            #[cfg(feature = "mqtt-observation")]
+            mqtt_epochs: Default::default(),
             conn: Mutex::new(conn),
             path: std::path::PathBuf::new(),
         }

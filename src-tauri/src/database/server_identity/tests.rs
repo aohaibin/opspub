@@ -14,6 +14,8 @@ fn fixture_db() -> Database {
     let conn = Connection::open_in_memory().expect("synthetic SQLite");
     migrate(&conn).expect("schema");
     Database {
+        #[cfg(feature = "mqtt-observation")]
+        mqtt_epochs: Default::default(),
         conn: std::sync::Mutex::new(conn),
         path: Default::default(),
     }

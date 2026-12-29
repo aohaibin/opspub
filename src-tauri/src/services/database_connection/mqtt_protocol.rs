@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::database::MqttEpoch;
 use crate::services::database_agent::host_policy::ConnectionVersion;
 
 const MAX_PACKET: usize = 64 * 1024;
@@ -178,6 +179,7 @@ async fn load_roots<T: Send + 'static>(
         cancel: Some(cancel),
         deadline,
         live: None,
+        epoch: None,
     };
     budget.check()?;
     let mut loader = tokio::task::spawn_blocking(load);
@@ -237,6 +239,7 @@ pub(super) struct Budget<'a> {
     pub(super) deadline: Instant,
     /// 每次变更或发送端关闭都使已经签发的引用失效。
     pub(super) live: Option<&'a watch::Receiver<Option<ConnectionVersion>>>,
+    pub(super) epoch: Option<&'a MqttEpoch>,
 }
 
 impl Budget<'_> {
@@ -244,6 +247,7 @@ impl Budget<'_> {
         if self
             .live
             .is_some_and(|live| !matches!(live.has_changed(), Ok(false)))
+            || self.epoch.is_some_and(|epoch| !epoch.current())
         {
             return Err(End::AuthorizationChanged);
         }
@@ -265,6 +269,12 @@ impl Budget<'_> {
         self.check()?;
         let result = tokio::select! {
             biased;
+            _ = async {
+                match self.epoch {
+                    Some(epoch) => epoch.revoked().await,
+                    None => std::future::pending().await,
+                }
+            } => return Err(End::AuthorizationChanged),
             _ = async {
                 match self.live {
                     Some(live) => { let _ = live.clone().changed().await; }

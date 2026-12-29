@@ -77,6 +77,8 @@ fn same_second_edits_rotation_and_request_replay_use_distinct_versions() {
     let initial = snapshot(&db, row.id);
     add(&db, request, |_| panic!("replay must not write")).expect("replay");
     assert_eq!(versions(&snapshot(&db, row.id)), versions(&initial));
+    #[cfg(feature = "mqtt-observation")]
+    assert!(initial.epoch.matches(&snapshot(&db, row.id).epoch));
 
     // 固定时间字段，跨整秒运行也能验证 A → B → A 不能恢复旧版本。
     db.conn
@@ -148,6 +150,71 @@ fn failed_prepare_and_deferred_commit_roll_back_both_generations_and_connection(
     assert_eq!(versions(&before), versions(&after));
     assert_eq!(after.connection.host, row.host);
     assert_eq!(after.connection.credentials_ref, row.credentials_ref);
+    #[cfg(feature = "mqtt-observation")]
+    {
+        assert!(!before.epoch.current());
+        assert!(after.epoch.current());
+    }
+}
+
+#[cfg(feature = "mqtt-observation")]
+#[test]
+fn edit_and_delete_only_revoke_their_own_connection() {
+    let db = Database::init(":memory:").expect("fixture");
+    let one = add(&db, None, |_| Ok(())).expect("one");
+    let before = snapshot(&db, one.id);
+    let two = add(&db, None, |_| Ok(())).expect("two");
+    let other = snapshot(&db, two.id);
+    assert!(before.epoch.current());
+    update(&db, one.id, "b.invalid", &one.credentials_ref).expect("edit");
+    assert!(!before.epoch.current());
+    let changed = snapshot(&db, one.id);
+    assert!(db.delete_database_connection(one.id).expect("delete"));
+    assert!(!changed.epoch.current());
+    assert!(other.epoch.matches(&snapshot(&db, two.id).epoch));
+}
+
+#[cfg(feature = "mqtt-observation")]
+#[tokio::test]
+async fn restore_snapshot_revokes_before_sqlite_and_rollback_requires_new_bindings() {
+    use std::{sync::Arc, time::Duration};
+
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("restore.db");
+    let db = Arc::new(Database::init(path.to_str().expect("path")).expect("fixture"));
+    let one = add(&db, None, |_| Ok(())).expect("one");
+    let two = add(&db, None, |_| Ok(())).expect("two");
+    let bytes = db.export_snapshot().expect("backup");
+    update(&db, one.id, "b.invalid", &one.credentials_ref).expect("changed");
+    let before = snapshot(&db, one.id);
+    let other = snapshot(&db, two.id);
+
+    // 把恢复停在获取目标连接之前，核实旧工作已获通知，新绑定无须等 SQLite 解锁。
+    let conn = db.conn.lock().expect("block target");
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER reject_restore BEFORE INSERT ON database_connections
+         BEGIN SELECT RAISE(ABORT, 'fixture copy failure'); END;",
+    )
+    .expect("reject restored rows");
+    let target = Arc::clone(&db);
+    let restore = std::thread::spawn(move || target.restore_snapshot(&bytes));
+    tokio::time::timeout(Duration::from_secs(3), before.epoch.revoked())
+        .await
+        .expect("revoked before restore acquired connection");
+    assert!(db.mqtt_epochs.available().is_err());
+    assert!(!other.epoch.current());
+    assert!(db.mqtt_snapshot(one.id).is_err());
+    assert!(db.restore_snapshot(b"overlap").is_err());
+    assert!(db.mqtt_epochs.available().is_err());
+    drop(conn);
+    assert!(restore.join().expect("restore worker").is_err());
+    let after = snapshot(&db, one.id);
+    assert_eq!(versions(&after), versions(&before));
+    assert_eq!(after.connection.host, "b.invalid");
+    assert!(after.epoch.current() && !before.epoch.current());
+    assert!(db.restore_snapshot(b"invalid").is_err());
+    assert!(!after.epoch.current());
+    assert!(snapshot(&db, one.id).epoch.current());
 }
 
 #[test]

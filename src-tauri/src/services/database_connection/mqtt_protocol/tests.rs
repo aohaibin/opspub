@@ -107,6 +107,7 @@ async fn observe(
                 cancel: Some(cancel),
                 deadline: Instant::now() + Duration::from_millis(duration_ms),
                 live: None,
+                epoch: None,
             },
         },
         |_| async { Ok(()) },
@@ -277,6 +278,7 @@ async fn tls_failure_is_reported_without_mqtt_or_retry() {
                     cancel: Some(&cancel),
                     deadline: Instant::now() + Duration::from_secs(2),
                     live: None,
+                    epoch: None,
                 },
             },
             |_| async { Ok(()) },
@@ -409,7 +411,8 @@ async fn live_revocation_or_generation_change_discards_buffer_and_disconnects() 
                     budget: Budget {
                         cancel: None,
                         deadline: Instant::now() + Duration::from_secs(2),
-                        live: Some(&live)
+                        live: Some(&live),
+                        epoch: None,
                     },
                 },
                 |_| async { Ok(()) },

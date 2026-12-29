@@ -53,6 +53,8 @@ pub enum DriverError {
     VersionConflict,
     #[error("未登记该驱动版本")]
     VersionMissing,
+    #[error("指定的驱动版本当前未激活")]
+    VersionInactive,
     #[error("只能回滚到此驱动以前激活过的版本")]
     RollbackUnavailable,
     #[error("驱动包必须非空且不超过 512 MiB")]
@@ -78,6 +80,7 @@ impl DriverError {
             Self::DigestMismatch => "DRIVER_DIGEST_MISMATCH",
             Self::VersionConflict => "DRIVER_VERSION_CONFLICT",
             Self::VersionMissing => "DRIVER_VERSION_MISSING",
+            Self::VersionInactive => "DRIVER_VERSION_INACTIVE",
             Self::RollbackUnavailable => "DRIVER_ROLLBACK_UNAVAILABLE",
             Self::InvalidSize => "DRIVER_INVALID_SIZE",
             Self::CatalogInvalid => "DRIVER_CATALOG_INVALID",
@@ -95,9 +98,8 @@ impl From<io::Error> for DriverError {
 
 impl DriverVersionKey {
     pub fn validated(&self) -> Result<Self, DriverError> {
-        let valid_id = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
         let valid_version = |byte: u8| byte.is_ascii_alphanumeric();
-        if !valid_label(&self.driver_id, valid_id, b"-_")
+        if !valid_id(&self.driver_id)
             || !valid_label(&self.version, valid_version, b"._-+")
             || self.sha256.len() != 64
             || !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -110,6 +112,11 @@ impl DriverVersionKey {
             sha256: self.sha256.to_ascii_lowercase(),
         })
     }
+}
+
+fn valid_id(value: &str) -> bool {
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    valid_label(value, alphanumeric, b"-_")
 }
 
 fn valid_label(value: &str, alphanumeric: impl Fn(u8) -> bool, punctuation: &[u8]) -> bool {
@@ -175,6 +182,14 @@ impl Catalog {
     }
 }
 
+/// 由宿主独立固定类型与包的对应关系。清单没有引擎字段，不能从清单或导入请求推导此配置。
+pub(super) struct TrustedDriverPin {
+    pub(super) engine: &'static str,
+    pub(super) driver_id: &'static str,
+    pub(super) version: &'static str,
+    pub(super) sha256: &'static str,
+}
+
 #[derive(Default)]
 pub struct DatabaseDriverService {
     // 桌面实例独占其应用数据目录。串行化清单的读改写，避免并发请求覆盖彼此。
@@ -233,6 +248,52 @@ impl DatabaseDriverService {
                 .cmp(&(&right.package.driver_id, &right.package.version))
         });
         Ok(versions)
+    }
+
+    /// 只核验本次读取的活动项与包内容。结果不授权加载，后续使用时仍须核验实际加载的字节。
+    pub(super) fn preflight_active(
+        &self,
+        app_data: &Path,
+        engine: &str,
+        driver_id: &str,
+        pin: &TrustedDriverPin,
+    ) -> Result<(), DriverError> {
+        if engine != pin.engine || driver_id != pin.driver_id || !valid_id(engine) {
+            return Err(DriverError::InvalidMetadata);
+        }
+        let key = DriverVersionKey {
+            driver_id: pin.driver_id.into(),
+            version: pin.version.into(),
+            sha256: pin.sha256.into(),
+        }
+        .validated()?;
+        let _guard = self.operation.try_lock().map_err(|_| DriverError::Busy)?;
+        #[cfg(unix)]
+        {
+            let _ = (app_data, key);
+            Err(DriverError::StorageUnsupported)
+        }
+        #[cfg(windows)]
+        {
+            // Windows verbatim 路径在 join 时会折叠父目录跳转，须先检查原始目录。
+            if app_data
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(DriverError::InvalidPath);
+            }
+            // 只读取可执行激活操作的本机 NTFS 存储，预检不得创建目录或改写清单。
+            let store = Store {
+                directory: PinnedNtfsDirectory::pin_existing(&app_data.join(STORE_DIR))?,
+            };
+            let catalog = store.load()?;
+            let index = catalog.position(&key)?.ok_or(DriverError::VersionMissing)?;
+            if catalog.active.get(&key.driver_id) != Some(&key.version) {
+                return Err(DriverError::VersionInactive);
+            }
+            store.verify_package(&key, catalog.versions[index].size_bytes)?;
+            Ok(())
+        }
     }
 
     pub fn import(

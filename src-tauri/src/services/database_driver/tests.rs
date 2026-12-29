@@ -6,6 +6,14 @@ const SAMPLE: &[u8] = b"\x00\x01\x02\xff";
 const OTHER: &[u8] = b"\x05\x04\x03\x00";
 const WINDOW: &str = "database";
 
+// 宿主预期值独立于清单与导入请求，即使同时替换登记摘要和包内容也不能改变它。
+const PIN: TrustedDriverPin = TrustedDriverPin {
+    engine: "fixture",
+    driver_id: "fixture-jdbc",
+    version: "1",
+    sha256: "3d1f57c984978ef98a18378c8166c1cb8ede02c03eeb6aee7e2f121dfeee3e56",
+};
+
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CommitPoint {
@@ -118,6 +126,11 @@ impl Fixture {
         self.app_data.join(STORE_DIR)
     }
 
+    fn preflight(&self) -> Result<(), DriverError> {
+        self.service
+            .preflight_active(&self.app_data, "fixture", "fixture-jdbc", &PIN)
+    }
+
     #[cfg(windows)]
     fn assert_active(&self, service: &DatabaseDriverService, version: &str) {
         let versions = service.list(&self.app_data).expect("read catalog");
@@ -133,6 +146,111 @@ impl Fixture {
             .finish_selection(owner, session, Some(path), &self.app_data)
             .map(|selection| selection.expect("picker accepted source"))
     }
+}
+
+#[test]
+fn preflight_checks_host_binding_before_reading_storage() {
+    let fixture = Fixture::new();
+    let check = |engine, id, pin| {
+        fixture
+            .service
+            .preflight_active(&fixture.app_data, engine, id, pin)
+    };
+    assert_eq!(
+        check("other", PIN.driver_id, &PIN),
+        Err(DriverError::InvalidMetadata)
+    );
+    assert_eq!(
+        check(PIN.engine, "other-jdbc", &PIN),
+        Err(DriverError::InvalidMetadata)
+    );
+    let invalid = TrustedDriverPin {
+        sha256: "../bad",
+        ..PIN
+    };
+    assert_eq!(
+        check(PIN.engine, PIN.driver_id, &invalid),
+        Err(DriverError::InvalidMetadata)
+    );
+    #[cfg(windows)]
+    assert_eq!(fixture.preflight(), Err(DriverError::PackageMissing));
+    #[cfg(unix)]
+    assert_eq!(fixture.preflight(), Err(DriverError::StorageUnsupported));
+    assert!(!fixture.root().exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn preflight_requires_the_pinned_version_to_be_currently_active() {
+    let fixture = Fixture::new();
+    let first = fixture.import("1", SAMPLE);
+    assert_eq!(fixture.preflight(), Err(DriverError::VersionInactive));
+    fixture.select(&first, false).expect("activate first");
+    assert_eq!(fixture.preflight(), Ok(()));
+    // 即使两版共用同一文件，也必须重新解析当前激活项。
+    let second = fixture.import("2", SAMPLE);
+    fixture.select(&second, false).expect("activate second");
+    assert_eq!(fixture.preflight(), Err(DriverError::VersionInactive));
+    fixture.select(&first, true).expect("restore first");
+    assert_eq!(fixture.preflight(), Ok(()));
+}
+
+#[cfg(windows)]
+#[test]
+fn preflight_rehashes_each_snapshot_and_rejects_missing_or_linked_packages() {
+    let fixture = Fixture::new();
+    let key = fixture.import("1", SAMPLE);
+    fixture.select(&key, false).expect("activate fixture");
+    let package = fixture.root().join(package_name(&key.sha256));
+    let catalog = fixture.root().join(CATALOG_FILE);
+    let original = fs::read(&catalog).expect("snapshot catalog");
+    assert_eq!(fixture.preflight(), Ok(()));
+    let traversal = format!(r"{}\..\app", fixture.app_data.display());
+    assert_eq!(
+        fixture
+            .service
+            .preflight_active(Path::new(&traversal), PIN.engine, PIN.driver_id, &PIN),
+        Err(DriverError::InvalidPath)
+    );
+    for replacement in [OTHER, &SAMPLE[..2]] {
+        fs::write(&package, replacement).expect("change synthetic bytes");
+        assert_eq!(fixture.preflight(), Err(DriverError::DigestMismatch));
+    }
+    fs::remove_file(&package).expect("remove synthetic package");
+    assert_eq!(fixture.preflight(), Err(DriverError::PackageMissing));
+    fs::hard_link(&fixture.source, &package).expect("link intact synthetic bytes");
+    assert_eq!(fixture.preflight(), Err(DriverError::InvalidPath));
+    assert_eq!(fs::read(catalog).expect("unchanged catalog"), original);
+}
+
+#[cfg(windows)]
+#[test]
+fn preflight_rejects_a_different_valid_package_under_the_pinned_version() {
+    let fixture = Fixture::new();
+    let key = fixture.import("1", OTHER);
+    fixture.select(&key, false).expect("activate other bytes");
+    assert_eq!(fixture.preflight(), Err(DriverError::VersionConflict));
+}
+
+#[cfg(windows)]
+#[test]
+fn preflight_rejects_an_inconsistent_or_linked_catalog() {
+    let fixture = Fixture::new();
+    let key = fixture.import("1", SAMPLE);
+    fixture.select(&key, false).expect("activate fixture");
+    let catalog = fixture.root().join(CATALOG_FILE);
+    let original = fs::read(&catalog).expect("read catalog");
+    let mut changed: Catalog = serde_json::from_slice(&original).expect("parse catalog");
+    for (authorized, was_activated) in [(false, true), (true, false)] {
+        changed.versions[0].authorized = authorized;
+        changed.versions[0].was_activated = was_activated;
+        let bytes = serde_json::to_vec(&changed).expect("serialize synthetic catalog");
+        fs::write(&catalog, bytes).expect("invalidate active registration");
+        assert_eq!(fixture.preflight(), Err(DriverError::CatalogInvalid));
+    }
+    fs::write(&catalog, original).expect("restore intact catalog");
+    fs::hard_link(&catalog, fixture.app_data.join("alias")).expect("link catalog");
+    assert_eq!(fixture.preflight(), Err(DriverError::CatalogInvalid));
 }
 
 #[cfg(windows)]
@@ -393,6 +511,8 @@ fn paths_reject_linked_parent_and_store_root() {
         Some(DriverError::InvalidPath)
     );
     create_directory_link(&fixture.root(), &outside);
+    #[cfg(windows)]
+    assert_eq!(fixture.preflight(), Err(DriverError::InvalidPath));
     assert!(matches!(
         fixture.service.list(&fixture.app_data),
         Err(DriverError::InvalidPath)

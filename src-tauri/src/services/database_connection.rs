@@ -12,6 +12,7 @@ use ssh2::ErrorCode as SshErrorCode;
 use tiberius::{AuthMethod, Client as SqlServerClient, Config as SqlServerConfig, EncryptionLevel};
 use tokio::net::TcpStream as TokioTcpStream;
 use tokio_util::compat::TokioAsyncWriteCompatExt;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::database::Database;
 use crate::error::{AppError, RemoteDatabaseFailure};
@@ -37,12 +38,15 @@ mod minio_browser;
 mod redis_browser;
 mod search_browser;
 
+#[cfg(test)]
+mod credential_tests;
+
 #[cfg(all(
     feature = "mqtt-observation",
     any(windows, target_os = "linux", target_os = "macos")
 ))]
 #[allow(dead_code)]
-mod mqtt_observation;
+pub(crate) mod mqtt_observation;
 #[cfg(all(
     feature = "mqtt-observation",
     any(windows, target_os = "linux", target_os = "macos")
@@ -67,9 +71,34 @@ fn ensure_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct DatabaseCredential {
-    password: String,
+    password: DatabasePassword,
+}
+
+// 字段完成反序列化时即接管明文。其后出现重复字段或非法尾部也会执行 Drop。
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct DatabasePassword(String);
+
+impl Drop for DatabasePassword {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl std::ops::Deref for DatabasePassword {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for DatabasePassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 pub struct DatabaseConnectionService;
@@ -184,6 +213,18 @@ impl DatabaseConnectionService {
             .map_err(|_| AppError::Custom("数据库连接写入锁不可用".into()))?;
         let mut record = input_to_record(&input)?;
         let current = lookup_connection(db, id)?;
+        // 引用、账号和 TLS 只属于原引擎与驱动。跨资源变更必须新建独立连接，
+        // 即使带新密码也不能触发旧凭据轮换或清理。旧驱动的同引擎编辑保留原标识。
+        if normalize_engine(&current.engine) != record.engine {
+            return Err(AppError::ResourceInvalidConfig(
+                "不能更换已保存连接的引擎，请新建连接".into(),
+            ));
+        }
+        if current.driver != record.driver && record.engine != "dm" {
+            // 只允许适配器认可的历史别名，不把未知驱动升级为可用驱动。
+            ResourceAdapter::for_connection(&current)?;
+            record.driver.clone_from(&current.driver);
+        }
         if normalize_engine(&current.engine) == "consul" || record.engine == "consul" {
             consul::ensure_same_target(&current, &record)?;
         }
@@ -200,7 +241,7 @@ impl DatabaseConnectionService {
         } else {
             ResourceParams::from_connection(&record).map_err(legacy_config_error)?;
         }
-        if normalize_engine(&current.engine) == record.engine && record.engine != "dm" {
+        if record.engine != "dm" {
             record.capabilities = effective_capabilities(&current)?;
         }
         let capabilities_json = serde_json::to_string(&record.capabilities)?;
@@ -298,8 +339,11 @@ impl DatabaseConnectionService {
     fn test_draft_with(
         db: &Database,
         input: DatabaseConnectionInput,
-        draft_password: impl FnOnce(&str) -> Result<String, AppError>,
-        saved_password: impl FnOnce(&Database, &DatabaseConnection) -> Result<Option<String>, AppError>,
+        draft_password: impl FnOnce(&str) -> Result<DatabasePassword, AppError>,
+        saved_password: impl FnOnce(
+            &Database,
+            &DatabaseConnection,
+        ) -> Result<Option<DatabasePassword>, AppError>,
         probe: impl FnOnce(&Database, &DatabaseConnection, Option<&str>) -> Result<String, AppError>,
     ) -> Result<DatabaseProbeResult, AppError> {
         let mut record = input_to_record(&input)?;
@@ -330,6 +374,8 @@ impl DatabaseConnectionService {
             if saved_engine == "dm" {
                 return Err(AppError::ResourceUnsupported("已保存的达梦连接不能用于草稿测试".into()));
             }
+            // 草稿也会读取旧凭据，不能使用新驱动解释不受支持的旧快照。
+            ResourceAdapter::for_connection(saved)?;
             if record.engine != "minio" || input.minio_tls_enabled.is_none() {
                 record.tls_config.clone_from(&saved.tls_config);
             }
@@ -387,7 +433,7 @@ impl DatabaseConnectionService {
         credential_provider: impl FnOnce(
             &Database,
             &DatabaseConnection,
-        ) -> Result<Option<String>, AppError>,
+        ) -> Result<Option<DatabasePassword>, AppError>,
         driver: impl FnOnce(
             &Database,
             &DatabaseConnection,
@@ -1403,7 +1449,7 @@ impl DatabaseCredentialRef {
         })
     }
 
-    fn read(&self) -> Result<Option<String>, AppError> {
+    fn read(&self) -> Result<Option<DatabasePassword>, AppError> {
         read_password(&entry_for(&self.account)?, self.required)
     }
 }
@@ -1426,11 +1472,17 @@ fn entry_for(_account: &str) -> Result<Entry, AppError> {
 }
 
 fn write_password(entry: &Entry, password: &str) -> Result<(), AppError> {
-    let payload = serde_json::to_string(&DatabaseCredential {
-        password: password.into(),
-    })?;
+    #[derive(serde::Serialize)]
+    struct Payload<'a> {
+        password: &'a str,
+    }
+    // 最长转义为六字节，预分配以避免序列化扩容时释放未清理的半份 JSON。
+    let mut payload = Zeroizing::new(Vec::with_capacity(16 + 6 * password.len()));
+    serde_json::to_writer(&mut *payload, &Payload { password })?;
+    let json =
+        std::str::from_utf8(&payload).map_err(|_| AppError::Custom("数据库凭据编码失败".into()))?;
     entry
-        .set_password(&payload)
+        .set_password(json)
         .map_err(|_| AppError::Custom("保存数据库系统凭据失败".into()))
 }
 
@@ -1441,8 +1493,15 @@ fn save_password(account: &str, password: &str) -> Result<(), AppError> {
 fn get_password(
     db: &Database,
     connection: &DatabaseConnection,
-) -> Result<Option<String>, AppError> {
-    if normalize_engine(&connection.engine) == "consul" {
+) -> Result<Option<DatabasePassword>, AppError> {
+    let engine = normalize_engine(&connection.engine);
+    // MQTT 凭据只允许由宿主绑定到已批准的快照，通用探测和查询不能代读。
+    if engine == "mqtt" {
+        return Err(AppError::ResourceUnsupported(
+            "MQTT 不支持通用凭据读取".into(),
+        ));
+    }
+    if engine == "consul" {
         return Err(AppError::ResourceUnsupported("Consul 仅允许专用只读请求".into()));
     }
     if is_sqlite_engine(&connection.engine) {
@@ -1452,7 +1511,11 @@ fn get_password(
         .lock()
         .map_err(|_| AppError::Custom("数据库连接写入锁不可用".into()))?;
     // 查询可能在轮换前读到旧配置，避免将新密码用于旧目标或因旧条目被清理而无密码重试。
-    if lookup_connection(db, connection.id)?.credentials_ref != connection.credentials_ref {
+    let saved = lookup_connection(db, connection.id)?;
+    if saved.credentials_ref != connection.credentials_ref
+        || normalize_engine(&saved.engine) != normalize_engine(&connection.engine)
+        || saved.driver != connection.driver
+    {
         return Err(AppError::ResourceAuthRequired(
             "数据库凭据已更新，请重试当前操作".into(),
         ));
@@ -1460,12 +1523,18 @@ fn get_password(
     DatabaseCredentialRef::from_connection(connection)?.read()
 }
 
-fn read_password(entry: &Entry, required: bool) -> Result<Option<String>, AppError> {
+fn read_password(entry: &Entry, required: bool) -> Result<Option<DatabasePassword>, AppError> {
+    decode_password(entry.get_password(), required)
+}
+
+fn decode_password(
+    payload: Result<String, KeyringError>,
+    required: bool,
+) -> Result<Option<DatabasePassword>, AppError> {
     let missing = || AppError::ResourceAuthRequired("数据库凭据缺失或无效，请重新设置凭据".into());
-    match entry.get_password() {
+    match payload {
         Ok(payload) => {
-            let credential: DatabaseCredential =
-                serde_json::from_str(&payload).map_err(|_| missing())?;
+            let credential = parse_credential(&mut Zeroizing::new(payload))?;
             if credential.password.is_empty() {
                 return if required { Err(missing()) } else { Ok(None) };
             }
@@ -1473,12 +1542,24 @@ fn read_password(entry: &Entry, required: bool) -> Result<Option<String>, AppErr
         }
         // 旧连接允许无密码登录，例如 Redis 或使用本地信任认证的 PostgreSQL。
         Err(KeyringError::NoEntry) if !required => Ok(None),
-        Err(KeyringError::NoEntry | KeyringError::BadEncoding(_)) => Err(missing()),
+        Err(KeyringError::BadEncoding(mut bytes)) => {
+            bytes.zeroize();
+            Err(missing())
+        }
+        Err(KeyringError::NoEntry) => Err(missing()),
         Err(_) => Err(AppError::Custom("读取数据库系统凭据失败".into())),
     }
 }
 
-fn read_draft_password(password: &str) -> Result<String, AppError> {
+fn parse_credential(payload: &mut Zeroizing<String>) -> Result<DatabaseCredential, AppError> {
+    // 不让解析异常携带原文。先擦除 JSON，再处理成功、空密码、坏格式等分支。
+    let parsed = serde_json::from_str(payload);
+    payload.zeroize();
+    parsed
+        .map_err(|_| AppError::ResourceAuthRequired("数据库凭据缺失或无效，请重新设置凭据".into()))
+}
+
+fn read_draft_password(password: &str) -> Result<DatabasePassword, AppError> {
     // 旧命令支持先测试再保存。使用独立临时条目，避免覆盖已保存凭据。
     let entry = entry_for(&format!("draft-{}", uuid::Uuid::new_v4()))?;
     let result = write_password(&entry, password).and_then(|()| {
@@ -3199,8 +3280,8 @@ mod tests {
         remove_password(&entry).expect("clean up sample credential");
         assert!(result
             .expect("read explicit reference")
-            .is_some_and(|password| password == sample));
-        assert!(read_draft_password(sample).is_ok_and(|password| password == sample));
+            .is_some_and(|password| &*password == sample));
+        assert!(read_draft_password(sample).is_ok_and(|password| &*password == sample));
     }
 
     const POSTGRESQL_DATABASE_NAMES: &[(&str, &str)] = &[
@@ -3363,9 +3444,18 @@ mod tests {
             DatabaseConnectionService::test_draft_with(
                 &db,
                 input,
-                |_| { *draft_reads += 1; Ok(String::new()) },
-                |_, _| { *saved_reads += 1; Ok(None) },
-                |_, _, _| { *probes += 1; Ok(String::new()) },
+                |_| {
+                    *draft_reads += 1;
+                    Ok(super::DatabasePassword(String::new()))
+                },
+                |_, _| {
+                    *saved_reads += 1;
+                    Ok(None)
+                },
+                |_, _, _| {
+                    *probes += 1;
+                    Ok(String::new())
+                },
             )
         };
         for saved in [

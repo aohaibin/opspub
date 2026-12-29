@@ -13,6 +13,11 @@ use super::host_handoff::RequestCorrelation;
 
 mod sqlite;
 use sqlite::SqliteAuditDao;
+#[cfg(all(
+    feature = "mqtt-observation",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+pub(crate) mod mqtt;
 
 /// 由可信宿主提供。主体使用内部数字标识，拒绝发生在解析前时可缺省相应字段。
 pub(crate) struct AuditFields {
@@ -117,8 +122,25 @@ pub(crate) enum AuditError {
 }
 
 #[derive(Clone, Copy)]
+enum Success {
+    Executed,
+    #[cfg(feature = "mqtt-observation")]
+    Collected,
+}
+
+impl Success {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Executed => "success",
+            #[cfg(feature = "mqtt-observation")]
+            Self::Collected => "collected",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Terminal {
-    result: Result<(), FailureCategory>,
+    result: Result<Success, FailureCategory>,
     elapsed_ms: i64,
     cleanup: CleanupStatus,
 }
@@ -178,7 +200,7 @@ impl HostAudit {
         let category = completion
             .result
             .as_ref()
-            .map(|_| ())
+            .map(|_| Success::Executed)
             .map_err(|error| *error);
         self.end(attempt.request_id, started_at, category, completion.cleanup)?;
         completion.result.map_err(AuditError::Operation)
@@ -220,7 +242,7 @@ impl HostAudit {
         &mut self,
         request_id: RequestId,
         started_at: Instant,
-        result: Result<(), FailureCategory>,
+        result: Result<Success, FailureCategory>,
         cleanup: CleanupStatus,
     ) -> Result<(), AuditError> {
         let terminal = Terminal {

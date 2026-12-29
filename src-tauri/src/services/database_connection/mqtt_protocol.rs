@@ -28,12 +28,12 @@ use crate::services::database_agent::host_policy::ConnectionVersion;
 const MAX_PACKET: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 32 * 1024;
 const MAX_TOTAL: usize = 1024 * 1024;
-const MAX_MESSAGES: usize = 200;
+pub(super) const MAX_MESSAGES: usize = 200;
 const DISCONNECT_BUDGET: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum End {
+pub(crate) enum End {
     Probed,
     Deadline,
     Cancelled,
@@ -73,20 +73,20 @@ impl End {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Observation {
-    pub(super) connected: bool,
-    pub(super) subscribed: bool,
-    pub(super) disconnected_cleanly: bool,
-    pub(super) messages: Vec<Message>,
-    pub(super) raw_bytes: usize,
-    pub(super) end: End,
+pub(crate) struct Observation {
+    pub(crate) connected: bool,
+    pub(crate) subscribed: bool,
+    pub(crate) disconnected_cleanly: bool,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) raw_bytes: usize,
+    pub(crate) end: End,
     #[serde(skip)]
     outgoing_frame_complete: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum Message {
+pub(crate) enum Message {
     Text { byte_length: usize, text: String },
     Binary { byte_length: usize },
 }
@@ -147,10 +147,17 @@ impl Observation {
     }
 }
 
-pub(super) struct PreparedTls(TlsConnector);
+pub(crate) struct PreparedTls(TlsConnector);
+
+#[cfg(test)]
+impl PreparedTls {
+    pub(super) fn fixture(roots: RootCertStore) -> Result<Self, End> {
+        tls_connector(roots).map(Self)
+    }
+}
 
 /// 宿主在签发观测引用前准备信任根。已进入系统调用的加载需要收尾后才能返回。
-pub(super) async fn prepare_tls(
+pub(crate) async fn prepare_tls(
     cancel: &CancellationToken,
     deadline: Instant,
 ) -> Result<PreparedTls, End> {
@@ -190,11 +197,11 @@ async fn load_roots<T: Send + 'static>(
 
 pub(super) async fn connect_tls(
     connector: &PreparedTls,
-    host: &str,
-    port: u16,
+    address: std::net::SocketAddr,
     name: ServerName<'static>,
 ) -> Result<impl AsyncRead + AsyncWrite + Unpin, End> {
-    let stream = TcpStream::connect((host, port))
+    // 只接受已确定的地址，避免 getaddrinfo 被转移到不可取消的阻塞池。
+    let stream = TcpStream::connect(address)
         .await
         .map_err(|_| End::Unavailable)?;
     secure(&connector.0, name, stream).await
@@ -313,7 +320,11 @@ where
         .unwrap_or_else(|end| end);
     if let Some(mut stream) = socket {
         // 显式重申过期时间为 0，防止异常 CONNACK 为本次会话保留状态。
-        if result.connected && result.outgoing_frame_complete && result.end != End::Disconnected {
+        if result.connected
+            && result.outgoing_frame_complete
+            && result.end != End::Disconnected
+            && Instant::now() < session.budget.deadline
+        {
             result.disconnected_cleanly = matches!(
                 timeout_at(
                     session

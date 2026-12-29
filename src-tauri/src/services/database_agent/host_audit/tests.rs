@@ -173,7 +173,7 @@ fn execution_duplicate_terminal_keeps_original_result_and_duration() {
         .expect_err("已取消");
     let original = raw_rows(&audit);
     let duplicate = Terminal {
-        result: Ok(()),
+        result: Ok(super::Success::Executed),
         elapsed_ms: 1000,
         cleanup: CleanupStatus::Confirmed,
     };

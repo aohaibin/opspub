@@ -100,7 +100,7 @@ impl SqliteAuditDao {
                     terminal.elapsed_ms,
                     terminal
                         .result
-                        .map_or_else(super::FailureCategory::as_str, |()| "success"),
+                        .map_or_else(super::FailureCategory::as_str, super::Success::as_str),
                     terminal.cleanup.as_str(),
                 ],
             )

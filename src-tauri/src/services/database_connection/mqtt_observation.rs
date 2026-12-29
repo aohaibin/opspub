@@ -1,24 +1,38 @@
 //! 复用已保存资源和宿主授权。MQTT 候选当前只在 Rust 内部提供。
 
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Mutex, time::Duration};
 
 use rustls::pki_types::ServerName;
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{oneshot, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    database_agent_protocol::ConnectionRef,
+    database_agent_protocol::{Capability, ConnectionRef, PageLimit, PageParams, TimeoutMs},
     error::AppError,
     models::{ConnectionMode, DatabaseConnection, ResourceCapabilities, ResourceCategory},
     services::{
-        database_agent::host_policy::{AuthenticatedSubject, ConnectionVersion, ResourcePolicy},
-        database_connection_ref::ReadOperation,
+        database_agent::host_audit::{
+            mqtt::{Permit, Receipt},
+            FailureCategory,
+        },
+        database_agent::host_policy::{
+            self, AdapterReadCapabilities, AuthenticatedSubject, ConnectionSnapshot,
+            ConnectionVersion, FrozenReadScope, ReadRequest, ResourcePolicy,
+        },
+        database_connection_ref::{ReadOperation, ReadTarget},
         resource_connection::{ResourceAdapter, ResourceParams, ResourceRoute, TlsMode},
     },
 };
 
-use super::mqtt_protocol::Observation;
+pub(crate) use super::mqtt_protocol::{End, Observation, PreparedTls};
+use super::{
+    mqtt_protocol::{self, Budget, Session, MAX_MESSAGES},
+    DatabaseCredentialRef, DatabasePassword,
+};
 
 const DRIVER: &str = "mqtt-v5-observation";
 const TOPIC_SCOPE: &str = "mqtt-topic";
@@ -27,111 +41,253 @@ const MAX_PENDING: usize = 32;
 const DEFAULT_MS: u64 = 10_000;
 const MAX_MS: u64 = 30_000;
 
-pub(super) struct Trust<'a> {
-    pub(super) subject: &'a AuthenticatedSubject<'a>,
-    pub(super) policy: &'a ResourcePolicy<'a>,
-    pub(super) version: ConnectionVersion,
+pub(crate) struct Trust<'a> {
+    /// 与认证主体同源的宿主审计 ID，不能从桌面请求中读取。
+    pub(crate) audit_subject: i64,
+    pub(crate) subject: &'a AuthenticatedSubject<'a>,
+    pub(crate) policy: &'a ResourcePolicy<'a>,
+    pub(crate) version: ConnectionVersion,
     /// 宿主通过此通道撤销授权或更新代次。销毁发送端同样使授权失效。
-    pub(super) live: &'a watch::Receiver<Option<ConnectionVersion>>,
+    pub(crate) live: &'a watch::Receiver<Option<ConnectionVersion>>,
 }
 
+// 协议阶段另留出 DISCONNECT 时间。终态审计不能延长签发时的总预算。
+const MAX_AUDIT_RESERVE: Duration = Duration::from_secs(2);
+// Windows 定时器唤醒有粒度，给释放资源和返回拒绝预留时间。
+const RETURN_RESERVE: Duration = Duration::from_millis(40);
+
 struct Grant {
-    subject_id: String,
-    version: ConnectionVersion,
-    target: Target,
-    redeem_by: Instant,
+    audit_subject: i64,
+    scope: FrozenReadScope,
+    started_at: Instant,
+    broker: Broker,
+    duration_ms: u64,
     live: watch::Receiver<Option<ConnectionVersion>>,
 }
 
 #[derive(Default)]
-pub(super) struct MqttObservationService {
+pub(crate) struct MqttObservationService {
     pending: Mutex<HashMap<String, Grant>>,
 }
 
-enum Target {
-    Broker,
-    Topic(String),
+#[derive(PartialEq, Eq)]
+struct Broker {
+    host: String,
+    port: u16,
+    username: String,
+    account: String,
+    tier: String,
+    protected: bool,
+    can_observe: bool,
 }
 
-impl Target {
-    fn authorize(&self, trust: &Trust<'_>) -> Result<(), AppError> {
-        let subject = trust.subject;
-        let policy = trust.policy;
-        if trust.version != policy.connection
-            || subject.id.is_empty()
-            || subject.id != policy.subject_id
-            || current_expiry(trust) <= Instant::now()
-        {
-            return Err(denied());
-        }
-        // 复用资源对象的精确授权范围。MQTT 主题独占命名空间，范围内不解释通配符。
-        let operation = match self {
-            Self::Broker => ReadOperation::TestConnection,
-            Self::Topic(_) => ReadOperation::InspectObject,
-        };
-        let target = match self {
-            Self::Broker => crate::services::database_connection_ref::ReadTarget::Connection,
-            Self::Topic(topic) => crate::services::database_connection_ref::ReadTarget::Object {
-                namespace: TOPIC_SCOPE.into(),
-                name: topic.clone(),
-            },
-        };
-        if !subject.permissions.contains(&operation)
-            || policy.scope.restrict_to(operation, &target).is_err()
-        {
-            return Err(denied());
-        }
-        Ok(())
+/// 只在 Rust 宿主内传递。每次请求独占准入和终态回执，不能跨请求复用。
+/// 只有能在 deadline 内撤销全部工作的宿主才可提供此通道。同步 SQLite、
+/// keyring、审计或系统 DNS 不能在接到请求后启动，也不能转交阻塞池。
+pub(crate) struct Host<'a> {
+    // 现有同步审计无法保证截止。保留私有构造边界，禁止其他模块自行构造回执放行。
+    tls: &'a PreparedTls,
+    attempt: oneshot::Sender<Attempt>,
+}
+
+pub(crate) struct Attempt {
+    pub(crate) id: Uuid,
+    pub(crate) audit_subject: i64,
+    pub(crate) subject: String,
+    pub(crate) version: ConnectionVersion,
+    pub(crate) target: ReadTarget,
+    pub(crate) duration_ms: u64,
+    pub(crate) deadline: Instant,
+    // 主体和目标仅用于宿主核对审批，审计只记录摘要。
+    pub(crate) audit_command: String,
+    pub(crate) approved: oneshot::Sender<Approved>,
+}
+
+/// 可信宿主仅在逐项核对审批、代次及首写审计成功后交付，拒绝时关闭通道。
+pub(crate) struct Approved {
+    pub(crate) permit: Permit,
+    pub(crate) credential: PreparedCredential,
+    pub(crate) terminal: oneshot::Sender<Terminal>,
+}
+
+pub(crate) struct Terminal {
+    pub(crate) id: Uuid,
+    pub(crate) summary: String,
+    pub(crate) collection: Result<(), FailureCategory>,
+    pub(crate) deadline: Instant,
+    pub(crate) persisted: oneshot::Sender<Receipt>,
+}
+
+fn collection_result(result: &Observation) -> Result<(), FailureCategory> {
+    use FailureCategory as Failure;
+    match result.end {
+        End::Probed => Ok(()),
+        End::Deadline | End::MessageLimit | End::ByteLimit if result.subscribed => Ok(()),
+        End::Deadline => Err(Failure::OperationTimeout),
+        End::AuthorizationChanged => Err(Failure::Revoked),
+        End::Cancelled => Err(Failure::Cancelled),
+        End::Rejected | End::CredentialUnavailable => Err(Failure::AuthenticationFailed),
+        End::ProtocolError | End::PacketLimit => Err(Failure::ProtocolFailure),
+        _ => Err(Failure::DriverFailure),
+    }
+}
+
+/// 不接受调用方输入的口令。由宿主在建立可信连接快照时从系统凭据库预置，
+/// 不在 MQTT 请求中执行同步读取。凭据不随引用驻留在 pending 表中。
+pub(crate) struct PreparedCredential {
+    version: ConnectionVersion,
+    broker: Broker,
+    password: DatabasePassword,
+}
+
+impl PreparedCredential {
+    fn from_saved_snapshot(
+        db: &crate::database::Database,
+        version: ConnectionVersion,
+    ) -> Result<Self, AppError> {
+        let _guard = super::DATABASE_CONNECTION_WRITES
+            .try_lock()
+            .map_err(|_| unavailable())?;
+        let saved = super::lookup_connection(db, version.id).map_err(|_| denied())?;
+        Self::load(&saved, version, DatabaseCredentialRef::read)
     }
 
-    fn topic(&self) -> Option<&str> {
-        match self {
-            Self::Broker => None,
-            Self::Topic(topic) => Some(topic),
+    fn load(
+        saved: &DatabaseConnection,
+        version: ConnectionVersion,
+        read: impl FnOnce(&DatabaseCredentialRef) -> Result<Option<DatabasePassword>, AppError>,
+    ) -> Result<Self, AppError> {
+        let broker = validate_broker(saved, false)?;
+        if saved.id != version.id
+            || saved.id <= 0
+            || !broker.has_private_account(saved.id)
+            || broker.host.parse::<std::net::IpAddr>().is_err()
+        {
+            return Err(denied());
         }
+        let password = read(&DatabaseCredentialRef::from_connection(saved)?)
+            .map_err(|_| denied())?
+            .filter(|value| !value.is_empty() && value.len() <= 4096)
+            .ok_or_else(denied)?;
+        Ok(Self {
+            version,
+            broker,
+            password,
+        })
     }
+}
+
+impl Broker {
+    fn has_private_account(&self, id: i64) -> bool {
+        !self.username.trim().is_empty()
+            && self
+                .account
+                .strip_prefix(&format!("database-{id}-"))
+                .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok())
+    }
+}
+
+fn authorize(
+    trust: &Trust<'_>,
+    target: ReadTarget,
+    started_at: Instant,
+    duration_ms: u64,
+) -> Result<FrozenReadScope, AppError> {
+    // 上游 validate_broker 已核实保存的能力。只映射这一项动作，不授予列表或写入。
+    let (operation, capability, page) = match &target {
+        ReadTarget::Connection => (
+            ReadOperation::TestConnection,
+            Capability::TestConnection,
+            None,
+        ),
+        ReadTarget::Object { .. } => (
+            ReadOperation::InspectObject,
+            Capability::InspectObject,
+            Some(PageParams {
+                limit: PageLimit::try_from(MAX_MESSAGES as u16).map_err(|_| denied())?,
+                cursor: None,
+            }),
+        ),
+        _ => return Err(denied()),
+    };
+    host_policy::evaluate(
+        trust.subject,
+        trust.policy,
+        &ConnectionSnapshot {
+            version: trust.version,
+            saved_capabilities: &[capability],
+            max_page_size: MAX_MESSAGES as u16,
+        },
+        &AdapterReadCapabilities {
+            connection: trust.version,
+            verified: &[capability],
+        },
+        ReadRequest {
+            connection_id: trust.version.id,
+            operation,
+            target,
+            page,
+            budget: TimeoutMs::try_from(duration_ms as u32).map_err(|_| denied())?,
+            started_at: started_at.into_std(),
+        },
+        None,
+        Instant::now().into_std(),
+    )
+    .map_err(|_| denied())
 }
 
 impl MqttObservationService {
+    /// 宿主初始化时加载，不得在签发后的请求预算内启动系统根证书读取。
+    pub(crate) async fn prepare_tls(
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<PreparedTls, End> {
+        mqtt_protocol::prepare_tls(cancel, deadline).await
+    }
+
     /// 宿主提供已持有的连接快照与 Topic 授权，签发过程无需读取 SQLite。
-    pub(super) fn issue(
+    pub(crate) fn issue(
         &self,
         connection: &DatabaseConnection,
         trust: &Trust<'_>,
         topic: Option<String>,
         duration_ms: Option<u64>,
     ) -> Result<ConnectionRef, AppError> {
+        let start = Instant::now();
         let duration_ms = duration_ms.unwrap_or(DEFAULT_MS);
+        if trust.audit_subject <= 0 || trust.subject.id.len() > 256 {
+            return Err(denied());
+        }
         if !(200..=MAX_MS).contains(&duration_ms) {
             return Err(invalid("MQTT 观察时间超出范围"));
         }
+        let broker = validate_broker(connection, topic.is_some())?;
         let target = match topic {
-            Some(topic) if valid_topic(&topic) => Target::Topic(topic),
+            Some(topic) if valid_topic(&topic) => ReadTarget::Object {
+                namespace: TOPIC_SCOPE.into(),
+                name: topic,
+            },
             Some(_) => return Err(invalid("MQTT 需要有效的精确 Topic")),
-            None => Target::Broker,
+            None => ReadTarget::Connection,
         };
-        target.authorize(trust)?;
-        let mut live = trust.live.clone();
-        if *live.borrow_and_update() != Some(trust.version) {
-            return Err(denied());
-        }
-        if connection.id != trust.version.id {
-            return Err(denied());
-        }
-        validate_broker(connection, &target)?;
-        let expires = current_expiry(trust);
-        if Instant::now() >= expires || !matches!(live.has_changed(), Ok(false)) {
+        let scope = authorize(trust, target, start, duration_ms)?;
+        let live = trust.live.clone();
+        if connection.id != trust.version.id
+            || *live.borrow() != Some(trust.version)
+            || !matches!(live.has_changed(), Ok(false))
+        {
             return Err(denied());
         }
         let grant = Grant {
-            subject_id: trust.subject.id.to_owned(),
-            version: trust.version,
-            target,
-            redeem_by: expires.min(Instant::now() + Duration::from_millis(MAX_MS)),
+            audit_subject: trust.audit_subject,
+            scope,
+            started_at: start,
+            broker,
+            duration_ms,
             live,
         };
         let mut pending = self.pending.try_lock().map_err(|_| denied())?;
-        pending.retain(|_, grant| grant.redeem_by > Instant::now());
+        pending.retain(|_, grant| grant.scope.deadline() > Instant::now().into_std());
         if pending.len() >= MAX_PENDING {
             return Err(AppError::ResourceUnsupported(
                 "MQTT 连接引用数已达上限".into(),
@@ -143,37 +299,223 @@ impl MqttObservationService {
         Ok(reference)
     }
 
-    pub(super) fn run(
+    pub(crate) async fn run(
         &self,
         trust: &Trust<'_>,
         reference: ConnectionRef,
         cancel: &CancellationToken,
+        host: Option<Host<'_>>,
     ) -> Result<Observation, AppError> {
         let grant = {
             let key = String::from(reference);
             let mut pending = self.pending.try_lock().map_err(|_| denied())?;
             let grant = pending.get(&key).ok_or_else(denied)?;
-            if grant.subject_id != trust.subject.id {
+            if grant.scope.binding().subject_id != trust.subject.id {
                 return Err(denied());
             }
             // 同主体兑换时消费引用。拒绝、取消和代次失效后也不能重放。
             pending.remove(&key).ok_or_else(denied)?
         };
-        if grant.redeem_by <= Instant::now()
-            || grant.version != trust.version
-            || !trust.live.same_channel(&grant.live)
-            || !matches!(grant.live.has_changed(), Ok(false))
-            || cancel.is_cancelled()
-        {
+        let binding = grant.scope.binding();
+        let deadline = Instant::from_std(grant.scope.deadline()) - RETURN_RESERVE;
+        let budget = Budget {
+            cancel: Some(cancel),
+            deadline,
+            live: Some(&grant.live),
+        };
+        let recheck = || {
+            budget.check().map_err(|_| denied())?;
+            if !trust.live.same_channel(&grant.live)
+                || trust.audit_subject != grant.audit_subject
+                || trust.version != binding.connection
+                || authorize(
+                    trust,
+                    binding.target.clone(),
+                    grant.started_at,
+                    grant.duration_ms,
+                )?
+                .binding()
+                    != binding
+            {
+                return Err(denied());
+            }
+            Ok(())
+        };
+        recheck()?;
+        let host = host.ok_or_else(unavailable)?;
+        let broker = &grant.broker;
+        if !broker.has_private_account(binding.connection.id) {
             return Err(denied());
         }
-        grant.target.authorize(trust)?;
-        // SQLite、系统凭据和审计接口没有可强制执行的总截止时间。
-        // 在持有连接、凭据或审计资源前拒绝，避免超时后继续执行底层调用。
-        Err(AppError::ResourceUnsupported(
-            "MQTT 观测暂不可执行，当前 SQLite、凭据和审计接口无法保证 30 秒硬上限".into(),
-        ))
+        // 系统解析器不能保证及时退出。仅在已保存的 IP 与证书 SAN 匹配时使用。
+        let address = SocketAddr::new(broker.host.parse().map_err(|_| unavailable())?, broker.port);
+        let name = ServerName::from(address.ip());
+        let topic = match &binding.target {
+            ReadTarget::Object { name, .. } => Some(name.as_str()),
+            ReadTarget::Connection => None,
+            _ => return Err(denied()),
+        };
+        let id = Uuid::new_v4();
+        let (approved, receipt) = oneshot::channel();
+        let audit_command = audit_command(id, binding.connection.id, topic, grant.duration_ms)?;
+        budget.check().map_err(|_| denied())?;
+        host.attempt
+            .send(Attempt {
+                id,
+                audit_subject: grant.audit_subject,
+                subject: binding.subject_id.clone(),
+                version: binding.connection,
+                target: binding.target.clone(),
+                duration_ms: grant.duration_ms,
+                deadline,
+                audit_command,
+                approved,
+            })
+            .map_err(|_| unavailable())?;
+        let admission = budget
+            .wait(receipt)
+            .await
+            .map_err(|_| denied())?
+            .map_err(|_| denied())?;
+        let authorized = |permit: &Permit| {
+            permit.allows(
+                id,
+                grant.audit_subject,
+                binding.connection.id,
+                binding.operation,
+            )
+        };
+        if !authorized(&admission.permit) || admission.terminal.is_closed() {
+            return Err(unavailable());
+        }
+        let Approved {
+            permit,
+            credential,
+            mut terminal,
+        } = admission;
+        // 文件审计提交可能超过固定 50 ms。只从原申请中预留四分之一，最多 2 秒，
+        // 任何阶段都不能重置截止时间，短请求仍可能在联网前耗尽预算。
+        let audit_reserve = Duration::from_millis(grant.duration_ms / 4).min(MAX_AUDIT_RESERVE);
+        let protocol_budget = Budget {
+            deadline: deadline - audit_reserve,
+            ..budget
+        };
+        let mut result = if credential.version != binding.connection || &credential.broker != broker
+        {
+            Observation::ended(End::CredentialUnavailable)
+        } else if recheck().is_err() {
+            Observation::ended(End::AuthorizationChanged)
+        } else {
+            let protocol = mqtt_protocol::run(
+                mqtt_protocol::connect_tls(host.tls, address, name),
+                Session {
+                    topic,
+                    username: &broker.username,
+                    password: Some(&credential.password),
+                    budget: protocol_budget,
+                },
+                |active| {
+                    let recheck = &recheck;
+                    let permit = &permit;
+                    async move {
+                        active.check()?;
+                        if !authorized(permit) {
+                            return Err(End::Unavailable);
+                        }
+                        recheck().map_err(|_| End::AuthorizationChanged)
+                    }
+                },
+                // 不运行可能同步编译正则或写敏感库的投影器。只交付消息类型与长度。
+                |_| Ok("[REDACTED]".into()),
+            );
+            // 审计接收端若中途退出，直接丢弃协议 future 和流，不继续收取消息。
+            tokio::select! {
+                biased;
+                _ = permit.closed() => return Err(unavailable()),
+                _ = terminal.closed() => return Err(unavailable()),
+                outcome = protocol => outcome,
+            }
+        };
+        drop(credential);
+        if let Err(end) = budget.check() {
+            result.end = end;
+        }
+        if !matches!(
+            result.end,
+            End::Deadline | End::MessageLimit | End::ByteLimit
+        ) {
+            result.discard_messages();
+        }
+        // 取消、撤权也要尝试记录终态，但不能延长总截止或交付消息。
+        let (persisted, ack) = oneshot::channel();
+        let summary = format!(
+            "phase=collection end={} count={} bytes={}",
+            result.end.as_str(),
+            result.messages.len(),
+            result.raw_bytes
+        );
+        let final_budget = Budget {
+            cancel: None,
+            live: None,
+            deadline,
+        };
+        final_budget.check().map_err(|_| unavailable())?;
+        let collection = collection_result(&result);
+        terminal
+            .send(Terminal {
+                id,
+                summary,
+                collection,
+                deadline,
+                persisted,
+            })
+            .map_err(|_| unavailable())?;
+        if !final_budget
+            .wait(ack)
+            .await
+            .map_err(|_| unavailable())?
+            .is_ok_and(|receipt| receipt.matches(&permit, collection))
+        {
+            return Err(unavailable());
+        }
+        recheck()?;
+        if matches!(
+            result.end,
+            End::CredentialUnavailable | End::AuthorizationChanged | End::Cancelled
+        ) {
+            return Err(denied());
+        }
+        Ok(result)
     }
+}
+
+fn audit_command(
+    id: Uuid,
+    connection_id: i64,
+    topic: Option<&str>,
+    duration_ms: u64,
+) -> Result<String, AppError> {
+    // 审计只保留单次请求内可关联的标签，避免 Topic 明文及低熵字典反查。
+    let action = if let Some(topic) = topic {
+        use ring::{hmac, rand::SystemRandom};
+        let key = hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
+            .map_err(|_| unavailable())?;
+        let tag = hmac::sign(&key, topic.as_bytes());
+        let digest: String = tag.as_ref()[..12]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("observe topic={digest}")
+    } else {
+        "test".into()
+    };
+    Ok(format!(
+        "mqtt.{action} request={id} connection={connection_id} budget_ms={duration_ms}"
+    ))
+}
+
+fn unavailable() -> AppError {
+    AppError::ResourceUnsupported("MQTT 需要有界的宿主审批、凭据、直连地址和审计回执".into())
 }
 
 fn valid_topic(topic: &str) -> bool {
@@ -186,22 +528,20 @@ fn valid_topic(topic: &str) -> bool {
             .any(|ch| matches!(ch, '#' | '+') || ch.is_control())
 }
 
-fn current_expiry(trust: &Trust<'_>) -> Instant {
-    trust
-        .subject
-        .valid_until
-        .min(trust.policy.valid_until)
-        .into()
-}
-
-fn validate_broker(connection: &DatabaseConnection, target: &Target) -> Result<(), AppError> {
+fn validate_broker(connection: &DatabaseConnection, observe: bool) -> Result<Broker, AppError> {
     if !connection.engine.eq_ignore_ascii_case("mqtt")
         || connection.category != ResourceCategory::MessageQueue
         || connection.connection_mode != ConnectionMode::Native
         || connection.driver != DRIVER
+        || connection.server_id != 0
+        || connection.ssh_tunnel
+        || connection.host.len() > 253
+        || connection.credentials_ref.len() > 128
+        || connection.tls_config.len() > 256
+        || connection.ai_tier.len() > 32
         || connection.username.len() > 512
         || !connection.capabilities.test_connection
-        || (target.topic().is_some() && !connection.capabilities.execute_read)
+        || (observe && !connection.capabilities.execute_read)
     {
         return Err(AppError::ResourceUnsupported(
             "当前连接未启用 MQTT 观测候选".into(),
@@ -218,14 +558,22 @@ fn validate_broker(connection: &DatabaseConnection, target: &Target) -> Result<(
         },
     };
     let params = ResourceParams::from_adapter(connection, &adapter)?;
-    let ResourceRoute::Direct { host, .. } = params.route else {
+    let ResourceRoute::Direct { host, port } = params.route else {
         return Err(invalid("MQTT 候选只接受直连 Broker"));
     };
     if params.tls != (TlsMode::Required { verify: true }) {
         return Err(invalid("MQTT 连接须启用并校验 TLS"));
     }
     ServerName::try_from(host).map_err(|_| invalid("MQTT Broker 主机名无效"))?;
-    Ok(())
+    Ok(Broker {
+        host: host.into(),
+        port,
+        username: connection.username.clone(),
+        account: connection.credentials_ref.clone(),
+        tier: connection.ai_tier.clone(),
+        protected: connection.is_prod_protect,
+        can_observe: connection.capabilities.execute_read,
+    })
 }
 
 fn denied() -> AppError {

@@ -42,9 +42,11 @@ fn connection() -> DatabaseConnection {
     }
 }
 
-fn prepared(connection: &DatabaseConnection) -> (Url, header::HeaderValue, String) {
+fn prepared(
+    connection: &DatabaseConnection,
+) -> (Url, header::HeaderValue, super::super::DatabasePassword) {
     prepare(connection, connection, ConsulResource::Health, 2000, || {
-        Ok(Some(TOKEN.into()))
+        Ok(Some(super::super::DatabasePassword(TOKEN.into())))
     })
     .unwrap()
 }
@@ -209,7 +211,7 @@ fn missing_empty_invalid_and_provider_errors_are_redacted() {
             &connection,
             ConsulResource::Health,
             2000,
-            || Ok(token),
+            || Ok(token.map(super::super::DatabasePassword)),
         )
         .unwrap_err();
         assert!(matches!(error, AppError::ResourceAuthRequired(_)));

@@ -176,8 +176,8 @@ fn prepare(
     saved: &DatabaseConnection,
     resource: ConsulResource,
     timeout_ms: u64,
-    read_token: impl FnOnce() -> Result<Option<String>, AppError>,
-) -> Result<(Url, header::HeaderValue, String), AppError> {
+    read_token: impl FnOnce() -> Result<Option<super::DatabasePassword>, AppError>,
+) -> Result<(Url, header::HeaderValue, super::DatabasePassword), AppError> {
     if !same_identity(expected, saved) {
         return Err(invalid());
     }

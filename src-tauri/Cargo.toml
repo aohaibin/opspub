@@ -20,7 +20,7 @@ default = []
 consul-metadata = []
 consul-product = ["consul-metadata"]
 # MQTT 5 临时观测候选，独立验收前仅在 Rust 内部编译。
-mqtt-observation = ["dep:rumqttc", "dep:bytes", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:zeroize"]
+mqtt-observation = ["dep:rumqttc", "dep:bytes", "dep:tokio-rustls", "dep:rustls-native-certs"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -36,6 +36,8 @@ tauri-plugin-store = "2"
 tauri-plugin-log = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 默认构建同样读取系统数据库凭据，需要在所有退出路径清理明文。
+zeroize = "1"
 toml_edit = "0.25"
 thiserror = "2"
 rusqlite = { version = "0.31", features = ["bundled", "backup"] }
@@ -92,7 +94,6 @@ rumqttc = { version = "=0.25.1", optional = true, default-features = false }
 bytes = { version = "1", optional = true }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 rustls-native-certs = { version = "0.8", optional = true }
-zeroize = { version = "1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # 逐级打开目录并拒绝符号链接，避免路径检查和打开之间的竞态。

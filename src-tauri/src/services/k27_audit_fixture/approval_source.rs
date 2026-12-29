@@ -65,6 +65,8 @@ impl CopilotService {
         let mut verification_steps = Vec::new();
         let mut primary_assessment = None;
         let mut primary_command = None;
+        // 整个申请只读取一次规则，所有步骤的风险与持久化版本必须来自同一快照。
+        let rules = db.list_policy_rules(false)?;
         let mut max_risk_level = RiskLevel::LowReadOnly;
         for (index, (snapshot_step, task_step)) in steps.iter().zip(&command_steps).enumerate() {
             let task_verification = task
@@ -90,7 +92,7 @@ impl CopilotService {
                     ))
                 })?;
             let assessment =
-                assess_mcp_command_step(db, &inputs.command, &action, &server.ai_policy)?;
+                assess_mcp_command_step(&rules, &inputs.command, &action, &server.ai_policy)?;
             if risk_level_rank(assessment.level) > risk_level_rank(max_risk_level) {
                 max_risk_level = assessment.level;
             }
@@ -99,11 +101,12 @@ impl CopilotService {
                 primary_command = Some(inputs.command);
             }
             if let Some(command) = inputs.verification.as_deref() {
-                CopilotPolicyService::authorize_plan_verification(
+                CopilotPolicyService::authorize_plan_verification_with_rules(
                     db,
                     server_id,
                     &server.alias,
                     command,
+                    &rules,
                 )?;
             }
             let verification = inputs.verification.as_deref().map(normalize_mcp_command);
@@ -153,21 +156,18 @@ impl CopilotService {
         let normalized = first.command.clone();
         let assessment = primary_assessment
             .ok_or_else(|| AppError::InvalidInput("MCP 计划没有可评估命令".into()))?;
+        let risk_level = mcp_plan_risk(max_risk_level);
         let server = McpApprovalAuthorization {
             db,
             token_id,
             server_id,
             server_alias: &server.alias,
-            has_changes: execution_steps.iter().any(|step| step.action != "mcp_readonly"),
-        }.check_current()?;
+            has_changes: execution_steps
+                .iter()
+                .any(|step| step.action != "mcp_readonly"),
+        }
+        .check_current(&risk_level, execution_steps.len())?;
         let plan_id = uuid::Uuid::new_v4().to_string();
-        let risk_level = match max_risk_level {
-            RiskLevel::Extreme => ActionRiskLevel::Extreme,
-            RiskLevel::High => ActionRiskLevel::High,
-            RiskLevel::Medium => ActionRiskLevel::Medium,
-            RiskLevel::LowReadOnly => ActionRiskLevel::LowReadonly,
-            RiskLevel::Unknown => ActionRiskLevel::Unknown,
-        };
         let plan = ActionPlan {
             id: plan_id.clone(),
             conversation_id: Some(format!("mcp:{}:{}", token_id, task_id)),
@@ -181,7 +181,7 @@ impl CopilotService {
                 .ok_or_else(|| AppError::InvalidInput("MCP 计划缺少原始命令".into()))?,
             normalized_command: normalized.clone(),
             command_sha256: format!("{:x}", Sha256::digest(normalized.as_bytes())),
-            rule_version: policy_snapshot_version(&db.list_policy_rules(false)?),
+            rule_version: policy_snapshot_version(&rules),
             risk: PlanRiskAssessment {
                 level: risk_level,
                 reason: if assessment.level == max_risk_level {
@@ -476,14 +476,17 @@ impl CopilotService {
                     "MCP 审批状态、有效期或规则版本已变化".into(),
                 ));
             }
-            let server = McpApprovalAuthorization {
+            McpApprovalAuthorization {
                 db,
                 token_id: binding.token_id,
                 server_id: approval.server_id,
                 server_alias: &approval.server_alias,
-                has_changes: plan.execution_steps.iter().any(|step| step.action != "mcp_readonly"),
-            }.check_plan(plan, task.expires_at)?;
-            reassess_mcp_approval_steps(db, &server, plan, &inputs)?;
+                has_changes: plan
+                    .execution_steps
+                    .iter()
+                    .any(|step| step.action != "mcp_readonly"),
+            }
+            .check_plan(plan, task.expires_at, &inputs)?;
             AuditService::add_log(
                 db,
                 &approval.server_alias,

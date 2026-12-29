@@ -1,6 +1,6 @@
 use crate::database::Database;
 use crate::error::AppError;
-use crate::models::Server;
+use crate::models::{PolicyRule, Server};
 use crate::services::copilot_policy_engine::{
     assess_shell_command_with_rules, RiskAssessment, RiskLevel,
 };
@@ -89,6 +89,23 @@ impl CopilotPolicyService {
         expected_alias: &str,
         command: &str,
     ) -> Result<(), AppError> {
+        Self::authorize_plan_verification_with_rules(
+            db,
+            server_id,
+            expected_alias,
+            command,
+            &db.list_policy_rules(false)?,
+        )
+    }
+
+    /// MCP 计划的命令、后置验证和版本必须共用一次读取的规则。
+    pub(super) fn authorize_plan_verification_with_rules(
+        db: &Database,
+        server_id: i64,
+        expected_alias: &str,
+        command: &str,
+        rules: &[PolicyRule],
+    ) -> Result<(), AppError> {
         let server = db
             .get_server_by_id(server_id)?
             .ok_or_else(|| AppError::NotFound("目标服务器不存在".into()))?;
@@ -120,7 +137,7 @@ impl CopilotPolicyService {
                 "无法识别服务器 AI 策略，已停止后置验证".into(),
             ));
         }
-        let assessment = Self::assess_command(db, command)?;
+        let assessment = assess_shell_command_with_rules(command, rules);
         if assessment.blocked
             || assessment.requires_approval
             || assessment.level != RiskLevel::LowReadOnly

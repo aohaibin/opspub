@@ -16,9 +16,10 @@ use crate::models::{
     CopilotToolCall, PlanExecutionStep, PolicyRule, RiskAssessment as PlanRiskAssessment, Server,
     VerificationStep, WorkbenchCommandRequest,
 };
+use crate::services::approval_policy::{ApprovalPolicy, ApprovalRequirement, Environment};
 use crate::services::audit::AuditService;
 use crate::services::copilot_policy::CopilotPolicyService;
-use crate::services::copilot_policy_engine::RiskLevel;
+use crate::services::copilot_policy_engine::{assess_shell_command_with_rules, RiskLevel};
 use crate::services::deployment::DeploymentService;
 use crate::services::model_service::{ChatModelConfig, ModelService};
 use crate::services::sensitive::SensitiveService;
@@ -208,12 +209,12 @@ pub(crate) fn require_current_mcp_policy_inputs(
 }
 
 fn assess_mcp_command_step(
-    db: &Database,
+    rules: &[PolicyRule],
     command: &str,
     action: &str,
     server_policy: &str,
 ) -> Result<crate::services::copilot_policy_engine::RiskAssessment, AppError> {
-    let assessment = CopilotPolicyService::assess_command(db, command)?;
+    let assessment = assess_shell_command_with_rules(command, rules);
     if assessment.blocked || assessment.level == RiskLevel::Extreme {
         return Err(AppError::InvalidInput(
             "MCP 命令命中不可审批的阻断策略".into(),
@@ -236,7 +237,14 @@ fn reassess_mcp_approval_steps(
     server: &crate::models::Server,
     plan: &ActionPlan,
     inputs: &[McpPolicyInputs],
-) -> Result<(), AppError> {
+    rules: &[PolicyRule],
+) -> Result<ActionRiskLevel, AppError> {
+    if inputs.is_empty() || inputs.len() != plan.execution_steps.len() {
+        return Err(AppError::InvalidInput(
+            "MCP 审批步骤与原始输入不匹配".into(),
+        ));
+    }
+    let mut max_risk = RiskLevel::LowReadOnly;
     for (step, input) in plan.execution_steps.iter().zip(inputs) {
         CopilotPolicyService::authorize_mcp_plan(db, server, step.action != "mcp_readonly")?;
         if step.action != "mcp_readonly" && server.ai_policy == "allowlist" {
@@ -244,13 +252,18 @@ fn reassess_mcp_approval_steps(
                 "服务器策略不允许计划中的变更动作".into(),
             ));
         }
-        assess_mcp_command_step(db, &input.command, &step.action, &server.ai_policy)?;
+        let assessment =
+            assess_mcp_command_step(rules, &input.command, &step.action, &server.ai_policy)?;
+        if risk_level_rank(assessment.level) > risk_level_rank(max_risk) {
+            max_risk = assessment.level;
+        }
         if let Some(verification) = input.verification.as_deref() {
-            CopilotPolicyService::authorize_plan_verification(
+            CopilotPolicyService::authorize_plan_verification_with_rules(
                 db,
                 server.id,
                 &server.alias,
                 verification,
+                rules,
             )?;
         }
         if DeploymentService::is_mcp_deployment_command(&step.command) {
@@ -261,7 +274,17 @@ fn reassess_mcp_approval_steps(
             validate_mcp_deployment_target(db, &step.command, verification, server.id)?;
         }
     }
-    Ok(())
+    Ok(mcp_plan_risk(max_risk))
+}
+
+fn mcp_plan_risk(level: RiskLevel) -> ActionRiskLevel {
+    match level {
+        RiskLevel::Extreme => ActionRiskLevel::Extreme,
+        RiskLevel::High => ActionRiskLevel::High,
+        RiskLevel::Medium => ActionRiskLevel::Medium,
+        RiskLevel::LowReadOnly => ActionRiskLevel::LowReadonly,
+        RiskLevel::Unknown => ActionRiskLevel::Unknown,
+    }
 }
 
 struct McpApprovalAuthorization<'a> {
@@ -273,8 +296,9 @@ struct McpApprovalAuthorization<'a> {
 }
 
 impl McpApprovalAuthorization<'_> {
-    fn check_current(&self) -> Result<Server, AppError> {
-        let server = self.db
+    fn authorized_server(&self) -> Result<Server, AppError> {
+        let server = self
+            .db
             .get_server_by_id(self.server_id)?
             .ok_or_else(|| AppError::NotFound("MCP 审批目标不存在".into()))?;
         if server.alias != self.server_alias {
@@ -282,14 +306,14 @@ impl McpApprovalAuthorization<'_> {
         }
         CopilotPolicyService::authorize_mcp_plan(self.db, &server, self.has_changes)?;
         if self.has_changes && server.ai_policy == "allowlist" {
-            return Err(AppError::InvalidInput("服务器策略不允许计划中的变更动作".into()));
-        }
-        if mcp_requires_unavailable_second_approver(self.db, &server)? {
             return Err(AppError::InvalidInput(
-                "该生产目标启用了双人审批，但当前 MCP 接入尚未配置第二审批人".into(),
+                "服务器策略不允许计划中的变更动作".into(),
             ));
         }
-        if !self.db.mcp_approval_token_allows_target(self.token_id, server.id)? {
+        if !self
+            .db
+            .mcp_approval_token_allows_target(self.token_id, server.id)?
+        {
             return Err(AppError::InvalidInput(
                 "MCP Token 已失效或授权范围不匹配".into(),
             ));
@@ -297,11 +321,25 @@ impl McpApprovalAuthorization<'_> {
         Ok(server)
     }
 
-    fn check_plan(&self, plan: &ActionPlan, task_expires_at: i64) -> Result<Server, AppError> {
+    fn check_current(&self, risk: &ActionRiskLevel, step_count: usize) -> Result<Server, AppError> {
+        let server = self.authorized_server()?;
+        ensure_single_approver_supported(self.db, &server, risk, step_count)?;
+        Ok(server)
+    }
+
+    /// 人审和后台每次分派前使用同一复核逻辑。旧单据可能把旧风险与新版本混存，
+    /// 因此即使版本匹配，也必须用绑定的原始命令重算整单风险与审批人数。
+    fn check_plan(
+        &self,
+        plan: &ActionPlan,
+        task_expires_at: i64,
+        inputs: &[McpPolicyInputs],
+    ) -> Result<(), AppError> {
+        let rules = self.db.list_policy_rules(false)?;
         let now = chrono::Utc::now().timestamp();
         if task_expires_at <= now
             || plan.expires_at <= now
-            || plan.rule_version != policy_snapshot_version(&self.db.list_policy_rules(false)?)
+            || plan.rule_version != policy_snapshot_version(&rules)
         {
             return Err(AppError::InvalidInput(
                 "MCP 审批有效期或规则版本已变化".into(),
@@ -310,18 +348,14 @@ impl McpApprovalAuthorization<'_> {
         if !matches!(plan.targets.as_slice(), [target] if target.server_id == self.server_id) {
             return Err(AppError::InvalidInput("MCP 审批与计划目标不匹配".into()));
         }
-        self.check_current()
-    }
-
-    fn check_step(
-        &self,
-        plan: &ActionPlan,
-        task_expires_at: i64,
-        step: &PlanExecutionStep,
-        inputs: &McpPolicyInputs,
-    ) -> Result<(), AppError> {
-        let server = self.check_plan(plan, task_expires_at)?;
-        assess_mcp_command_step(self.db, &inputs.command, &step.action, &server.ai_policy)?;
+        let server = self.authorized_server()?;
+        let risk = reassess_mcp_approval_steps(self.db, &server, plan, inputs, &rules)?;
+        ensure_single_approver_supported(self.db, &server, &risk, inputs.len())?;
+        if plan.risk.level != risk {
+            return Err(AppError::InvalidInput(
+                "MCP 计划风险与当前规则不一致，请重新申请审批".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -555,6 +589,8 @@ impl CopilotService {
         let mut verification_steps = Vec::new();
         let mut primary_assessment = None;
         let mut primary_command = None;
+        // 整个申请只读取一次规则，所有步骤的风险与持久化版本必须来自同一快照。
+        let rules = db.list_policy_rules(false)?;
         let mut max_risk_level = RiskLevel::LowReadOnly;
         for (index, (snapshot_step, task_step)) in steps.iter().zip(&command_steps).enumerate() {
             let task_verification = task
@@ -580,7 +616,7 @@ impl CopilotService {
                     ))
                 })?;
             let assessment =
-                assess_mcp_command_step(db, &inputs.command, &action, &server.ai_policy)?;
+                assess_mcp_command_step(&rules, &inputs.command, &action, &server.ai_policy)?;
             if risk_level_rank(assessment.level) > risk_level_rank(max_risk_level) {
                 max_risk_level = assessment.level;
             }
@@ -589,11 +625,12 @@ impl CopilotService {
                 primary_command = Some(inputs.command);
             }
             if let Some(command) = inputs.verification.as_deref() {
-                CopilotPolicyService::authorize_plan_verification(
+                CopilotPolicyService::authorize_plan_verification_with_rules(
                     db,
                     server_id,
                     &server.alias,
                     command,
+                    &rules,
                 )?;
             }
             let verification = inputs.verification.as_deref().map(normalize_mcp_command);
@@ -643,21 +680,18 @@ impl CopilotService {
         let normalized = first.command.clone();
         let assessment = primary_assessment
             .ok_or_else(|| AppError::InvalidInput("MCP 计划没有可评估命令".into()))?;
+        let risk_level = mcp_plan_risk(max_risk_level);
         let server = McpApprovalAuthorization {
             db,
             token_id,
             server_id,
             server_alias: &server.alias,
-            has_changes: execution_steps.iter().any(|step| step.action != "mcp_readonly"),
-        }.check_current()?;
+            has_changes: execution_steps
+                .iter()
+                .any(|step| step.action != "mcp_readonly"),
+        }
+        .check_current(&risk_level, execution_steps.len())?;
         let plan_id = uuid::Uuid::new_v4().to_string();
-        let risk_level = match max_risk_level {
-            RiskLevel::Extreme => ActionRiskLevel::Extreme,
-            RiskLevel::High => ActionRiskLevel::High,
-            RiskLevel::Medium => ActionRiskLevel::Medium,
-            RiskLevel::LowReadOnly => ActionRiskLevel::LowReadonly,
-            RiskLevel::Unknown => ActionRiskLevel::Unknown,
-        };
         let plan = ActionPlan {
             id: plan_id.clone(),
             conversation_id: Some(format!("mcp:{}:{}", token_id, task_id)),
@@ -671,7 +705,7 @@ impl CopilotService {
                 .ok_or_else(|| AppError::InvalidInput("MCP 计划缺少原始命令".into()))?,
             normalized_command: normalized.clone(),
             command_sha256: format!("{:x}", Sha256::digest(normalized.as_bytes())),
-            rule_version: policy_snapshot_version(&db.list_policy_rules(false)?),
+            rule_version: policy_snapshot_version(&rules),
             risk: PlanRiskAssessment {
                 level: risk_level,
                 reason: if assessment.level == max_risk_level {
@@ -1222,14 +1256,17 @@ impl CopilotService {
                     "MCP 审批状态、有效期或规则版本已变化".into(),
                 ));
             }
-            let server = McpApprovalAuthorization {
+            McpApprovalAuthorization {
                 db,
                 token_id: binding.token_id,
                 server_id: approval.server_id,
                 server_alias: &approval.server_alias,
-                has_changes: plan.execution_steps.iter().any(|step| step.action != "mcp_readonly"),
-            }.check_plan(plan, task.expires_at)?;
-            reassess_mcp_approval_steps(db, &server, plan, &inputs)?;
+                has_changes: plan
+                    .execution_steps
+                    .iter()
+                    .any(|step| step.action != "mcp_readonly"),
+            }
+            .check_plan(plan, task.expires_at, &inputs)?;
             AuditService::add_log(
                 db,
                 &approval.server_alias,
@@ -2279,20 +2316,25 @@ impl CopilotService {
     }
 }
 
-fn mcp_requires_unavailable_second_approver(
-    db: &crate::database::Database,
+/// 两个入口都只支持单目标计划，多个执行步骤按批量处理，后置验证不单独计数。
+fn ensure_single_approver_supported(
+    db: &Database,
     server: &Server,
-) -> Result<bool, AppError> {
-    let Some(value) = db.get_config("security.gatePolicy")? else {
-        return Ok(false);
-    };
-    let policy: Value = serde_json::from_str(&value).unwrap_or_else(|_| json!({}));
-    let enabled = policy
-        .get("productionDoubleApproval")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let marker = format!("{} {} {}", server.alias, server.group, server.tags).to_ascii_lowercase();
-    Ok(enabled && (marker.contains("prod") || marker.contains("生产")))
+    risk: &ActionRiskLevel,
+    step_count: usize,
+) -> Result<(), AppError> {
+    match ApprovalPolicy::read(db)?.resolve(
+        ApprovalRequirement::Single,
+        Environment::from_server(server),
+        risk,
+        step_count > 1,
+    ) {
+        ApprovalRequirement::Single => Ok(()),
+        ApprovalRequirement::Dual => Err(AppError::InvalidInput(
+            "当前策略要求双人审批，此入口无法验证第二审批人，已阻止该操作".into(),
+        )),
+        _ => Err(AppError::InvalidInput("当前策略不允许单人审批".into())),
+    }
 }
 
 struct ModelReply {
@@ -2857,11 +2899,6 @@ fn create_generic_chat_approval(
     if db.get_ai_lock()?.locked {
         return Err(AppError::InvalidInput("AI 操作已锁定，未创建审批".into()));
     }
-    if mcp_requires_unavailable_second_approver(db, target)? {
-        return Err(AppError::InvalidInput(
-            "生产服务器已启用双人审批，但当前未配置第二审批人，已阻止申请".into(),
-        ));
-    }
 
     let now = chrono::Utc::now().timestamp();
     let expires_at = now + AI_APPROVAL_TIMEOUT_SECONDS;
@@ -2936,7 +2973,6 @@ fn create_generic_chat_approval(
     let first_action = first.action.clone();
     let first_command = first.command.clone();
     let first_hash = first.command_sha256.clone();
-    let approval = db.create_ai_approval(target.id, &first_action, &first_command)?;
     let risk_level = match max_risk {
         RiskLevel::Extreme => ActionRiskLevel::Extreme,
         RiskLevel::High => ActionRiskLevel::High,
@@ -2944,6 +2980,8 @@ fn create_generic_chat_approval(
         RiskLevel::LowReadOnly => ActionRiskLevel::LowReadonly,
         RiskLevel::Unknown => ActionRiskLevel::Unknown,
     };
+    ensure_single_approver_supported(db, target, &risk_level, execution_steps.len())?;
+    let approval = db.create_ai_approval(target.id, &first_action, &first_command)?;
     let plan = ActionPlan {
         id: plan_id.clone(),
         conversation_id: None,
@@ -3700,7 +3738,7 @@ fn execute_queued_mcp_approval(
             let current_task = db
                 .get_mcp_operation_task(binding.token_id, &task_id)?
                 .ok_or_else(|| AppError::NotFound("MCP task not found".into()))?;
-            authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
+            authorization.check_plan(&plan, current_task.expires_at, &policy_inputs)?;
             let (current_action, _) =
                 mcp_action_for_command(&execution_step.command).ok_or_else(|| {
                     AppError::InvalidInput("MCP command step is no longer supported".into())
@@ -3719,14 +3757,6 @@ fn execute_queued_mcp_approval(
                 return Err(AppError::InvalidInput(
                     "MCP command step hash changed".into(),
                 ));
-            }
-            if let Some(command) = inputs.verification.as_deref() {
-                CopilotPolicyService::authorize_plan_verification(
-                    db,
-                    approval.server_id,
-                    &approval.server_alias,
-                    command,
-                )?;
             }
             if !db.transition_mcp_operation_step(
                 &task_id,
@@ -3755,7 +3785,7 @@ fn execute_queued_mcp_approval(
                     verification,
                     approval.server_id,
                 )?;
-                authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
+                authorization.check_plan(&plan, current_task.expires_at, &policy_inputs)?;
                 DeploymentService::execute_mcp_command(
                     app.clone(),
                     &execution_step.command,
@@ -3767,7 +3797,7 @@ fn execute_queued_mcp_approval(
                 run_service_preflight(db, approval.server_id, &execution_step.command).and_then(
                     |()| {
                         // 服务预检可能等待远端响应，分派主命令前重新读取授权。
-                        authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
+                        authorization.check_plan(&plan, current_task.expires_at, &policy_inputs)?;
                         WorkbenchService::execute_with_timeout(
                             db,
                             WorkbenchCommandRequest {
@@ -3845,15 +3875,7 @@ fn execute_queued_mcp_approval(
                 let current_task = db
                     .get_mcp_operation_task(binding.token_id, &task_id)?
                     .ok_or_else(|| AppError::NotFound("MCP task not found".into()))?;
-                authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
-                CopilotPolicyService::authorize_plan_verification(
-                    db,
-                    approval.server_id,
-                    &approval.server_alias,
-                    inputs.verification.as_deref().ok_or_else(|| {
-                        AppError::InvalidInput("MCP original verification is missing".into())
-                    })?,
-                )?;
+                authorization.check_plan(&plan, current_task.expires_at, &policy_inputs)?;
                 let verification_step = current_task.steps.iter().find(|step| {
                     step.kind == "verification" && step.sequence == index as i64 * 2 + 1
                 });
@@ -5013,6 +5035,7 @@ mod mcp_approval_snapshot_tests {
                 "",
             )
             .expect("server");
+        let rules = db.list_policy_rules(false).expect("rules");
         for (raw, allowed) in [
             (canonical, true),
             (" cat /var/log/fixture.log", false),
@@ -5050,7 +5073,7 @@ mod mcp_approval_snapshot_tests {
                 assert_eq!(inputs.command, raw);
                 assert_eq!(inputs.verification.as_deref(), Some(raw));
                 assert_eq!(
-                    assess_mcp_command_step(&db, &inputs.command, "mcp_readonly", "approval")
+                    assess_mcp_command_step(&rules, &inputs.command, "mcp_readonly", "approval")
                         .is_ok(),
                     allowed,
                     "{raw:?}"
@@ -5082,6 +5105,190 @@ mod mcp_approval_snapshot_tests {
 
         task.steps[0].input_sha256 = plan.command_sha256.clone();
         assert!(validate_mcp_approval_snapshot(&task, &plan, &plan.normalized_command).is_err());
+    }
+
+    #[test]
+    fn approval_policy_checks_mcp_and_chat_plans() -> Result<(), crate::error::AppError> {
+        use crate::database::mcp_asset_scope::{McpAssetSelection, McpTokenMetadata};
+        use crate::services::approval_policy::{APPROVAL_MODE_KEY, GATE_POLICY_KEY};
+
+        let db = Database::init(":memory:")?;
+        db.set_ai_lock_until(Some(-1))?;
+        let server_id = db.add_server(
+            "fixture",
+            "192.0.2.1",
+            22,
+            "fixture",
+            "password",
+            "[]",
+            "test",
+            "approval",
+            "linux",
+            "",
+            false,
+            false,
+            None,
+            "",
+        )?;
+        let token_id = db.add_confirmed_mcp_token(
+            McpTokenMetadata {
+                name: "fixture",
+                client: "custom",
+                server_scope: "fixture",
+                tool_scope: "request_approval",
+                expires_at: None,
+                token_hint: "fixture-metadata-only",
+            },
+            McpAssetSelection::ServerIds(&[server_id]),
+        )?;
+        let auth = super::McpApprovalAuthorization {
+            db: &db,
+            token_id,
+            server_id,
+            server_alias: "fixture",
+            has_changes: true,
+        };
+        let mut server = auth.check_current(&ActionRiskLevel::Medium, 1)?;
+        db.set_config(APPROVAL_MODE_KEY, "dual")?;
+        let error = auth
+            .check_current(&ActionRiskLevel::Medium, 1)
+            .expect_err("dual");
+        assert!(error.to_string().contains("第二审批人"));
+        assert!(!error.to_string().contains("生产"));
+        db.set_config(APPROVAL_MODE_KEY, "adaptive")?;
+        auth.check_current(&ActionRiskLevel::Medium, 1)?;
+        assert!(auth.check_current(&ActionRiskLevel::Unknown, 1).is_err());
+        server.group.clear();
+        let check = |server: &crate::models::Server, risk, count| {
+            super::ensure_single_approver_supported(&db, server, &risk, count)
+        };
+        assert!(check(&server, ActionRiskLevel::Medium, 1).is_err());
+        db.set_config(APPROVAL_MODE_KEY, "single")?;
+        check(&server, ActionRiskLevel::Medium, 1)?;
+        server.tags = r#"["生产环境","测试"]"#.into();
+        assert!(check(&server, ActionRiskLevel::Medium, 1).is_err());
+        server.tags = "[]".into();
+        server.group = "PROD/edge".into();
+        assert!(check(&server, ActionRiskLevel::Medium, 1).is_err());
+        db.set_config(GATE_POLICY_KEY, r#"{"productionDoubleApproval":false}"#)?;
+        check(&server, ActionRiskLevel::Medium, 1)?;
+        assert!(check(&server, ActionRiskLevel::Medium, 2).is_err());
+        assert!(check(&server, ActionRiskLevel::High, 1).is_err());
+        db.revoke_mcp_token(token_id)?;
+        assert!(auth.check_current(&ActionRiskLevel::Medium, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_rejects_mixed_rule_version_and_risk() -> Result<(), crate::error::AppError> {
+        use super::{policy_snapshot_version, reassess_mcp_approval_steps};
+        use crate::database::mcp_asset_scope::{McpAssetSelection, McpTokenMetadata};
+        use crate::services::approval_policy::{APPROVAL_MODE_KEY, GATE_POLICY_KEY};
+
+        let db = Database::init(":memory:")?;
+        db.set_ai_lock_until(Some(-1))?;
+        db.set_config(GATE_POLICY_KEY, r#"{"productionDoubleApproval":false}"#)?;
+        let server_id = db.add_server(
+            "server-a",
+            "192.0.2.1",
+            22,
+            "fixture",
+            "password",
+            "[]",
+            "production",
+            "approval",
+            "linux",
+            "",
+            false,
+            false,
+            None,
+            "",
+        )?;
+        let token_id = db.add_confirmed_mcp_token(
+            McpTokenMetadata {
+                name: "fixture",
+                client: "custom",
+                server_scope: "server-a",
+                tool_scope: "request_approval",
+                expires_at: None,
+                token_hint: "fixture-metadata-only",
+            },
+            McpAssetSelection::ServerIds(&[server_id]),
+        )?;
+        let auth = super::McpApprovalAuthorization {
+            db: &db,
+            token_id,
+            server_id,
+            server_alias: "server-a",
+            has_changes: true,
+        };
+        let server = auth.authorized_server()?;
+        let (mut task, mut plan) = fixture();
+        task.expires_at = chrono::Utc::now().timestamp() + 300;
+        plan.expires_at = task.expires_at;
+        plan.targets[0].server_id = server_id;
+        for step in &mut task.steps {
+            step.target_server_id = Some(server_id);
+        }
+        let mut snapshot: serde_json::Value =
+            serde_json::from_str(task.result.as_deref().expect("snapshot"))?;
+        snapshot["target"]["serverId"] = json!(server_id);
+        task.result = Some(snapshot.to_string());
+        let inputs = validate_mcp_approval_snapshot(&task, &plan, &plan.normalized_command)?;
+        let before = db.list_policy_rules(false)?;
+        plan.rule_version = policy_snapshot_version(&before);
+        for mode in ["single", "adaptive"] {
+            db.set_config(APPROVAL_MODE_KEY, mode)?;
+            auth.check_plan(&plan, task.expires_at, &inputs)?;
+        }
+        // 即使新旧风险都满足单人门槛，也不能继续使用与实际评估不一致的计划。
+        plan.risk.level = ActionRiskLevel::LowReadonly;
+        assert!(auth.check_plan(&plan, task.expires_at, &inputs).is_err());
+        plan.risk.level = ActionRiskLevel::Medium;
+        db.set_ai_lock_until(None)?;
+        assert!(auth.check_plan(&plan, task.expires_at, &inputs).is_err());
+        db.set_ai_lock_until(Some(-1))?;
+
+        // 固定交错顺序：在取得旧规则之后、写入审批版本之前升级规则。
+        db.save_policy_rule(&crate::models::PolicyRule {
+            id: "fixture:review".into(),
+            label: "fixture".into(),
+            pattern: "^systemctl restart nginx$".into(),
+            risk_level: ActionRiskLevel::High,
+            action: "review".into(),
+            enabled: true,
+            builtin: false,
+            rule_version: "fixture-v2".into(),
+            created_at: 2,
+            updated_at: 2,
+        })?;
+        let after = db.list_policy_rules(false)?;
+        assert_ne!(
+            policy_snapshot_version(&before),
+            policy_snapshot_version(&after)
+        );
+        assert_eq!(
+            reassess_mcp_approval_steps(&db, &server, &plan, &inputs, &before)?,
+            ActionRiskLevel::Medium
+        );
+        assert_eq!(
+            reassess_mcp_approval_steps(&db, &server, &plan, &inputs, &after)?,
+            ActionRiskLevel::High
+        );
+        assert!(auth.check_plan(&plan, task.expires_at, &inputs).is_err());
+        // 模拟历史混合单据。人审与后台共用的复核点必须以当前 High 要求双人。
+        plan.rule_version = policy_snapshot_version(&after);
+        for mode in ["single", "adaptive"] {
+            db.set_config(APPROVAL_MODE_KEY, mode)?;
+            for status in ["pending_approval", "executing"] {
+                plan.status = status.into();
+                let err = auth
+                    .check_plan(&plan, task.expires_at, &inputs)
+                    .expect_err("must require a second approver");
+                assert!(err.to_string().contains("第二审批人"));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -5117,12 +5324,17 @@ mod mcp_approval_snapshot_tests {
                 verification: Some("uptime".into()),
             })
             .collect::<Vec<_>>();
-        assert!(super::reassess_mcp_approval_steps(&db, &server, &plan, &inputs).is_ok());
+        let rules = db.list_policy_rules(false).expect("rules");
+        let check = |inputs: &[super::McpPolicyInputs]| {
+            super::reassess_mcp_approval_steps(&db, &server, &plan, inputs, &rules)
+        };
+        assert!(check(&inputs).is_ok());
+        assert!(check(&inputs[..1]).is_err());
         inputs[1].command = "cat  /var/log/fixture.log".into();
-        assert!(super::reassess_mcp_approval_steps(&db, &server, &plan, &inputs).is_err());
+        assert!(check(&inputs).is_err());
         inputs[1].command = "df -h".into();
         inputs[1].verification = Some("cat /var/log/fixture.log ".into());
-        assert!(super::reassess_mcp_approval_steps(&db, &server, &plan, &inputs).is_err());
+        assert!(check(&inputs).is_err());
     }
 
     #[test]
@@ -5157,7 +5369,8 @@ mod mcp_approval_snapshot_tests {
             command: "systemctl restart nginx".into(),
             verification: Some("systemctl is-active nginx".into()),
         }];
-        assert!(super::reassess_mcp_approval_steps(&db, &server, &plan, &inputs).is_err());
+        let rules = db.list_policy_rules(false).expect("rules");
+        assert!(super::reassess_mcp_approval_steps(&db, &server, &plan, &inputs, &rules).is_err());
     }
 
     #[test]

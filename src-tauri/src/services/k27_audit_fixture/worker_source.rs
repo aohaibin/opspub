@@ -71,7 +71,7 @@ fn execute_queued_mcp_approval(
             let current_task = db
                 .get_mcp_operation_task(binding.token_id, &task_id)?
                 .ok_or_else(|| AppError::NotFound("MCP task not found".into()))?;
-            authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
+            authorization.check_plan(&plan, current_task.expires_at, &policy_inputs)?;
             let (current_action, _) =
                 mcp_action_for_command(&execution_step.command).ok_or_else(|| {
                     AppError::InvalidInput("MCP command step is no longer supported".into())
@@ -90,14 +90,6 @@ fn execute_queued_mcp_approval(
                 return Err(AppError::InvalidInput(
                     "MCP command step hash changed".into(),
                 ));
-            }
-            if let Some(command) = inputs.verification.as_deref() {
-                CopilotPolicyService::authorize_plan_verification(
-                    db,
-                    approval.server_id,
-                    &approval.server_alias,
-                    command,
-                )?;
             }
             if !db.transition_mcp_operation_step(
                 &task_id,
@@ -126,7 +118,7 @@ fn execute_queued_mcp_approval(
                     verification,
                     approval.server_id,
                 )?;
-                authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
+                authorization.check_plan(&plan, current_task.expires_at, &policy_inputs)?;
                 DeploymentService::execute_mcp_command(
                     app.clone(),
                     &execution_step.command,
@@ -138,7 +130,7 @@ fn execute_queued_mcp_approval(
                 run_service_preflight(db, approval.server_id, &execution_step.command).and_then(
                     |()| {
                         // 服务预检可能等待远端响应，分派主命令前重新读取授权。
-                        authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
+                        authorization.check_plan(&plan, current_task.expires_at, &policy_inputs)?;
                         WorkbenchService::execute_with_timeout(
                             db,
                             WorkbenchCommandRequest {
@@ -216,15 +208,7 @@ fn execute_queued_mcp_approval(
                 let current_task = db
                     .get_mcp_operation_task(binding.token_id, &task_id)?
                     .ok_or_else(|| AppError::NotFound("MCP task not found".into()))?;
-                authorization.check_step(&plan, current_task.expires_at, execution_step, inputs)?;
-                CopilotPolicyService::authorize_plan_verification(
-                    db,
-                    approval.server_id,
-                    &approval.server_alias,
-                    inputs.verification.as_deref().ok_or_else(|| {
-                        AppError::InvalidInput("MCP original verification is missing".into())
-                    })?,
-                )?;
+                authorization.check_plan(&plan, current_task.expires_at, &policy_inputs)?;
                 let verification_step = current_task.steps.iter().find(|step| {
                     step.kind == "verification" && step.sequence == index as i64 * 2 + 1
                 });

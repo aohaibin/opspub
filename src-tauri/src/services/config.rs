@@ -1,6 +1,9 @@
 use crate::database::Database;
 use crate::error::AppError;
 use crate::models::AppConfig;
+use crate::services::approval_policy::{
+    update_other_gate_fields, APPROVAL_MODE_KEY, GATE_POLICY_KEY,
+};
 use crate::services::audit::{parse_retention_days, AUDIT_RETENTION_CONFIG_KEY};
 
 /// 配置管理服务
@@ -23,6 +26,12 @@ impl ConfigService {
         if key.is_empty() {
             return Err(AppError::InvalidInput("配置键不能为空".into()));
         }
+        if key == APPROVAL_MODE_KEY {
+            return Err(AppError::InvalidInput("审批模式须通过专用接口修改".into()));
+        }
+        if key == GATE_POLICY_KEY {
+            return update_other_gate_fields(db, value);
+        }
         // 安全总开关只允许专用命令修改，避免通用配置 IPC 绕过审批策略。
         if key == "ai_unlock_until" {
             return Err(AppError::InvalidInput(
@@ -39,6 +48,11 @@ impl ConfigService {
 
     /// 删除配置
     pub fn delete(db: &Database, key: &str) -> Result<(), AppError> {
+        if matches!(key, APPROVAL_MODE_KEY | GATE_POLICY_KEY) {
+            return Err(AppError::InvalidInput(
+                "审批策略不能通过通用接口删除".into(),
+            ));
+        }
         if key == "ai_unlock_until" {
             return Err(AppError::InvalidInput(
                 "AI 操作总开关须通过专用接口修改".into(),

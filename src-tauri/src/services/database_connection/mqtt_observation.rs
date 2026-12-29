@@ -58,18 +58,76 @@ struct BoundAuthority {
     host: watch::Receiver<Option<ConnectionVersion>>,
 }
 
-// 协议阶段另留出 DISCONNECT 时间。终态审计不能延长签发时的总预算。
+// 协议阶段另留出 DISCONNECT 时间。终态审计不能延长接收时的总预算。
 const MAX_AUDIT_RESERVE: Duration = Duration::from_secs(2);
 // Windows 定时器唤醒有粒度，给释放资源和返回拒绝预留时间。
 const RETURN_RESERVE: Duration = Duration::from_millis(40);
 
+/// 宿主在排队和选取预置快照前创建。字段私有且不实现 Clone，签发时一次性消费。
+pub(crate) struct MqttRequest {
+    id: Uuid,
+    started_at: Instant,
+    budget: TimeoutMs,
+    deadline: Instant,
+}
+
+impl MqttRequest {
+    pub(crate) fn receive(duration_ms: Option<u64>) -> Result<Self, AppError> {
+        let started_at = Instant::now();
+        let id = Uuid::new_v4();
+        let duration_ms = duration_ms.unwrap_or(DEFAULT_MS);
+        if !(200..=MAX_MS).contains(&duration_ms) {
+            return Err(invalid("MQTT 观察时间超出范围"));
+        }
+        let budget = TimeoutMs::try_from(duration_ms as u32).map_err(|_| denied())?;
+        Ok(Self {
+            id,
+            started_at,
+            budget,
+            deadline: started_at + Duration::from_millis(duration_ms),
+        })
+    }
+
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    fn duration_ms(&self) -> u64 {
+        u64::from(u32::from(self.budget))
+    }
+}
+
 struct Grant {
     audit_subject: i64,
     scope: FrozenReadScope,
-    started_at: Instant,
+    request: MqttRequest,
     broker: Broker,
-    duration_ms: u64,
     live: BoundAuthority,
+}
+
+impl Grant {
+    fn deadline(&self) -> Instant {
+        // 授权可能更早过期。签发、兑换和交付都不能占用返回预留。
+        self.request
+            .deadline()
+            .min(Instant::from_std(self.scope.deadline()))
+            - RETURN_RESERVE
+    }
+
+    fn protocol_deadline(&self) -> Instant {
+        // 文件审计只从原申请中预留四分之一，最多 2 秒。
+        let reserve = Duration::from_millis(self.request.duration_ms() / 4).min(MAX_AUDIT_RESERVE);
+        self.deadline() - reserve
+    }
+
+    fn can_start(&self, now: Instant) -> bool {
+        // 协议层自行从 protocol_deadline 扣除断开时间。这里只判断是否还可发起审批。
+        now < self.protocol_deadline() - mqtt_protocol::DISCONNECT_BUDGET
+    }
 }
 
 #[derive(Default)]
@@ -264,8 +322,7 @@ impl Broker {
 fn authorize(
     trust: &Trust<'_>,
     target: ReadTarget,
-    started_at: Instant,
-    duration_ms: u64,
+    request: &MqttRequest,
 ) -> Result<FrozenReadScope, AppError> {
     // 上游 validate_broker 已核实保存的能力。只映射这一项动作，不授予列表或写入。
     let (operation, capability, page) = match &target {
@@ -301,8 +358,8 @@ fn authorize(
             operation,
             target,
             page,
-            budget: TimeoutMs::try_from(duration_ms as u32).map_err(|_| denied())?,
-            started_at: started_at.into_std(),
+            budget: request.budget,
+            started_at: request.started_at.into_std(),
         },
         None,
         Instant::now().into_std(),
@@ -311,7 +368,7 @@ fn authorize(
 }
 
 impl MqttObservationService {
-    /// 宿主初始化时加载，不得在签发后的请求预算内启动系统根证书读取。
+    /// 宿主初始化时加载，不得在接收请求后启动系统根证书读取。
     pub(crate) async fn prepare_tls(
         cancel: &CancellationToken,
         deadline: Instant,
@@ -322,19 +379,17 @@ impl MqttObservationService {
     /// 宿主提供已持有的连接快照与 Topic 授权，签发过程无需读取 SQLite。
     pub(crate) fn issue(
         &self,
+        request: MqttRequest,
         snapshot: &SavedSnapshot,
         trust: &Trust<'_>,
         topic: Option<String>,
-        duration_ms: Option<u64>,
     ) -> Result<ConnectionRef, AppError> {
         let connection = &snapshot.connection;
-        let start = Instant::now();
-        let duration_ms = duration_ms.unwrap_or(DEFAULT_MS);
-        if trust.audit_subject <= 0 || trust.subject.id.len() > 256 {
+        if Instant::now() >= request.deadline() - RETURN_RESERVE
+            || trust.audit_subject <= 0
+            || trust.subject.id.len() > 256
+        {
             return Err(denied());
-        }
-        if !(200..=MAX_MS).contains(&duration_ms) {
-            return Err(invalid("MQTT 观察时间超出范围"));
         }
         let broker = validate_broker(connection, topic.is_some())?;
         let target = match topic {
@@ -345,7 +400,7 @@ impl MqttObservationService {
             Some(_) => return Err(invalid("MQTT 需要有效的精确 Topic")),
             None => ReadTarget::Connection,
         };
-        let scope = authorize(trust, target, start, duration_ms)?;
+        let scope = authorize(trust, target, &request)?;
         let live = trust.live.clone();
         if connection.id != trust.version.id
             || snapshot.version != trust.version
@@ -358,23 +413,21 @@ impl MqttObservationService {
         let grant = Grant {
             audit_subject: trust.audit_subject,
             scope,
-            started_at: start,
+            request,
             broker,
-            duration_ms,
             live,
         };
         let mut pending = self.pending.try_lock().map_err(|_| denied())?;
-        pending.retain(|_, grant| {
-            grant.live.epoch.current() && grant.scope.deadline() > Instant::now().into_std()
-        });
+        pending.retain(|_, grant| grant.live.epoch.current() && grant.deadline() > Instant::now());
         if pending.len() >= MAX_PENDING {
             return Err(AppError::ResourceUnsupported(
                 "MQTT 连接引用数已达上限".into(),
             ));
         }
+        // 引用独立生成，不能用审计中可见的请求 ID 兑换授权。
         let key = format!("cr_{}", Uuid::new_v4());
         let reference = ConnectionRef::try_from(key.clone()).map_err(|_| denied())?;
-        if !grant.live.epoch.current() {
+        if !grant.live.epoch.current() || Instant::now() >= grant.deadline() {
             return Err(denied());
         }
         pending.insert(key, grant);
@@ -388,6 +441,23 @@ impl MqttObservationService {
         cancel: &CancellationToken,
         host: Option<Host<'_>>,
     ) -> Result<Observation, AppError> {
+        self.run_with_transport(trust, reference, cancel, host, mqtt_protocol::connect_tls)
+            .await
+    }
+
+    // 对外入口固定使用校验过的 TLS。仅同模块测试可换用内存流验证完整交付流程。
+    async fn run_with_transport<'a, T, Open>(
+        &self,
+        trust: &Trust<'_>,
+        reference: ConnectionRef,
+        cancel: &CancellationToken,
+        host: Option<Host<'a>>,
+        open: impl FnOnce(&'a PreparedTls, SocketAddr, ServerName<'static>) -> Open,
+    ) -> Result<Observation, AppError>
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        Open: std::future::Future<Output = Result<T, End>>,
+    {
         let grant = {
             let key = String::from(reference);
             let mut pending = self.pending.try_lock().map_err(|_| denied())?;
@@ -399,7 +469,7 @@ impl MqttObservationService {
             pending.remove(&key).ok_or_else(denied)?
         };
         let binding = grant.scope.binding();
-        let deadline = Instant::from_std(grant.scope.deadline()) - RETURN_RESERVE;
+        let deadline = grant.deadline();
         let budget = Budget {
             cancel: Some(cancel),
             deadline,
@@ -412,14 +482,7 @@ impl MqttObservationService {
                 || !trust.live.epoch.matches(&grant.live.epoch)
                 || trust.audit_subject != grant.audit_subject
                 || trust.version != binding.connection
-                || authorize(
-                    trust,
-                    binding.target.clone(),
-                    grant.started_at,
-                    grant.duration_ms,
-                )?
-                .binding()
-                    != binding
+                || authorize(trust, binding.target.clone(), &grant.request)?.binding() != binding
             {
                 return Err(denied());
             }
@@ -439,10 +502,14 @@ impl MqttObservationService {
             ReadTarget::Connection => None,
             _ => return Err(denied()),
         };
-        let id = Uuid::new_v4();
+        let id = grant.request.id();
+        let duration_ms = grant.request.duration_ms();
         let (approved, receipt) = oneshot::channel();
-        let audit_command = audit_command(id, binding.connection.id, topic, grant.duration_ms)?;
+        let audit_command = audit_command(id, binding.connection.id, topic, duration_ms)?;
         budget.check().map_err(|_| denied())?;
+        if !grant.can_start(Instant::now()) {
+            return Err(denied());
+        }
         host.attempt
             .send(Attempt {
                 id,
@@ -450,7 +517,7 @@ impl MqttObservationService {
                 subject: binding.subject_id.clone(),
                 version: binding.connection,
                 target: binding.target.clone(),
-                duration_ms: grant.duration_ms,
+                duration_ms,
                 deadline,
                 audit_command,
                 approved,
@@ -477,11 +544,8 @@ impl MqttObservationService {
             credential,
             mut terminal,
         } = admission;
-        // 文件审计提交可能超过固定 50 ms。只从原申请中预留四分之一，最多 2 秒，
-        // 任何阶段都不能重置截止时间，短请求仍可能在联网前耗尽预算。
-        let audit_reserve = Duration::from_millis(grant.duration_ms / 4).min(MAX_AUDIT_RESERVE);
         let protocol_budget = Budget {
-            deadline: deadline - audit_reserve,
+            deadline: grant.protocol_deadline(),
             ..budget
         };
         let result = if !credential.matches(&grant) {
@@ -490,7 +554,7 @@ impl MqttObservationService {
             Observation::ended(End::AuthorizationChanged)
         } else {
             let protocol = mqtt_protocol::run(
-                mqtt_protocol::connect_tls(host.tls, address, name),
+                open(host.tls, address, name),
                 Session {
                     topic,
                     username: &broker.username,

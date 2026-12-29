@@ -30,7 +30,7 @@ const MAX_PACKET: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 32 * 1024;
 const MAX_TOTAL: usize = 1024 * 1024;
 pub(super) const MAX_MESSAGES: usize = 200;
-const DISCONNECT_BUDGET: Duration = Duration::from_millis(100);
+pub(super) const DISCONNECT_BUDGET: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

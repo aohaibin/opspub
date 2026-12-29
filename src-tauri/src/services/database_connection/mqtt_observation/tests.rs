@@ -19,6 +19,19 @@ use crate::services::database_connection::mqtt_protocol::{self, Budget, End, Ses
 
 const TOPIC: &str = "fixture/allowed";
 
+// 旧夹具没有排队步骤，统一在签发前接收；涉及入口时间的测试显式分两步。
+impl MqttObservationService {
+    fn issue_now(
+        &self,
+        snapshot: &SavedSnapshot,
+        trust: &Trust<'_>,
+        topic: Option<String>,
+        duration_ms: Option<u64>,
+    ) -> Result<ConnectionRef, AppError> {
+        self.issue(MqttRequest::receive(duration_ms)?, snapshot, trust, topic)
+    }
+}
+
 struct Fixture {
     db: Arc<Database>,
     snapshot: SavedSnapshot,
@@ -193,7 +206,9 @@ async fn saved_restore_same_versions_never_revives_approval_grant_or_credential(
     let service = MqttObservationService::default();
     let old = &fixture.snapshot;
     let credential = fixture.credential();
-    let reference = service.issue(old, &trust, None, Some(MAX_MS)).expect("old");
+    let reference = service
+        .issue_now(old, &trust, None, Some(MAX_MS))
+        .expect("old");
     // 只改工作区的其他数据。ID、配置、凭据及两个 SQLite 版本始终完全相同。
     fixture.db.set_config("fixture", "newer").expect("newer");
     fixture.db.restore_snapshot(&backup).expect("restore");
@@ -202,8 +217,8 @@ async fn saved_restore_same_versions_never_revives_approval_grant_or_credential(
     assert!(validate_broker(&fresh.connection, false).expect("broker") == credential.broker);
     assert!(old.bind().is_err());
     assert!(PreparedCredential::load_saved(&fixture.db, old, |_| panic!("old read")).is_err());
-    assert!(service.issue(old, &trust, None, None).is_err());
-    assert!(service.issue(&fresh, &trust, None, None).is_err());
+    assert!(service.issue_now(old, &trust, None, None).is_err());
+    assert!(service.issue_now(&fresh, &trust, None, None).is_err());
     assert!(matches!(
         service
             .run(&trust, reference, &CancellationToken::new(), None)
@@ -216,9 +231,9 @@ async fn saved_restore_same_versions_never_revives_approval_grant_or_credential(
         live: &live,
         ..trust
     };
-    assert!(service.issue(old, &new_trust, None, None).is_err());
+    assert!(service.issue_now(old, &new_trust, None, None).is_err());
     let reference = service
-        .issue(&fresh, &new_trust, None, None)
+        .issue_now(&fresh, &new_trust, None, None)
         .expect("reissue");
     let next = PreparedCredential::load_saved(&fixture.db, &fresh, |_| {
         Ok(Some(DatabasePassword(SYNTHETIC.into())))
@@ -334,7 +349,7 @@ async fn saved_delete_wakes_stalled_admission_without_host_reply() {
         };
         let service = MqttObservationService::default();
         let reference = service
-            .issue(&fixture.snapshot, &trust, None, Some(MAX_MS))
+            .issue_now(&fixture.snapshot, &trust, None, Some(MAX_MS))
             .expect("reference");
         let (tls, _) = tls_pair();
         service
@@ -438,23 +453,23 @@ async fn saved_capabilities_and_exact_scope_gate_reference_issuance() {
         "$queue/topic",
     ] {
         assert!(service
-            .issue(&fixture.snapshot, &trust, Some(topic.into()), None)
+            .issue_now(&fixture.snapshot, &trust, Some(topic.into()), None)
             .is_err());
     }
     assert!(service
-        .issue(&fixture.snapshot, &trust, Some(TOPIC.into()), Some(30_001))
+        .issue_now(&fixture.snapshot, &trust, Some(TOPIC.into()), Some(30_001))
         .is_err());
     assert!(service
-        .issue(&fixture.snapshot, &trust, Some(TOPIC.into()), None)
+        .issue_now(&fixture.snapshot, &trust, Some(TOPIC.into()), None)
         .is_ok());
     let mut no_read = fixture.snapshot.clone();
     no_read.connection.capabilities.execute_read = false;
     assert!(service
-        .issue(&no_read, &trust, Some(TOPIC.into()), None)
+        .issue_now(&no_read, &trust, Some(TOPIC.into()), None)
         .is_err());
-    assert!(service.issue(&no_read, &trust, None, None).is_ok());
+    assert!(service.issue_now(&no_read, &trust, None, None).is_ok());
     no_read.connection.capabilities.test_connection = false;
-    assert!(service.issue(&no_read, &trust, None, None).is_err());
+    assert!(service.issue_now(&no_read, &trust, None, None).is_err());
 }
 
 #[tokio::test]
@@ -482,7 +497,7 @@ async fn hostname_without_bounded_dns_never_requests_approval_or_credentials() {
     .is_err());
     for topic in [None, Some(TOPIC.into())] {
         let reference = service
-            .issue(&fixture.snapshot, &trust, topic, None)
+            .issue_now(&fixture.snapshot, &trust, topic, None)
             .expect("issue");
         let (attempt, rx) = oneshot::channel();
         let result = service
@@ -496,6 +511,84 @@ async fn hostname_without_bounded_dns_never_requests_approval_or_credentials() {
         assert!(matches!(result, Err(AppError::ResourceUnsupported(_))));
         assert!(rx.await.is_err());
         assert!(service.pending.try_lock().expect("pending").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn received_request_expiring_before_issue_leaves_no_grant_or_approval() {
+    let fixture = Fixture::saved("127.0.0.1", 8883);
+    let service = MqttObservationService::default();
+    let request = MqttRequest::receive(Some(200)).expect("minimum budget");
+    let expiry = std::time::Instant::now() + Duration::from_secs(15);
+    let policy = fixture.policy(expiry);
+    let subject = AuthenticatedSubject {
+        id: policy.subject_id,
+        permissions: &[ReadOperation::TestConnection],
+        valid_until: expiry,
+    };
+    let trust = Trust {
+        audit_subject: 1,
+        subject: &subject,
+        policy: &policy,
+        version: fixture.version,
+        live: &fixture.live,
+    };
+    tokio::time::sleep_until(request.deadline()).await;
+    assert!(matches!(
+        service.issue(request, &fixture.snapshot, &trust, None),
+        Err(AppError::ResourceAuthRequired(_))
+    ));
+    assert!(service.pending.try_lock().expect("pending").is_empty());
+
+    // 仍在总时限内，但已到审计和断开预留。不得发审批或触碰传输。
+    let request = MqttRequest::receive(Some(800)).expect("request");
+    let stop = request.deadline()
+        - RETURN_RESERVE
+        - Duration::from_millis(200)
+        - mqtt_protocol::DISCONNECT_BUDGET;
+    let reference = service
+        .issue(request, &fixture.snapshot, &trust, None)
+        .expect("issue");
+    {
+        let pending = service.pending.try_lock().expect("pending");
+        let grant = pending.values().next().expect("one grant");
+        assert!(grant.can_start(stop - Duration::from_nanos(1)));
+        assert!(!grant.can_start(stop));
+    }
+    let (tls, _) = tls_pair();
+    let (attempt, rx) = oneshot::channel();
+    tokio::time::sleep_until(stop).await;
+    let result = service
+        .run_with_transport::<tokio::io::DuplexStream, _>(
+            &trust,
+            reference,
+            &CancellationToken::new(),
+            Some(Host { tls: &tls, attempt }),
+            |_, _, _| async { panic!("expired request opened transport") },
+        )
+        .await;
+    assert!(matches!(result, Err(AppError::ResourceAuthRequired(_))));
+    assert!(rx.await.is_err());
+    assert!(service.pending.try_lock().expect("pending").is_empty());
+}
+
+#[test]
+fn received_request_validates_duration_before_issuance() {
+    for ms in [0, 199, MAX_MS + 1, u64::MAX] {
+        assert!(matches!(
+            MqttRequest::receive(Some(ms)),
+            Err(AppError::ResourceInvalidConfig(_))
+        ));
+    }
+    for ms in [None, Some(200), Some(MAX_MS)] {
+        let request = MqttRequest::receive(ms).expect("valid");
+        let duration = ms.unwrap_or(DEFAULT_MS);
+        assert_eq!(request.duration_ms(), duration);
+        assert_eq!(
+            request.deadline() - request.started_at,
+            Duration::from_millis(duration)
+        );
+        assert_ne!(request.id(), MqttRequest::receive(ms).expect("next").id());
     }
 }
 
@@ -522,10 +615,10 @@ async fn changed_audit_subject_or_late_redemption_cannot_request_approval() {
         ..trust
     };
     assert!(service
-        .issue(&fixture.snapshot, &invalid, None, None)
+        .issue_now(&fixture.snapshot, &invalid, None, None)
         .is_err());
     let reference = service
-        .issue(&fixture.snapshot, &trust, None, None)
+        .issue_now(&fixture.snapshot, &trust, None, None)
         .expect("issue");
     let changed = Trust {
         audit_subject: 2,
@@ -540,7 +633,7 @@ async fn changed_audit_subject_or_late_redemption_cannot_request_approval() {
     let (tls, _) = tls_pair();
     let (attempt, rx) = oneshot::channel();
     let reference = service
-        .issue(&fixture.snapshot, &trust, None, Some(200))
+        .issue_now(&fixture.snapshot, &trust, None, Some(200))
         .expect("issue");
     tokio::time::sleep(Duration::from_millis(210)).await;
     assert!(service
@@ -607,7 +700,7 @@ async fn stale_generations_are_denied_before_credentials_and_transport() {
         },
     ] {
         let reference = service
-            .issue(&fixture.snapshot, &trust, Some(TOPIC.into()), None)
+            .issue_now(&fixture.snapshot, &trust, Some(TOPIC.into()), None)
             .expect("reference");
         let changed = ResourcePolicy {
             connection: version,
@@ -647,7 +740,7 @@ async fn reference_is_single_use_and_rejection_leaves_no_audit() {
         live: &fixture.live,
     };
     let reference = service
-        .issue(&fixture.snapshot, &trust, Some(TOPIC.into()), None)
+        .issue_now(&fixture.snapshot, &trust, Some(TOPIC.into()), None)
         .expect("reference");
     let handle = String::from(reference);
     let cancel = CancellationToken::new();
@@ -685,7 +778,7 @@ async fn pre_cancelled_reference_avoids_credentials_and_transport() {
         live: &fixture.live,
     };
     let reference = service
-        .issue(&fixture.snapshot, &trust, None, None)
+        .issue_now(&fixture.snapshot, &trust, None, None)
         .expect("reference");
     let cancel = CancellationToken::new();
     cancel.cancel();
@@ -716,7 +809,7 @@ async fn unsupported_credential_path_releases_single_use_grant() {
     snapshot.connection.username = "fixture-account".into();
     snapshot.connection.credentials_ref = "fixture-credential-ref".into();
     let reference = service
-        .issue(&snapshot, &trust, None, Some(500))
+        .issue_now(&snapshot, &trust, None, Some(500))
         .expect("reference");
     assert!(matches!(
         service
@@ -841,7 +934,7 @@ async fn blocked_sync_dependency_is_never_acquired_by_observation() {
     let duration = Duration::from_millis(200);
     let start = Instant::now();
     let reference = service
-        .issue(
+        .issue_now(
             &fixture.snapshot,
             &trust,
             None,
@@ -1048,6 +1141,113 @@ enum Mode {
 // 文件库使用 FULL 同步落盘。不同测试的磁盘夹具串行，避免互相占用计时窗口。
 static AUDIT_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[tokio::test]
+async fn received_request_keeps_id_and_deadline_through_audit_and_delivery() {
+    let _serial = AUDIT_FIXTURE.lock().await;
+    let fixture = Fixture::saved("127.0.0.1", 8883);
+    let service = MqttObservationService::default();
+    let (tls, _) = tls_pair();
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("audit.sqlite");
+    for late in [false, true] {
+        let mut journal = Journal::open(&path).expect("journal");
+        let credential = fixture.credential();
+        let request = MqttRequest::receive(None).expect("receive");
+        let id = request.id();
+        let deadline = request.deadline();
+        // 模拟先排队再从已预置的快照建立信任，不能从 issue 重新计时。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let expiry = std::time::Instant::now() + Duration::from_secs(60);
+        let policy = fixture.policy(expiry);
+        let subject = AuthenticatedSubject {
+            id: policy.subject_id,
+            permissions: &[ReadOperation::TestConnection],
+            valid_until: expiry,
+        };
+        let trust = Trust {
+            audit_subject: 1,
+            subject: &subject,
+            policy: &policy,
+            version: fixture.version,
+            live: &fixture.live,
+        };
+        let reference = service
+            .issue(request, &fixture.snapshot, &trust, None)
+            .expect("issue");
+        let (attempt, rx) = oneshot::channel();
+        let cancel = CancellationToken::new();
+        let (client, mut stream) = duplex(1024);
+        let run = service.run_with_transport(
+            &trust,
+            reference,
+            &cancel,
+            Some(Host { tls: &tls, attempt }),
+            |_, _, _| async move { Ok(client) },
+        );
+        tokio::pin!(run);
+        let host = async {
+            let attempt = rx.await.expect("attempt");
+            assert_eq!(attempt.id, id);
+            assert_eq!(attempt.deadline, deadline - RETURN_RESERVE);
+            assert_eq!(attempt.duration_ms, DEFAULT_MS);
+            assert!(attempt.audit_command.contains(&format!("request={id} ")));
+            let (pending, permit) = journal
+                .begin(
+                    attempt.id,
+                    attempt.audit_subject,
+                    attempt.version.id,
+                    ReadOperation::TestConnection,
+                )
+                .expect("begin");
+            let (terminal, rx) = oneshot::channel();
+            assert!(attempt
+                .approved
+                .send(Approved {
+                    permit,
+                    credential,
+                    terminal
+                })
+                .is_ok());
+            send_fixture_frames(&mut stream, false).await;
+            assert!(matches!(
+                next_packet(&mut stream).await,
+                Packet::Disconnect(_)
+            ));
+            let terminal = rx.await.expect("terminal");
+            assert_eq!(terminal.id, id);
+            assert_eq!(terminal.deadline, deadline - RETURN_RESERVE);
+            assert_eq!(terminal.collection, Ok(()));
+            let receipt = pending.finish(terminal.collection).expect("persist");
+            (terminal.persisted, receipt)
+        };
+        let (persisted, receipt) = tokio::select! {
+            result = &mut run => panic!("returned before receipt: {result:?}"),
+            ready = host => ready,
+        };
+        if late {
+            // 暂停轮询交付方，让有效回执与原截止同时就绪，复现宿主调度延误。
+            tokio::time::sleep_until(deadline).await;
+        }
+        assert!(persisted.send(receipt).is_ok());
+        let result = run.await;
+        if late {
+            assert!(matches!(result, Err(AppError::ResourceUnsupported(_))));
+        } else {
+            assert_eq!(result.expect("deliver").end, End::Probed);
+        }
+        drop(journal);
+        let status: String = rusqlite::Connection::open(&path)
+            .expect("reopen")
+            .query_row(
+                "SELECT result_category FROM host_audit_attempt WHERE request_id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .expect("audit row for original request");
+        assert_eq!(status, "collected");
+    }
+}
+
 async fn exercise(mode: Mode, ms: u64) -> Result<Observation, AppError> {
     let _serial = if mode == Mode::StalledAdmission {
         None
@@ -1094,7 +1294,7 @@ async fn exercise(mode: Mode, ms: u64) -> Result<Observation, AppError> {
     let cancel = CancellationToken::new();
     let start = Instant::now();
     let reference = service
-        .issue(
+        .issue_now(
             &fixture.snapshot,
             &trust,
             observe.then(|| TOPIC.into()),
@@ -1429,7 +1629,7 @@ async fn dropped_run_and_lost_terminal_recover_interrupted_before_readmission() 
             let cancel = CancellationToken::new();
             let (attempt, request) = oneshot::channel();
             let reference = service
-                .issue(&fixture.snapshot, &trust, None, None)
+                .issue_now(&fixture.snapshot, &trust, None, None)
                 .expect("issue");
             let mut run = Box::pin(service.run(
                 &trust,

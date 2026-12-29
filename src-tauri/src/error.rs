@@ -57,6 +57,9 @@ pub enum AppError {
     #[error("{0}")]
     ResourceAuthRequired(String),
 
+    #[error("等待读取本地保存的数据库连接超时")]
+    SavedConnectionReadTimeout,
+
     #[error(transparent)]
     RemoteDatabase(#[from] RemoteDatabaseFailure),
 
@@ -99,6 +102,7 @@ impl From<AppError> for CommandError {
             AppError::ResourceUnsupported(_) => "RESOURCE_UNSUPPORTED",
             AppError::ResourceInvalidConfig(_) => "RESOURCE_INVALID_CONFIG",
             AppError::ResourceAuthRequired(_) => "RESOURCE_AUTH_REQUIRED",
+            AppError::SavedConnectionReadTimeout => "RESOURCE_CONNECT_TIMEOUT",
             AppError::RemoteDatabase(failure) => failure.code(),
             AppError::SshCredentialRebindRequired => "SSH_CREDENTIAL_REBIND_REQUIRED",
             AppError::SftpUploadConflict(_) => "SFTP_UPLOAD_CONFLICT",

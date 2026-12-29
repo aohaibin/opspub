@@ -5,9 +5,11 @@ use std::time::Instant;
 
 use serde::Deserialize;
 
+#[cfg(any(test, feature = "consul-product"))]
+use super::lookup_connection;
 use super::{
-    lookup_connection, normalize_engine, AppError, Database, DatabaseConnection,
-    DatabaseConnectionInput, DatabaseProbeResult, ResourceAdapter,
+    normalize_engine, AppError, Database, DatabaseConnection, DatabaseConnectionInput,
+    DatabaseProbeResult, ResourceAdapter,
 };
 use crate::services::resource_connection::CONSUL_TLS;
 
@@ -107,10 +109,8 @@ pub(crate) enum ReadResult {
 #[cfg(not(feature = "consul-product"))]
 pub(crate) type ReadResult = ();
 
-pub(super) async fn load_saved(
-    db: &Arc<Database>,
-    id: i64,
-) -> Result<DatabaseConnection, AppError> {
+#[cfg(feature = "consul-product")]
+async fn load_saved(db: &Arc<Database>, id: i64) -> Result<DatabaseConnection, AppError> {
     let db = Arc::clone(db);
     tokio::task::spawn_blocking(move || lookup_connection(&db, id))
         .await

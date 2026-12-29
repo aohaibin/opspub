@@ -576,26 +576,21 @@ async fn blocked_sync_dependency_is_never_acquired_by_observation() {
         !worker.is_finished(),
         "simulated dependency remained blocked beyond deadline"
     );
-    // 用桌面命令实际调用的服务对照。外层等待超时后，SQLite 读取仍在等同一把锁。
+    // 用桌面命令实际调用的服务对照。锁仍被占用时，取消即释放读取方的全部引用。
     let probe =
         super::super::DatabaseConnectionService::test_saved(&fixture.db, fixture.version.id);
     let waiting = Instant::now();
     assert!(timeout(duration, probe).await.is_err());
-    assert_eq!(Arc::strong_count(&fixture.db), 3);
+    assert!(!worker.is_finished());
+    assert_eq!(Arc::strong_count(&fixture.db), 2);
+    assert_eq!(Arc::weak_count(&fixture.db), 0);
     eprintln!(
-        "MQTT desktop saved probe waiting_for_sqlite_ms={} budget_ms=200",
-        waiting.elapsed().as_millis()
+        "MQTT desktop saved probe waiting_for_sqlite_ms={} budget_ms=200 owners_while_locked={}",
+        waiting.elapsed().as_millis(),
+        Arc::strong_count(&fixture.db)
     );
     release.send(()).expect("release only the fixture's worker");
     assert!(worker.join().expect("fixture worker joined").is_err());
-    timeout(Duration::from_secs(3), async {
-        while Arc::strong_count(&fixture.db) > 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("SQLite worker released after unlock");
-
     assert_eq!(Arc::strong_count(&fixture.db), 1);
     assert!(fixture
         .db

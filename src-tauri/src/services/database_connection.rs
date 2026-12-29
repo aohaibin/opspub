@@ -403,7 +403,12 @@ impl DatabaseConnectionService {
     }
 
     pub async fn test_saved(db: &Arc<Database>, id: i64) -> Result<DatabaseProbeResult, AppError> {
-        let mut connection = consul::load_saved(db, id).await?;
+        // 只限制首次本地查找的排队和取锁，驱动探测仍按各自的规则执行。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut connection = db
+            .get_database_connection_until(id, deadline)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("数据库连接 {id} 不存在")))?;
         if normalize_engine(&connection.engine) == "consul" {
             return consul::probe(db, connection).await;
         }

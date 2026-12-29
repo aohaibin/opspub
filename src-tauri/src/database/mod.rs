@@ -4,6 +4,7 @@ mod device_channel;
 pub(crate) mod mcp_asset_scope;
 mod mcp_task;
 mod policy_rules;
+mod saved_connection;
 pub mod schema;
 mod server_form;
 mod server_import;

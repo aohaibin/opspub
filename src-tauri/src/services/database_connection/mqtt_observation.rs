@@ -1,5 +1,7 @@
 //! 复用已保存资源和宿主授权。MQTT 候选当前只在 Rust 内部提供。
 
+mod approval;
+
 use std::{collections::HashMap, net::SocketAddr, sync::Mutex, time::Duration};
 
 use rustls::pki_types::ServerName;
@@ -44,10 +46,10 @@ const MAX_MS: u64 = 30_000;
 
 pub(crate) struct Trust<'a> {
     /// 与认证主体同源的宿主审计 ID，不能从桌面请求中读取。
-    pub(crate) audit_subject: i64,
-    pub(crate) subject: &'a AuthenticatedSubject<'a>,
-    pub(crate) policy: &'a ResourcePolicy<'a>,
-    pub(crate) version: ConnectionVersion,
+    audit_subject: i64,
+    subject: &'a AuthenticatedSubject<'a>,
+    policy: &'a ResourcePolicy<'a>,
+    version: ConnectionVersion,
     live: &'a BoundAuthority,
 }
 
@@ -56,6 +58,16 @@ pub(crate) struct Trust<'a> {
 struct BoundAuthority {
     epoch: MqttEpoch,
     host: watch::Receiver<Option<ConnectionVersion>>,
+    source: approval::Authority,
+}
+
+impl BoundAuthority {
+    fn matches(&self, other: &Self) -> bool {
+        self.host.same_channel(&other.host)
+            && matches!(self.host.has_changed(), Ok(false))
+            && self.epoch.matches(&other.epoch)
+            && self.source == other.source
+    }
 }
 
 // 协议阶段另留出 DISCONNECT 时间。终态审计不能延长接收时的总预算。
@@ -155,24 +167,19 @@ pub(crate) struct Host<'a> {
     attempt: oneshot::Sender<Attempt>,
 }
 
-pub(crate) struct Attempt {
-    pub(crate) id: Uuid,
-    pub(crate) audit_subject: i64,
-    pub(crate) subject: String,
-    pub(crate) version: ConnectionVersion,
-    pub(crate) target: ReadTarget,
-    pub(crate) duration_ms: u64,
-    pub(crate) deadline: Instant,
+struct Attempt {
+    request: approval::Request,
     // 主体和目标仅用于宿主核对审批，审计只记录摘要。
-    pub(crate) audit_command: String,
-    pub(crate) approved: oneshot::Sender<Approved>,
+    audit_command: String,
+    approved: oneshot::Sender<Approved>,
 }
 
 /// 可信宿主仅在逐项核对审批、代次及首写审计成功后交付，拒绝时关闭通道。
-pub(crate) struct Approved {
-    pub(crate) permit: Permit,
-    pub(crate) credential: PreparedCredential,
-    pub(crate) terminal: oneshot::Sender<Terminal>,
+struct Approved {
+    confirmation: approval::Confirmation,
+    permit: Permit,
+    credential: PreparedCredential,
+    terminal: oneshot::Sender<Terminal>,
 }
 
 pub(crate) struct Terminal {
@@ -215,7 +222,11 @@ pub(crate) struct SavedSnapshot {
 
 impl SavedSnapshot {
     // 宿主每次建立授权都得到独立撤权端，不能把恢复前的裸接收端重绑到新快照。
-    fn bind(&self) -> Result<(watch::Sender<Option<ConnectionVersion>>, BoundAuthority), AppError> {
+    fn bind(
+        &self,
+        source: Option<approval::Authority>,
+    ) -> Result<(watch::Sender<Option<ConnectionVersion>>, BoundAuthority), AppError> {
+        let source = source.ok_or_else(denied)?;
         if !self.epoch.current() {
             return Err(denied());
         }
@@ -225,6 +236,7 @@ impl SavedSnapshot {
             BoundAuthority {
                 epoch: self.epoch.clone(),
                 host,
+                source,
             },
         ))
     }
@@ -388,6 +400,10 @@ impl MqttObservationService {
         if Instant::now() >= request.deadline() - RETURN_RESERVE
             || trust.audit_subject <= 0
             || trust.subject.id.len() > 256
+            || !trust
+                .live
+                .source
+                .allows(trust.subject.id, trust.audit_subject)
         {
             return Err(denied());
         }
@@ -478,8 +494,7 @@ impl MqttObservationService {
         };
         let recheck = || {
             budget.check().map_err(|_| denied())?;
-            if !trust.live.host.same_channel(&grant.live.host)
-                || !trust.live.epoch.matches(&grant.live.epoch)
+            if !trust.live.matches(&grant.live)
                 || trust.audit_subject != grant.audit_subject
                 || trust.version != binding.connection
                 || authorize(trust, binding.target.clone(), &grant.request)?.binding() != binding
@@ -506,19 +521,14 @@ impl MqttObservationService {
         let duration_ms = grant.request.duration_ms();
         let (approved, receipt) = oneshot::channel();
         let audit_command = audit_command(id, binding.connection.id, topic, duration_ms)?;
+        let expected = approval::Request::for_grant(&grant);
         budget.check().map_err(|_| denied())?;
         if !grant.can_start(Instant::now()) {
             return Err(denied());
         }
         host.attempt
             .send(Attempt {
-                id,
-                audit_subject: grant.audit_subject,
-                subject: binding.subject_id.clone(),
-                version: binding.connection,
-                target: binding.target.clone(),
-                duration_ms,
-                deadline,
+                request: expected.clone(),
                 audit_command,
                 approved,
             })
@@ -540,10 +550,31 @@ impl MqttObservationService {
             return Err(unavailable());
         }
         let Approved {
+            confirmation,
             permit,
             credential,
             mut terminal,
         } = admission;
+        // 首写本身不能放行。即使尚有审计和断开预留，迟到的确认也不能启动连接。
+        let rejection = if !confirmation.consume(&expected, &grant.live) {
+            Some(End::AuthorizationChanged)
+        } else if !grant.can_start(Instant::now()) {
+            Some(End::Deadline)
+        } else {
+            None
+        };
+        if let Some(end) = rejection {
+            drop(credential);
+            return Self::finish(
+                id,
+                budget,
+                permit,
+                terminal,
+                Observation::ended(end),
+                || Err(denied()),
+            )
+            .await;
+        }
         let protocol_budget = Budget {
             deadline: grant.protocol_deadline(),
             ..budget
@@ -694,6 +725,15 @@ fn valid_topic(topic: &str) -> bool {
 }
 
 fn validate_broker(connection: &DatabaseConnection, observe: bool) -> Result<Broker, AppError> {
+    // 保存档位只能收紧权限。生产保护、禁用档位及未识别的策略均无可用审批路径。
+    if connection.is_prod_protect
+        || !matches!(
+            connection.ai_tier.as_str(),
+            "default" | "readonly" | "restricted" | "full"
+        )
+    {
+        return Err(denied());
+    }
     if !connection.engine.eq_ignore_ascii_case("mqtt")
         || connection.category != ResourceCategory::MessageQueue
         || connection.connection_mode != ConnectionMode::Native
@@ -703,7 +743,6 @@ fn validate_broker(connection: &DatabaseConnection, observe: bool) -> Result<Bro
         || connection.host.len() > 253
         || connection.credentials_ref.len() > 128
         || connection.tls_config.len() > 256
-        || connection.ai_tier.len() > 32
         || connection.username.len() > 512
         || !connection.capabilities.test_connection
         || (observe && !connection.capabilities.execute_read)

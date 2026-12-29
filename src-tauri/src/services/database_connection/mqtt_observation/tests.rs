@@ -19,6 +19,37 @@ use crate::services::database_connection::mqtt_protocol::{self, Budget, End, Ses
 
 const TOPIC: &str = "fixture/allowed";
 
+#[path = "confirmation_tests.rs"]
+mod confirmation_tests;
+
+fn source() -> approval::Authority {
+    approval::Authority::fixture(approval::Requirement::PerRequest)
+}
+
+// 从宿主接收的请求和测试指定的动作独立构造决定，不能直接把 Attempt 回显为批准。
+fn reviewed(request: &MqttRequest, trust: &Trust<'_>, topic: Option<&str>) -> approval::Request {
+    let authorization_expires_at =
+        Instant::from_std(trust.subject.valid_until.min(trust.policy.valid_until));
+    let (operation, target) = match topic {
+        Some(name) => (
+            ReadOperation::InspectObject,
+            ReadTarget::object(TOPIC_SCOPE, name).expect("topic"),
+        ),
+        None => (ReadOperation::TestConnection, ReadTarget::Connection),
+    };
+    approval::Request {
+        id: request.id(),
+        subject: trust.subject.id.into(),
+        audit_subject: trust.audit_subject,
+        version: trust.version,
+        operation,
+        target,
+        duration_ms: request.duration_ms(),
+        authorization_expires_at,
+        deadline: request.deadline().min(authorization_expires_at) - RETURN_RESERVE,
+    }
+}
+
 // 旧夹具没有排队步骤，统一在签发前接收；涉及入口时间的测试显式分两步。
 impl MqttObservationService {
     fn issue_now(
@@ -92,7 +123,7 @@ impl Fixture {
             [(TOPIC_SCOPE.into(), TOPIC.into())],
         )
         .expect("scope");
-        let (authority, live) = connection.bind().expect("live snapshot");
+        let (authority, live) = connection.bind(Some(source())).expect("live snapshot");
         Self {
             db: Arc::new(db),
             snapshot: connection,
@@ -171,7 +202,7 @@ fn saved_change_during_preparation_rejects_password_and_late_binding() {
         });
         assert!(matches!(result, Err(AppError::ResourceAuthRequired(_))));
         assert!(!before.epoch.current());
-        assert!(before.bind().is_err());
+        assert!(before.bind(Some(source())).is_err());
         let after = saved_snapshot(&fixture.db, fixture.version.id).expect("fresh");
         assert!(after.version.config_generation > before.version.config_generation);
         assert_eq!(
@@ -206,16 +237,17 @@ async fn saved_restore_same_versions_never_revives_approval_grant_or_credential(
     let service = MqttObservationService::default();
     let old = &fixture.snapshot;
     let credential = fixture.credential();
-    let reference = service
-        .issue_now(old, &trust, None, Some(MAX_MS))
-        .expect("old");
+    let received = MqttRequest::receive(Some(MAX_MS)).expect("receive");
+    let original = reviewed(&received, &trust, None);
+    let confirmation = approval::Confirmation::fixture(original.clone(), trust.live);
+    let reference = service.issue(received, old, &trust, None).expect("old");
     // 只改工作区的其他数据。ID、配置、凭据及两个 SQLite 版本始终完全相同。
     fixture.db.set_config("fixture", "newer").expect("newer");
     fixture.db.restore_snapshot(&backup).expect("restore");
     let fresh = saved_snapshot(&fixture.db, fixture.version.id).expect("restored");
     assert!(fresh.version == old.version);
     assert!(validate_broker(&fresh.connection, false).expect("broker") == credential.broker);
-    assert!(old.bind().is_err());
+    assert!(old.bind(Some(source())).is_err());
     assert!(PreparedCredential::load_saved(&fixture.db, old, |_| panic!("old read")).is_err());
     assert!(service.issue_now(old, &trust, None, None).is_err());
     assert!(service.issue_now(&fresh, &trust, None, None).is_err());
@@ -226,11 +258,13 @@ async fn saved_restore_same_versions_never_revives_approval_grant_or_credential(
         Err(AppError::ResourceAuthRequired(_))
     ));
 
-    let (_authority, live) = fresh.bind().expect("rebind");
+    let (_authority, live) = fresh.bind(Some(source())).expect("rebind");
     let new_trust = Trust {
         live: &live,
         ..trust
     };
+    // 即便逐项复刻请求编号和时限，恢复前的确认证明也不属于新授权实例。
+    assert!(!confirmation.consume(&original, new_trust.live));
     assert!(service.issue_now(old, &new_trust, None, None).is_err());
     let reference = service
         .issue_now(&fresh, &new_trust, None, None)
@@ -1171,6 +1205,8 @@ async fn received_request_keeps_id_and_deadline_through_audit_and_delivery() {
             version: fixture.version,
             live: &fixture.live,
         };
+        let confirmation =
+            approval::Confirmation::fixture(reviewed(&request, &trust, None), trust.live);
         let reference = service
             .issue(request, &fixture.snapshot, &trust, None)
             .expect("issue");
@@ -1187,15 +1223,15 @@ async fn received_request_keeps_id_and_deadline_through_audit_and_delivery() {
         tokio::pin!(run);
         let host = async {
             let attempt = rx.await.expect("attempt");
-            assert_eq!(attempt.id, id);
-            assert_eq!(attempt.deadline, deadline - RETURN_RESERVE);
-            assert_eq!(attempt.duration_ms, DEFAULT_MS);
+            assert_eq!(attempt.request.id, id);
+            assert_eq!(attempt.request.deadline, deadline - RETURN_RESERVE);
+            assert_eq!(attempt.request.duration_ms, DEFAULT_MS);
             assert!(attempt.audit_command.contains(&format!("request={id} ")));
             let (pending, permit) = journal
                 .begin(
-                    attempt.id,
-                    attempt.audit_subject,
-                    attempt.version.id,
+                    attempt.request.id,
+                    attempt.request.audit_subject,
+                    attempt.request.version.id,
                     ReadOperation::TestConnection,
                 )
                 .expect("begin");
@@ -1203,6 +1239,7 @@ async fn received_request_keeps_id_and_deadline_through_audit_and_delivery() {
             assert!(attempt
                 .approved
                 .send(Approved {
+                    confirmation,
                     permit,
                     credential,
                     terminal
@@ -1293,12 +1330,17 @@ async fn exercise(mode: Mode, ms: u64) -> Result<Observation, AppError> {
     let (attempt, request) = oneshot::channel::<Attempt>();
     let cancel = CancellationToken::new();
     let start = Instant::now();
+    let received = MqttRequest::receive(Some(ms)).expect("receive");
+    let confirmation = approval::Confirmation::fixture(
+        reviewed(&received, &trust, observe.then_some(TOPIC)),
+        trust.live,
+    );
     let reference = service
-        .issue_now(
+        .issue(
+            received,
             &fixture.snapshot,
             &trust,
             observe.then(|| TOPIC.into()),
-            Some(ms),
         )
         .expect("authorized");
     let run = service.run(
@@ -1309,12 +1351,12 @@ async fn exercise(mode: Mode, ms: u64) -> Result<Observation, AppError> {
     );
     let host = async {
         let attempt = request.await.expect("attempt");
-        assert!(attempt.version == fixture.version);
-        assert_eq!(attempt.subject, subject.id);
-        assert_eq!(attempt.audit_subject, trust.audit_subject);
-        assert_eq!(attempt.duration_ms, ms);
+        assert!(attempt.request.version == fixture.version);
+        assert_eq!(attempt.request.subject, subject.id);
+        assert_eq!(attempt.request.audit_subject, trust.audit_subject);
+        assert_eq!(attempt.request.duration_ms, ms);
         assert_eq!(
-            attempt.target,
+            attempt.request.target,
             if observe {
                 ReadTarget::object(TOPIC_SCOPE, TOPIC).expect("object")
             } else {
@@ -1354,9 +1396,9 @@ async fn exercise(mode: Mode, ms: u64) -> Result<Observation, AppError> {
         };
         let write_start = Instant::now();
         let admission = journal.begin(
-            attempt.id,
-            attempt.audit_subject + i64::from(mode == Mode::WrongSubject),
-            attempt.version.id + i64::from(mode == Mode::MismatchedPermit),
+            attempt.request.id,
+            attempt.request.audit_subject + i64::from(mode == Mode::WrongSubject),
+            attempt.request.version.id + i64::from(mode == Mode::MismatchedPermit),
             action,
         );
         eprintln!(
@@ -1373,6 +1415,7 @@ async fn exercise(mode: Mode, ms: u64) -> Result<Observation, AppError> {
         assert!(attempt
             .approved
             .send(Approved {
+                confirmation,
                 permit,
                 credential,
                 terminal
@@ -1383,8 +1426,8 @@ async fn exercise(mode: Mode, ms: u64) -> Result<Observation, AppError> {
             return;
         }
         let terminal = rx.await.expect("terminal");
-        assert_eq!(terminal.id, attempt.id);
-        assert_eq!(terminal.deadline, attempt.deadline);
+        assert_eq!(terminal.id, attempt.request.id);
+        assert_eq!(terminal.deadline, attempt.request.deadline);
         assert!(!terminal.summary.contains(SYNTHETIC));
         assert!(terminal.summary.starts_with("phase=collection "));
         assert!(!terminal.summary.contains("deliver"));
@@ -1417,9 +1460,9 @@ async fn exercise(mode: Mode, ms: u64) -> Result<Observation, AppError> {
                     Journal::open(&directory.path().join("other.sqlite")).expect("other");
                 let (foreign, _) = other
                     .begin(
-                        attempt.id,
-                        attempt.audit_subject,
-                        attempt.version.id,
+                        attempt.request.id,
+                        attempt.request.audit_subject,
+                        attempt.request.version.id,
                         action,
                     )
                     .expect("other begin");
@@ -1628,8 +1671,11 @@ async fn dropped_run_and_lost_terminal_recover_interrupted_before_readmission() 
             let service = MqttObservationService::default();
             let cancel = CancellationToken::new();
             let (attempt, request) = oneshot::channel();
+            let received = MqttRequest::receive(None).expect("receive");
+            let confirmation =
+                approval::Confirmation::fixture(reviewed(&received, &trust, None), trust.live);
             let reference = service
-                .issue_now(&fixture.snapshot, &trust, None, None)
+                .issue(received, &fixture.snapshot, &trust, None)
                 .expect("issue");
             let mut run = Box::pin(service.run(
                 &trust,
@@ -1643,12 +1689,13 @@ async fn dropped_run_and_lost_terminal_recover_interrupted_before_readmission() 
             };
             let action = ReadOperation::TestConnection;
             let (pending, permit) = journal
-                .begin(request.id, 1, fixture.version.id, action)
+                .begin(request.request.id, 1, fixture.version.id, action)
                 .expect("persist");
             let (terminal, rx) = oneshot::channel();
             assert!(request
                 .approved
                 .send(Approved {
+                    confirmation,
                     permit,
                     credential: fixture.credential(),
                     terminal
@@ -1687,7 +1734,7 @@ async fn dropped_run_and_lost_terminal_recover_interrupted_before_readmission() 
             let mut reopened = Journal::open(&path).expect("restart");
             let ids = reopened.recover().expect("recover");
             assert_eq!(ids.len(), 1);
-            assert_eq!(String::from(ids[0]), request.id.to_string());
+            assert_eq!(String::from(ids[0]), request.request.id.to_string());
             assert!(reopened
                 .begin(Uuid::new_v4(), 1, fixture.version.id, action)
                 .is_err());

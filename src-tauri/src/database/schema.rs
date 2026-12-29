@@ -4,7 +4,7 @@ use super::server_identity::{is_asset_instance_id, new_asset_instance_id};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 30;
+pub const SCHEMA_VERSION: i32 = 31;
 
 const MCP_ASSET_SCOPE_SCHEMA: &str = "
     CREATE TABLE mcp_asset_identities (
@@ -100,6 +100,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             27 => migrate_v27_to_v28(conn)?,
             28 => migrate_v28_to_v29(conn)?,
             29 => migrate_v29_to_v30(conn)?,
+            30 => migrate_v30_to_v31(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -108,6 +109,53 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
     }
 
     log::info!("数据库迁移完成, 当前版本: {}", version);
+    Ok(())
+}
+
+/// v30 -> v31：即使未启用观测功能，也要记录每次已保存 MQTT 连接的变更。
+fn migrate_v30_to_v31(conn: &Connection) -> Result<(), AppError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if get_version(&tx)? != 30 {
+        return Ok(());
+    }
+    // 删除连接时保留两个计数器，只有与当前连接联查才能取到有效版本。
+    // 同 ID 再建必须同时推进两者；溢出会令 SQLite 转为 REAL，由类型约束拒绝整次写入。
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mqtt_connection_generations (
+             connection_id INTEGER PRIMARY KEY,
+             config_generation INTEGER NOT NULL
+                 CHECK (typeof(config_generation) = 'integer' AND config_generation > 0),
+             credential_generation INTEGER NOT NULL
+                 CHECK (typeof(credential_generation) = 'integer' AND credential_generation > 0)
+         );
+         INSERT INTO mqtt_connection_generations
+             (connection_id, config_generation, credential_generation)
+         SELECT id, 1, 1 FROM database_connections WHERE lower(trim(engine)) = 'mqtt'
+         ON CONFLICT(connection_id) DO NOTHING;
+         CREATE TRIGGER IF NOT EXISTS mqtt_connection_insert AFTER INSERT ON database_connections
+         WHEN lower(trim(NEW.engine)) = 'mqtt'
+         BEGIN
+             INSERT INTO mqtt_connection_generations VALUES (NEW.id, 1, 1)
+             ON CONFLICT(connection_id) DO UPDATE SET
+                 config_generation = config_generation + 1,
+                 credential_generation = credential_generation + 1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS mqtt_connection_update AFTER UPDATE ON database_connections
+         WHEN lower(trim(NEW.engine)) = 'mqtt'
+         BEGIN
+             SELECT RAISE(ABORT, 'missing MQTT generations')
+             WHERE OLD.id = NEW.id AND lower(trim(OLD.engine)) = 'mqtt'
+               AND NOT EXISTS (SELECT 1 FROM mqtt_connection_generations WHERE connection_id = OLD.id);
+             INSERT INTO mqtt_connection_generations VALUES (NEW.id, 1, 1)
+             ON CONFLICT(connection_id) DO UPDATE SET
+                 config_generation = config_generation + 1,
+                 credential_generation = credential_generation +
+                     (OLD.id != NEW.id OR lower(trim(OLD.engine)) != 'mqtt'
+                      OR OLD.credentials_ref IS NOT NEW.credentials_ref);
+         END;",
+    )?;
+    set_version(&tx, 31)?;
+    tx.commit()?;
     Ok(())
 }
 

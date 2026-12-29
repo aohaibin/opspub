@@ -3,6 +3,8 @@ mod copilot_policy;
 mod device_channel;
 pub(crate) mod mcp_asset_scope;
 mod mcp_task;
+#[cfg(any(test, feature = "mqtt-observation"))]
+mod mqtt_snapshot;
 mod policy_rules;
 mod saved_connection;
 pub mod schema;

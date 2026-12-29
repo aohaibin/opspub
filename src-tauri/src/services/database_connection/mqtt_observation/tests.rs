@@ -67,12 +67,7 @@ impl Fixture {
                 |_| Ok(()),
             )
             .expect("fixture connection");
-        let generation = NonZeroU64::new(1).expect("generation");
-        let version = ConnectionVersion {
-            id: connection.id,
-            config_generation: generation,
-            credential_generation: generation,
-        };
+        let (connection, version) = saved_snapshot(&db, connection.id).expect("saved snapshot");
         let scope = AuthorizationScope::new(
             [ReadOperation::TestConnection, ReadOperation::InspectObject],
             [],
@@ -110,6 +105,34 @@ impl Fixture {
         })
         .expect("prepared")
     }
+}
+
+#[test]
+fn saved_snapshot_checks_both_generations_before_credential_access() {
+    let fixture = Fixture::saved("127.0.0.1", 8883);
+    let version = fixture.version;
+    for stale in [
+        ConnectionVersion {
+            config_generation: NonZeroU64::MAX,
+            ..version
+        },
+        ConnectionVersion {
+            credential_generation: NonZeroU64::MAX,
+            ..version
+        },
+    ] {
+        assert!(matches!(
+            PreparedCredential::load_saved(&fixture.db, stale, |_| panic!("stale read")),
+            Err(AppError::ResourceAuthRequired(_))
+        ));
+    }
+    let read = Cell::new(false);
+    let result = PreparedCredential::load_saved(&fixture.db, version, |reference| {
+        assert_eq!(reference.account, fixture.connection.credentials_ref);
+        read.set(true);
+        Ok(None)
+    });
+    assert!(read.get() && result.is_err());
 }
 
 #[tokio::test]
@@ -302,7 +325,7 @@ async fn stale_generations_are_denied_before_credentials_and_transport() {
         version: fixture.version,
         live: &fixture.live,
     };
-    let new_generation = NonZeroU64::new(2).expect("generation");
+    let new_generation = NonZeroU64::MAX;
     for version in [
         ConnectionVersion {
             config_generation: new_generation,

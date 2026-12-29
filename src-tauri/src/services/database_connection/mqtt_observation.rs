@@ -140,6 +140,23 @@ pub(crate) struct PreparedCredential {
     password: DatabasePassword,
 }
 
+/// 只供可信宿主预置快照，不在请求预算内执行同步 SQL。
+fn saved_snapshot(
+    db: &crate::database::Database,
+    id: i64,
+) -> Result<(DatabaseConnection, ConnectionVersion), AppError> {
+    let saved = db
+        .mqtt_snapshot(id)
+        .map_err(|_| denied())?
+        .ok_or_else(denied)?;
+    let version = ConnectionVersion {
+        id: saved.connection.id,
+        config_generation: saved.config_generation,
+        credential_generation: saved.credential_generation,
+    };
+    Ok((saved.connection, version))
+}
+
 impl PreparedCredential {
     fn from_saved_snapshot(
         db: &crate::database::Database,
@@ -148,8 +165,19 @@ impl PreparedCredential {
         let _guard = super::DATABASE_CONNECTION_WRITES
             .try_lock()
             .map_err(|_| unavailable())?;
-        let saved = super::lookup_connection(db, version.id).map_err(|_| denied())?;
-        Self::load(&saved, version, DatabaseCredentialRef::read)
+        Self::load_saved(db, version, DatabaseCredentialRef::read)
+    }
+
+    fn load_saved(
+        db: &crate::database::Database,
+        version: ConnectionVersion,
+        read: impl FnOnce(&DatabaseCredentialRef) -> Result<Option<DatabasePassword>, AppError>,
+    ) -> Result<Self, AppError> {
+        let (saved, current) = saved_snapshot(db, version.id)?;
+        if current != version {
+            return Err(denied());
+        }
+        Self::load(&saved, current, read)
     }
 
     fn load(

@@ -101,7 +101,14 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
-windows = { version = "0.62", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = [
+    "Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_IO",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    # 桌面应用的系统验证需绑定主窗口，并核对交互会话与进程用户。
+    "Security_Credentials_UI", "Win32_System_WinRT", "Win32_Security",
+    "Win32_System_RemoteDesktop", "Win32_System_Threading",
+] }
+windows-future = "0.3"
 
 # ─── 编译优化 ─────────────────────────────
 

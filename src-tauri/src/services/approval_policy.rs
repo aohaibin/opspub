@@ -7,8 +7,10 @@ use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{ActionRiskLevel, Server};
 
-pub(crate) const APPROVAL_MODE_KEY: &str = "security.approvalMode";
-pub(crate) const GATE_POLICY_KEY: &str = "security.gatePolicy";
+pub(crate) mod settings;
+pub(crate) use crate::database::approval_policy::{
+    APPROVAL_MODE_KEY, APPROVAL_REVISION_KEY, GATE_POLICY_KEY,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,12 +78,15 @@ impl Environment {
 impl ApprovalPolicy {
     pub(crate) fn read(db: &Database) -> Result<Self, AppError> {
         let (mode, gate) = db.read_approval_config(APPROVAL_MODE_KEY, GATE_POLICY_KEY)?;
-        let mode = match mode.as_deref() {
+        Self::decode(mode.as_deref(), &GatePolicy::parse(gate.as_deref())?)
+    }
+
+    fn decode(mode: Option<&str>, gate: &GatePolicy) -> Result<Self, AppError> {
+        let mode = match mode {
             None => ApprovalMode::default(),
             Some(value) => ApprovalMode::deserialize(StrDeserializer::<DecodeError>::new(value))
                 .map_err(|_| AppError::InvalidInput("审批模式无效，已阻止审批".into()))?,
         };
-        let gate = GatePolicy::parse(gate.as_deref())?;
         Ok(Self {
             mode,
             production_double_approval: gate.production_preference(),

@@ -1,8 +1,7 @@
 pub mod alerts;
 pub mod app_logo;
 pub mod app_update;
-// P2b 接入专用保存入口前不注册任何 IPC，也不允许前端构造认证结果。
-#[allow(dead_code)]
+// 身份证明只在服务层传递，不允许前端构造认证结果。
 pub(super) mod approval_identity;
 pub(crate) mod approval_policy;
 pub mod audit;

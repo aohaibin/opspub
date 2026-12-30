@@ -1,6 +1,7 @@
 use crate::error::CommandError;
 use crate::models::AppConfig;
 use crate::services::app_logo::{self, LogoColor, LogoSyncResult};
+use crate::services::approval_policy::settings::{self, PolicySettings};
 use crate::services::config::ConfigService;
 use crate::state::AppState;
 
@@ -30,6 +31,24 @@ pub fn set_config(
 #[tauri::command]
 pub fn delete_config(state: tauri::State<'_, AppState>, key: String) -> Result<(), CommandError> {
     ConfigService::delete(&state.db, &key).map_err(|e| e.into())
+}
+
+#[tauri::command]
+pub(crate) async fn get_approval_policy(
+    window: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+    state: tauri::State<'_, AppState>,
+) -> Result<PolicySettings, CommandError> {
+    settings::get(state.db.clone(), &window, &request).await
+}
+
+#[tauri::command]
+pub(crate) async fn set_approval_policy(
+    window: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+    state: tauri::State<'_, AppState>,
+) -> Result<PolicySettings, CommandError> {
+    settings::set(state.db.clone(), &window, &request).await
 }
 
 /// 保存 Logo 配色并同步可更新的系统图标。

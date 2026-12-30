@@ -193,6 +193,8 @@ pub fn run() {
             commands::config::get_config,
             commands::config::set_config,
             commands::config::delete_config,
+            commands::config::get_approval_policy,
+            commands::config::set_approval_policy,
             commands::config::save_logo_color,
             commands::model_service::list_model_vendors,
             commands::model_service::get_model_preset,

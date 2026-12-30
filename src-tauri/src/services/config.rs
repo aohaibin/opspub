@@ -2,7 +2,7 @@ use crate::database::Database;
 use crate::error::AppError;
 use crate::models::AppConfig;
 use crate::services::approval_policy::{
-    update_other_gate_fields, APPROVAL_MODE_KEY, GATE_POLICY_KEY,
+    update_other_gate_fields, APPROVAL_MODE_KEY, APPROVAL_REVISION_KEY, GATE_POLICY_KEY,
 };
 use crate::services::audit::{parse_retention_days, AUDIT_RETENTION_CONFIG_KEY};
 
@@ -26,7 +26,7 @@ impl ConfigService {
         if key.is_empty() {
             return Err(AppError::InvalidInput("配置键不能为空".into()));
         }
-        if key == APPROVAL_MODE_KEY {
+        if matches!(key, APPROVAL_MODE_KEY | APPROVAL_REVISION_KEY) {
             return Err(AppError::InvalidInput("审批模式须通过专用接口修改".into()));
         }
         if key == GATE_POLICY_KEY {
@@ -48,7 +48,10 @@ impl ConfigService {
 
     /// 删除配置
     pub fn delete(db: &Database, key: &str) -> Result<(), AppError> {
-        if matches!(key, APPROVAL_MODE_KEY | GATE_POLICY_KEY) {
+        if matches!(
+            key,
+            APPROVAL_MODE_KEY | APPROVAL_REVISION_KEY | GATE_POLICY_KEY
+        ) {
             return Err(AppError::InvalidInput(
                 "审批策略不能通过通用接口删除".into(),
             ));

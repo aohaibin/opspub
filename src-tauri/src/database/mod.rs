@@ -1,5 +1,5 @@
 mod action_plan;
-mod approval_policy;
+pub(crate) mod approval_policy;
 mod copilot_policy;
 mod device_channel;
 pub(crate) mod mcp_asset_scope;

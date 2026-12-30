@@ -151,6 +151,36 @@ async fn stale_or_corrupt_revision_is_rejected_before_consumption_even_after_aba
 }
 
 #[tokio::test]
+async fn restore_invalidates_pending_change_even_when_policy_is_unchanged() -> Result<(), Failure> {
+    let dir = tempfile::tempdir().map_err(|_| Failure::Storage)?;
+    let db = Arc::new(Database::init(
+        dir.path()
+            .join("pending.db")
+            .to_str()
+            .ok_or(Failure::Storage)?,
+    )?);
+    let snapshot = db.export_snapshot()?;
+    let mut before = read(db.clone()).await?;
+    for _ in 0..2 {
+        let requested = request("dual", true, &before.revision)?;
+        let pending = Pending::new(before, requested)?;
+        db.restore_snapshot(&snapshot)?;
+        let mut consumed = false;
+        let result = pending.commit(&db, Uuid::new_v4(), |_, _, _| {
+            consumed = true;
+            Ok(synthetic_actor())
+        });
+        assert_eq!(result, Err(Failure::Conflict));
+        assert!(!consumed);
+        before = read(db.clone()).await?;
+        assert_eq!(before.policy, ApprovalPolicy::read(&db)?);
+        assert_eq!(before.policy.mode, ApprovalMode::Single);
+        assert!(before.policy.production_double_approval);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn identity_failure_keeps_policy_intact_and_logs_only_a_fixed_code() -> Result<(), Failure> {
     let db = Arc::new(Database::init(":memory:")?);
     let initial = db.approval_rows()?;

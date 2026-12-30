@@ -349,6 +349,7 @@ impl Database {
             // 整表替换时保留快照中的外键关系，避免逐表删除触发级联。
             conn.pragma_update(None, "foreign_keys", false)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let local_policy = approval_policy::restore::capture(&tx)?;
             // 凭据槽以数字 ID 命名，旧快照不能倒退序列并把槽分配给新的签发。
             let token_sequence: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(value), 0) FROM (
@@ -424,6 +425,7 @@ impl Database {
                 [token_sequence],
             )?;
             mcp_asset_scope::invalidate_scope_confirmations(&tx)?;
+            approval_policy::restore::finish(&tx, local_policy)?;
             tx.commit()?;
             Ok::<(), AppError>(())
         })();

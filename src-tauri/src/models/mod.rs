@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+pub(crate) mod approval_policy;
 pub mod database_driver;
 pub mod device_channel;
 pub mod server_form;

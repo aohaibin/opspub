@@ -9,6 +9,7 @@ use super::{ApprovalMode, ApprovalPolicy, GatePolicy};
 use crate::database::approval_policy::{ApprovalRows, PolicyUpdate};
 use crate::database::Database;
 use crate::error::{AppError, CommandError};
+use crate::models::approval_policy::valid_revision;
 use crate::services::approval_identity::{IdentityError, PolicyChange};
 
 #[cfg(test)]
@@ -150,7 +151,7 @@ fn decode(rows: ApprovalRows) -> Result<(PolicySettings, GatePolicy), Failure> {
         ApprovalPolicy::decode(rows.mode.as_deref(), &gate).map_err(|_| Failure::Damaged)?;
     let revision = match rows.revision {
         None => "0".into(),
-        Some(raw) if Uuid::parse_str(&raw).is_ok_and(|v| v.to_string() == raw) => raw,
+        Some(raw) if valid_revision(&raw) => raw,
         Some(_) => return Err(Failure::Damaged),
     };
     Ok((PolicySettings { policy, revision }, gate))

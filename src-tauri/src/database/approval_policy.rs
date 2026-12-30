@@ -3,6 +3,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use super::Database;
 use crate::error::AppError;
 
+pub(super) mod restore;
+
 pub(crate) const APPROVAL_MODE_KEY: &str = "security.approvalMode";
 pub(crate) const GATE_POLICY_KEY: &str = "security.gatePolicy";
 pub(crate) const APPROVAL_REVISION_KEY: &str = "security.approvalRevision";

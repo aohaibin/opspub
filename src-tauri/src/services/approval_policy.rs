@@ -1,32 +1,14 @@
 //! 仅对已有审批要求加严。操作能否申请以及是否需要审批仍由原有策略决定。
-use serde::de::value::{Error as DecodeError, StrDeserializer};
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-
 use crate::database::Database;
 use crate::error::AppError;
+use crate::models::approval_policy::GatePolicy;
+pub(crate) use crate::models::approval_policy::{ApprovalMode, ApprovalPolicy};
 use crate::models::{ActionRiskLevel, Server};
 
 pub(crate) mod settings;
 pub(crate) use crate::database::approval_policy::{
     APPROVAL_MODE_KEY, APPROVAL_REVISION_KEY, GATE_POLICY_KEY,
 };
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum ApprovalMode {
-    #[default]
-    Single,
-    Dual,
-    Adaptive,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ApprovalPolicy {
-    pub(crate) mode: ApprovalMode,
-    pub(crate) production_double_approval: bool,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApprovalRequirement {
@@ -81,18 +63,6 @@ impl ApprovalPolicy {
         Self::decode(mode.as_deref(), &GatePolicy::parse(gate.as_deref())?)
     }
 
-    fn decode(mode: Option<&str>, gate: &GatePolicy) -> Result<Self, AppError> {
-        let mode = match mode {
-            None => ApprovalMode::default(),
-            Some(value) => ApprovalMode::deserialize(StrDeserializer::<DecodeError>::new(value))
-                .map_err(|_| AppError::InvalidInput("审批模式无效，已阻止审批".into()))?,
-        };
-        Ok(Self {
-            mode,
-            production_double_approval: gate.production_preference(),
-        })
-    }
-
     pub(crate) fn resolve(
         &self,
         minimum: ApprovalRequirement,
@@ -122,36 +92,6 @@ impl ApprovalPolicy {
         } else {
             Single
         }
-    }
-}
-
-// 旧对象中的其他字段由安全页维护。显式声明审批字段还能拒绝重复键。
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GatePolicy {
-    #[serde(
-        default,
-        deserialize_with = "explicit_bool",
-        skip_serializing_if = "Option::is_none"
-    )]
-    production_double_approval: Option<bool>,
-    #[serde(flatten)]
-    other: Map<String, Value>,
-}
-
-fn explicit_bool<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(input).map(Some)
-}
-
-impl GatePolicy {
-    fn parse(value: Option<&str>) -> Result<Self, AppError> {
-        serde_json::from_str(value.unwrap_or("{}"))
-            .map_err(|_| AppError::InvalidInput("安全闸门配置无效，无法确认生产审批偏好".into()))
-    }
-
-    fn production_preference(&self) -> bool {
-        // 与安全页一致，仅在字段缺失时采用默认值，显式 null 会被拒绝。
-        self.production_double_approval.unwrap_or(true)
     }
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::services::config::ConfigService;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 fn reads_defaults_without_writing_and_preserves_explicit_legacy_choices() -> Result<(), AppError> {

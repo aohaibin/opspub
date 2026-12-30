@@ -56,6 +56,7 @@ import { backupApi, configApi, getErrorMessage } from "@/lib/api";
 import { WorkspaceSidebarSlot } from "@/components/layout/WorkspaceNavigation";
 import { useUpdaterStore } from "@/store/updater";
 import { AboutSettings } from "./AboutSettings";
+import { ApprovalPolicySettings } from "@/pages/settings/ApprovalPolicySettings";
 import type { BackupStorageEndpoint, BackupStorageInput } from "@/lib/api/backup";
 import { DeviceChannelSettings, MobilePairingSettings } from "./DeviceSettings";
 import { LogoColorSettings } from "./LogoColorSettings";
@@ -86,6 +87,7 @@ type SettingsSection =
   | "proxy"
   | "whitelist"
   | "ssh-keys"
+  | "approval-policy"
   | "lock"
   | "blacklist"
   | "audit-retention"
@@ -511,6 +513,10 @@ export default function SettingsPage() {
         </>}
 
         {activePanel.id === "security" && <>
+        <SettingCard id="approval-policy" icon={<ShieldCheck size={15} />} title="审批策略" desc="与安全闸门共用此策略。每次更改都需要在本机通过系统身份验证。">
+          <ApprovalPolicySettings />
+        </SettingCard>
+
         <SettingCard id="ssh-keys" icon={<KeyRound size={15} />} title="SSH 密钥" desc="系统凭据管理器中的 SSH 身份与默认认证方式。">
           <div className="overflow-hidden rounded-lg border border-[var(--border)]"><div className="grid grid-cols-[1fr_120px_90px] border-b border-[var(--border)] bg-surface-900/70 px-3 py-2 text-xs text-[var(--text-secondary)]"><span>{t("身份")}</span><span>{t("类型")}</span><span>{t("状态")}</span></div><div className="grid grid-cols-[1fr_120px_90px] px-3 py-2.5 text-sm text-[var(--text-primary)]"><span className="font-mono">{t("系统凭据 · SSH")}</span><span>{t("密码 / 私钥")}</span><span className="text-[var(--success)]">{t("已托管")}</span></div></div>
         </SettingCard>

@@ -9,6 +9,10 @@ import { copilotApi } from "@/lib/api/copilot";
 import { policyApi } from "@/lib/api/policy";
 import { serverApi } from "@/lib/api/server";
 import { useAppStore } from "@/store/app";
+import { useApprovalPolicyStore } from "@/store/approval-policy";
+import { useSettingsStore } from "@/store/settings";
+import { ApprovalPolicySettings } from "@/pages/settings/ApprovalPolicySettings";
+import { translateSettings } from "@/pages/settings/translations";
 import type { AiApproval, PolicyRule, Server } from "@/types";
 import { ApprovalActions, ApprovalDetailContent, ApprovalStatus, ApprovalTicket, type DecisionAction } from "./ApprovalDetails";
 import { canDecide, displayApprovalText, formatTime, statusLabel, useApprovalQueue } from "./approval";
@@ -16,7 +20,6 @@ import "./security.css";
 
 type SecurityTab = "pending" | "history" | "policies" | "blacklist";
 type GatePolicy = {
-  productionDoubleApproval: boolean;
   testingAutofix: boolean;
   nightMode: boolean;
   zeroPresenceLock: boolean;
@@ -25,7 +28,7 @@ type LegacyBlacklistRule = { id: string; pattern: string; label: string; builtin
 
 const POLICY_KEY = "security.gatePolicy";
 const BLACKLIST_KEY = "security.blacklist";
-const DEFAULT_POLICY: GatePolicy = { productionDoubleApproval: true, testingAutofix: false, nightMode: true, zeroPresenceLock: true };
+const DEFAULT_POLICY: GatePolicy = { testingAutofix: false, nightMode: true, zeroPresenceLock: true };
 
 function parseJson<T>(value: string | null, fallback: T): T {
   if (!value) return fallback;
@@ -34,6 +37,8 @@ function parseJson<T>(value: string | null, fallback: T): T {
 function todayStart() { const date = new Date(); date.setHours(0, 0, 0, 0); return Math.floor(date.getTime() / 1000); }
 
 export default function SecurityPage() {
+  const language = useSettingsStore((state) => state.language);
+  const t = (text: string) => translateSettings(text, language);
   const [params, setParams] = useSearchParams();
   const { details, now, loading, failed, refresh, applyDecision } = useApprovalQueue();
   const aiLocked = useAppStore((state) => state.aiLocked);
@@ -64,7 +69,14 @@ export default function SecurityPage() {
         if (getErrorCode(error) === "NOT_FOUND") return null;
         throw error;
       });
-      setPolicy({ ...DEFAULT_POLICY, ...parseJson<Partial<GatePolicy>>(policyValue, {}) });
+      // 旧 JSON 也含受保护的生产偏好。仅提取普通字段，避免整份回写覆盖审批或其他扩展项。
+      const saved: Partial<GatePolicy> = policyValue === null ? {} : JSON.parse(policyValue);
+      if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("Invalid gate policy");
+      setPolicy({
+        testingAutofix: saved.testingAutofix ?? DEFAULT_POLICY.testingAutofix,
+        nightMode: saved.nightMode ?? DEFAULT_POLICY.nightMode,
+        zeroPresenceLock: saved.zeroPresenceLock ?? DEFAULT_POLICY.zeroPresenceLock,
+      });
       setPolicyReady(true);
       setPolicyError(false);
     } catch { setPolicyError(true); }
@@ -121,6 +133,7 @@ export default function SecurityPage() {
     void refresh();
     void loadServers();
     if (policyError) void loadPolicy();
+    if (tab === "policies") void useApprovalPolicyStore.getState().refresh();
     if (tab === "blacklist" || rulesError) void loadRules();
   };
 
@@ -344,6 +357,14 @@ const columns: ColumnsType<AiApproval> = [
       {tab === "policies" && <section className="security-scroll">
         <div className="security-panel">
           <div className="security-section-title">
+            <div><ShieldCheck size={16} aria-hidden /><div><h2>{t("审批策略")}</h2>
+              <p>{t("与设置中的“安全与控制”同步。每次更改都需要在本机通过系统身份验证。")}</p>
+            </div></div>
+          </div>
+          <div className="mt-3"><ApprovalPolicySettings /></div>
+        </div>
+        <div className="security-panel mt-3">
+          <div className="security-section-title">
             <div><ShieldCheck size={16} aria-hidden /><div><h2>分级放行规则体系</h2>
               <p>下方为本机策略偏好。运行时使用全局 AI 操作锁、服务器 AI 策略和后端动作规则。</p>
             </div></div>
@@ -354,7 +375,6 @@ const columns: ColumnsType<AiApproval> = [
           {policyError ? <Alert className="mt-3" type="error" showIcon message="策略偏好读取失败，请刷新重试。" /> : !policyReady
             ? <div className="security-empty"><Spin /></div>
             : <div className="security-policy-list">
-              <PolicyRow title="生产集群双人审批" description="记录生产环境双人复核的偏好。" checked={policy.productionDoubleApproval} onChange={(checked) => setPolicy((value) => ({ ...value, productionDoubleApproval: checked }))} />
               <PolicyRow title="测试集群低风险自愈" description="记录测试环境低风险自愈的偏好。" checked={policy.testingAutofix} onChange={(checked) => setPolicy((value) => ({ ...value, testingAutofix: checked }))} />
               <PolicyRow title="夜间强化防护" description="记录 22:00 至 08:00 的防护偏好。" checked={policy.nightMode} onChange={(checked) => setPolicy((value) => ({ ...value, nightMode: checked }))} />
               <PolicyRow title="无人值守保护" description="记录失焦、最小化或锁屏时的保护偏好。" checked={policy.zeroPresenceLock} onChange={(checked) => setPolicy((value) => ({ ...value, zeroPresenceLock: checked }))} />

@@ -8,5 +8,6 @@
 export { useAppStore, SKINS, UNLOCK_DURATIONS } from "./app";
 export type { SkinId, SkinDef, ThemeMode, UnlockDuration } from "./app";
 export { useSettingsStore } from "./settings";
+export { useApprovalPolicyStore } from "./approval-policy";
 export { useSshSessionStore } from "./ssh";
 export { useSftpTransferStore } from "./sftp-transfers";

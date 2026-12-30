@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 pub(crate) mod approval_policy;
+#[allow(dead_code)]
+pub(crate) mod approval_ticket;
 pub mod database_driver;
 pub mod device_channel;
 pub mod server_form;

@@ -40,11 +40,11 @@ pub(in crate::database) fn capture(tx: &Transaction<'_>) -> Result<LocalPolicy, 
          );
          INSERT INTO temp.restore_policy_audit
          SELECT task_id,event_type,server_alias,command,user,result,created_at,approval_id
-         FROM main.audit_logs WHERE event_type IN ('approval_policy_change','approval_policy_restore')
+         FROM main.audit_logs WHERE event_type IN ('approval_policy_change','approval_policy_restore','approval_ticket')
          ORDER BY id;
          INSERT INTO temp.restore_policy_audit
          SELECT task_id,event_type,server_alias,command,user,result,created_at,approval_id
-         FROM backup_db.audit_logs WHERE event_type IN ('approval_policy_change','approval_policy_restore')
+         FROM backup_db.audit_logs WHERE event_type IN ('approval_policy_change','approval_policy_restore','approval_ticket')
          EXCEPT SELECT * FROM temp.restore_policy_audit;",
     )?;
     Ok(LocalPolicy {
@@ -52,6 +52,47 @@ pub(in crate::database) fn capture(tx: &Transaction<'_>) -> Result<LocalPolicy, 
         production: gate.production_double_approval,
         revision: rows.revision.unwrap_or_else(|| "0".into()),
     })
+}
+
+fn verify_restored_tickets(tx: &Transaction<'_>) -> Result<(), AppError> {
+    // 整库复制时外键暂时关闭。即使源、目标完全一致，也不能接收快照中已有的孤立投票。
+    let orphan: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check('ai_approval_votes', 'main'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if orphan {
+        return Err(AppError::Custom("恢复时审批投票外键校验失败".into()));
+    }
+
+    // 按列名比较双向差集，防止静默漏行、额外行和等量替换。唯一允许的变化是未终结票失效。
+    let mismatch: bool = tx.query_row(
+        "WITH expected_tickets AS (
+            SELECT ticket_id,request_id,requester,action_sha256,server_id,asset_instance_id,
+                   target_sha256,policy_revision,required_votes,requested_at,expires_at,
+                   CASE WHEN status IN ('pending','approved') THEN 'invalidated' ELSE status END,
+                   claimed_at
+            FROM backup_db.ai_approval_tickets
+         ), actual_tickets AS (
+            SELECT ticket_id,request_id,requester,action_sha256,server_id,asset_instance_id,
+                   target_sha256,policy_revision,required_votes,requested_at,expires_at,status,claimed_at
+            FROM main.ai_approval_tickets
+         ), expected_votes AS (
+            SELECT ticket_id,subject,decision,decided_at FROM backup_db.ai_approval_votes
+         ), actual_votes AS (
+            SELECT ticket_id,subject,decision,decided_at FROM main.ai_approval_votes
+         )
+         SELECT EXISTS(SELECT * FROM expected_tickets EXCEPT SELECT * FROM actual_tickets)
+             OR EXISTS(SELECT * FROM actual_tickets EXCEPT SELECT * FROM expected_tickets)
+             OR EXISTS(SELECT * FROM expected_votes EXCEPT SELECT * FROM actual_votes)
+             OR EXISTS(SELECT * FROM actual_votes EXCEPT SELECT * FROM expected_votes)",
+        [],
+        |row| row.get(0),
+    )?;
+    if mismatch {
+        return Err(AppError::Custom("恢复时审批票或投票与快照不一致".into()));
+    }
+    Ok(())
 }
 
 pub(in crate::database) fn finish(
@@ -68,6 +109,12 @@ pub(in crate::database) fn finish(
         None
     };
     let revision = Uuid::new_v4().to_string();
+    // 备份中的票只作历史留存，不能把恢复前已消费的授权恢复为可用。
+    tx.execute(
+        "UPDATE main.ai_approval_tickets SET status='invalidated'
+         WHERE status IN ('pending','approved')",
+        [],
+    )?;
     for (key, value) in [
         (APPROVAL_MODE_KEY, local.mode.as_deref()),
         (GATE_POLICY_KEY, merged_gate.as_deref()),
@@ -109,7 +156,7 @@ pub(in crate::database) fn finish(
         "SELECT EXISTS(
             SELECT * FROM temp.restore_policy_audit
             EXCEPT SELECT task_id,event_type,server_alias,command,user,result,created_at,approval_id
-            FROM main.audit_logs WHERE event_type IN ('approval_policy_change','approval_policy_restore')
+            FROM main.audit_logs WHERE event_type IN ('approval_policy_change','approval_policy_restore','approval_ticket')
          ) OR EXISTS(
             SELECT b.task_id FROM main.audit_logs b JOIN temp.restore_policy_audit a ON b.task_id=a.task_id
             GROUP BY b.task_id HAVING count(*)<>1
@@ -125,6 +172,7 @@ pub(in crate::database) fn finish(
     {
         return Err(AppError::Custom("恢复时审批策略或审计关联校验失败".into()));
     }
+    verify_restored_tickets(tx)?;
     tx.execute_batch("DROP TABLE temp.restore_policy_audit;")?;
     Ok(())
 }

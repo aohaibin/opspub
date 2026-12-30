@@ -4,7 +4,7 @@ use super::server_identity::{is_asset_instance_id, new_asset_instance_id};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 31;
+pub const SCHEMA_VERSION: i32 = 32;
 
 const MCP_ASSET_SCOPE_SCHEMA: &str = "
     CREATE TABLE mcp_asset_identities (
@@ -101,6 +101,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             28 => migrate_v28_to_v29(conn)?,
             29 => migrate_v29_to_v30(conn)?,
             30 => migrate_v30_to_v31(conn)?,
+            31 => migrate_v31_to_v32(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -109,6 +110,49 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
     }
 
     log::info!("数据库迁移完成, 当前版本: {}", version);
+    Ok(())
+}
+
+// 新票不写入 ai_approvals，旧的整数 ID 领取路径始终不可见。
+fn migrate_v31_to_v32(conn: &Connection) -> Result<(), AppError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if get_version(&tx)? != 31 {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ai_approval_tickets (
+            ticket_id TEXT PRIMARY KEY NOT NULL,
+            request_id TEXT NOT NULL UNIQUE,
+            requester TEXT NOT NULL,
+            action_sha256 BLOB NOT NULL CHECK(length(action_sha256)=32),
+            server_id INTEGER NOT NULL,
+            asset_instance_id TEXT NOT NULL,
+            target_sha256 BLOB NOT NULL CHECK(length(target_sha256)=32),
+            policy_revision TEXT NOT NULL,
+            required_votes INTEGER NOT NULL CHECK(required_votes IN (1,2)),
+            requested_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL CHECK(expires_at=requested_at+300),
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending','approved','rejected','expired','claimed','invalidated')),
+            claimed_at INTEGER,
+            CHECK((status='claimed')=(claimed_at IS NOT NULL))
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS ai_approval_votes (
+            ticket_id TEXT NOT NULL REFERENCES ai_approval_tickets(ticket_id),
+            subject TEXT NOT NULL,
+            decision TEXT NOT NULL CHECK(decision IN ('approve','reject')),
+            decided_at INTEGER NOT NULL,
+            PRIMARY KEY(ticket_id,subject)
+         ) STRICT;
+         CREATE TRIGGER IF NOT EXISTS ai_ticket_immutable
+         BEFORE UPDATE OF ticket_id,request_id,requester,action_sha256,server_id,
+             asset_instance_id,target_sha256,policy_revision,required_votes,requested_at,expires_at
+         ON ai_approval_tickets BEGIN SELECT RAISE(ABORT,'immutable approval ticket'); END;
+         CREATE TRIGGER IF NOT EXISTS ai_vote_immutable BEFORE UPDATE ON ai_approval_votes
+         BEGIN SELECT RAISE(ABORT,'immutable approval vote'); END;",
+    )?;
+    set_version(&tx, 32)?;
+    tx.commit()?;
     Ok(())
 }
 

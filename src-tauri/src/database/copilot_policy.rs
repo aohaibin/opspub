@@ -4,6 +4,10 @@ use super::Database;
 use crate::error::AppError;
 use crate::models::{AiApproval, AiLockState, McpApprovalBinding};
 
+// P4a-1 只提供存储事务，尚无生产身份来源和调用入口。
+#[allow(dead_code)]
+mod tickets;
+
 const LOCK_KEY: &str = "ai_unlock_until";
 const AI_APPROVAL_TIMEOUT_SECONDS: i64 = 300;
 

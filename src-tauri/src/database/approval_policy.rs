@@ -24,7 +24,7 @@ pub(crate) struct PolicyUpdate {
     pub summary: String,
 }
 
-fn read_rows(conn: &Connection) -> Result<ApprovalRows, AppError> {
+pub(super) fn read_rows(conn: &Connection) -> Result<ApprovalRows, AppError> {
     Ok(conn.query_row(
         "SELECT (SELECT value FROM app_config WHERE key=?1 AND deleted_at IS NULL),
                 (SELECT value FROM app_config WHERE key=?2 AND deleted_at IS NULL),

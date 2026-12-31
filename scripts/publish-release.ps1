@@ -140,6 +140,12 @@ try {
   $updatePath = Join-Path $backupRoot 'update.json'
   Write-Utf8NoBom -Path $updatePath -Content (($update | ConvertTo-Json -Depth 8) + "`n")
 
+  # Validate the new assets and page templates before replacing the current downloads.
+  $siteSync = Join-Path $PSScriptRoot 'sync-website-release.mjs'
+  $siteArgs = @('--site', $websiteRoot, '--tag', $Tag, '--assets', $releaseDirectory)
+  & node $siteSync @siteArgs --preflight $updatePath
+  if ($LASTEXITCODE -ne 0) { throw 'Website preflight failed. Current website files were not replaced.' }
+
   $websiteAssetNames = @{
     Windows = 'OpsPub-updater-windows-x86_64.nsis.zip'
     Arm = 'OpsPub-updater-darwin-aarch64.app.tar.gz'
@@ -169,14 +175,6 @@ try {
   Get-ChildItem -LiteralPath $websiteDownload -File |
     Where-Object { $_.Name -match '(?i)^opspub(?:[ _-].*)?\.(exe|dmg|deb|appimage|zip|sig|gz)$' -and $_.Name -notin $latestNames } |
     Remove-Item -Force
-  $manifest = [ordered]@{
-    version = $version
-    tag = $Tag
-    publishedAt = $publishedAt
-    notes = $notes
-    files = @($websitePackages | ForEach-Object { $_.Name })
-  }
-  Write-Utf8NoBom -Path (Join-Path $websiteDownload 'version.json') -Content (($manifest | ConvertTo-Json -Depth 5) + "`n")
 
   $websiteBaseUrl = 'https://www.opspub.com/download'
   $websiteUpdate = [ordered]@{
@@ -204,15 +202,11 @@ try {
   }
   Write-Utf8NoBom -Path (Join-Path $websiteDownload 'update.json') -Content (($websiteUpdate | ConvertTo-Json -Depth 8) + "`n")
 
-  $websiteFiles = @(
-    'download/OpsPub-Setup.exe',
-    'download/OpsPub-aarch64.dmg',
-    'download/OpsPub-x64.dmg',
-    'download/OpsPub-amd64.deb',
-    'download/OpsPub-x86_64.AppImage',
-    'download/version.json',
-    'download/update.json'
-  )
+  # Keep the previous manifest until the renderer has captured its release history.
+  & node $siteSync @siteArgs
+  if ($LASTEXITCODE -ne 0) { throw 'Website release generation failed. Gitee was not pushed.' }
+  & node $siteSync @siteArgs --check
+  if ($LASTEXITCODE -ne 0) { throw 'Website release verification failed. Gitee was not pushed.' }
   Invoke-Git -Repository $backupRoot -Arguments @('add', '--', "releases/$Tag", 'update.json')
   $staged = @(& git -C $backupRoot diff --cached --name-only)
   if ($LASTEXITCODE -ne 0) { throw 'Could not inspect staged Gitee release files.' }
@@ -233,7 +227,7 @@ try {
   Write-Host "Published $Tag to Gitee backup repository."
   Write-Host "Latest website packages copied to $websiteDownload."
   Write-Host 'The website links use stable filenames, so only this release is exposed there.'
-  Write-Host "Website files staged for a separate website commit: $($websiteFiles -join ', ')"
+  Write-Host 'Local website verified, not staged or deployed. Sync the seven HTML pages, assets/js/main.js and download/ together.'
 }
 finally {
   if ($temporaryDownload -and (Test-Path -LiteralPath $temporaryDownload)) {

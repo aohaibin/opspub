@@ -139,6 +139,14 @@ jobs:
         with:
           node-version: 22
 
+      - name: Verify database compatibility before packaging
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          node --test scripts/check-release-schema.test.mjs
+          node scripts/check-release-schema.mjs "$RELEASE_TAG"
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:

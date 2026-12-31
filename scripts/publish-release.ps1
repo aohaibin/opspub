@@ -38,7 +38,7 @@ function Get-ReleaseSummary {
   if ($NotesFile) { $generatorArguments += @('--notes-file', (Resolve-Path -LiteralPath $NotesFile).Path) }
   $previousEncoding = [Console]::OutputEncoding
   try {
-    # Windows PowerShell 也按 UTF-8 解码 Node 输出，避免中文摘要在发布时变成乱码。
+    # Decode the Node output as UTF-8 even under Windows PowerShell 5.1.
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     $json = @(& node @generatorArguments)
     if ($LASTEXITCODE -ne 0) { throw 'Could not generate complete release notes from version history.' }
@@ -49,9 +49,16 @@ function Get-ReleaseSummary {
 }
 
 try {
-  # 先完整汇总版本区间；历史不全等情况在复制安装包或推送前失败。
+  # Validate the actual tag before touching the backup or website.
+  & node (Join-Path $PSScriptRoot 'check-release-schema.mjs') $Tag
+  if ($LASTEXITCODE -ne 0) { throw 'Release database compatibility check failed.' }
   $releaseSummary = Get-ReleaseSummary -RepositoryPath $sourceRoot -ReleaseTag $Tag -NotesFile $ReleaseNotesFile
   $notes = $releaseSummary.notes
+  if ($releaseSummary.version -ne $version -or [string]::IsNullOrWhiteSpace($notes)) {
+    throw 'Missing release notes or incorrect release version.'
+  }
+  $publishedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+  if ([string]::IsNullOrWhiteSpace($publishedAt)) { throw 'Missing publication time.' }
   Write-Host "Release notes generated from $($releaseSummary.range) ($($releaseSummary.commitCount) commits)."
   if (-not $packageRoot) {
     $temporaryDownload = Join-Path ([System.IO.Path]::GetTempPath()) ("opspub-$Tag-" + [guid]::NewGuid().ToString('N'))
@@ -119,8 +126,6 @@ try {
 
   $assetBaseUrl = "https://gitee.com/aohai/opspub/raw/master/releases/$Tag"
   $encodedInstaller = [System.Uri]::EscapeDataString($windowsUpdater[0].Name)
-  # 官网、备份源与版本清单共用一次发布时间，不使用提交时间，也不各自产生不同时间。
-  $publishedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
   $update = [ordered]@{
     version = $version
     notes = $notes

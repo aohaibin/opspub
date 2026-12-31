@@ -68,13 +68,13 @@ fn verify_restored_tickets(tx: &Transaction<'_>) -> Result<(), AppError> {
     // 按列名比较双向差集，防止静默漏行、额外行和等量替换。唯一允许的变化是未终结票失效。
     let mismatch: bool = tx.query_row(
         "WITH expected_tickets AS (
-            SELECT ticket_id,request_id,requester,action_sha256,server_id,asset_instance_id,
+            SELECT ticket_id,request_id,source_type,requester,action_sha256,server_id,asset_instance_id,
                    target_sha256,policy_revision,required_votes,requested_at,expires_at,
                    CASE WHEN status IN ('pending','approved') THEN 'invalidated' ELSE status END,
                    claimed_at
             FROM backup_db.ai_approval_tickets
          ), actual_tickets AS (
-            SELECT ticket_id,request_id,requester,action_sha256,server_id,asset_instance_id,
+            SELECT ticket_id,request_id,source_type,requester,action_sha256,server_id,asset_instance_id,
                    target_sha256,policy_revision,required_votes,requested_at,expires_at,status,claimed_at
             FROM main.ai_approval_tickets
          ), expected_votes AS (

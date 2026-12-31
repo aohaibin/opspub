@@ -1,11 +1,15 @@
 use super::*;
 use crate::database::schema;
-use crate::models::approval_ticket::ActionDigest;
+use crate::models::approval_ticket::{ActionDigest, Applicant, ServiceId};
 use std::sync::{Arc, Barrier};
 use tempfile::TempDir;
 
 fn person() -> Subject {
     Subject::synthetic(Uuid::new_v4())
+}
+
+fn service() -> ServiceId {
+    ServiceId::synthetic(Uuid::new_v4())
 }
 
 fn open(dir: &TempDir) -> Result<Database, AppError> {
@@ -22,6 +26,7 @@ fn fixture(quorum: Quorum) -> Result<(TempDir, Database, TicketRequest), AppErro
     let db = open(&dir)?;
     db.set_ai_lock_until(Some(-1))?;
     let asset_instance_id = Uuid::new_v4().to_string();
+    let service_id = service();
     db.conn.lock().expect("fixture").execute(
         "INSERT INTO servers(alias,hostname,ai_policy,os_type,asset_instance_id)
          VALUES('test','fixture.invalid','approval','linux',?1)",
@@ -32,7 +37,7 @@ fn fixture(quorum: Quorum) -> Result<(TempDir, Database, TicketRequest), AppErro
         db,
         TicketRequest {
             request_id: Uuid::new_v4(),
-            requester: person(),
+            requester: Applicant::BackendAiService(service_id),
             action: ActionDigest::new("fixture", b"private-input").expect("action"),
             server_id: 1,
             asset_instance_id,
@@ -57,6 +62,14 @@ fn counts(db: &Database) -> Result<(String, i64, i64), AppError> {
     )?)
 }
 
+fn ticket_source(db: &Database) -> Result<String, AppError> {
+    Ok(db.conn.lock().expect("fixture").query_row(
+        "SELECT source_type FROM ai_approval_tickets",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 #[test]
 fn single_is_durable_and_invisible_to_legacy_claim() -> Result<(), AppError> {
     let (dir, db, req) = fixture(Quorum::Single)?;
@@ -66,17 +79,40 @@ fn single_is_durable_and_invisible_to_legacy_claim() -> Result<(), AppError> {
     assert!(db.list_ai_approvals()?.is_empty());
     assert!(db.claim_ticket(id, &req, req.requester).is_err());
     assert!(db
-        .vote_ticket(id, &req, req.requester, Decision::Approve)
+        .claim_ticket(id, &req, Applicant::BackendAiService(service()))
         .is_err());
-    db.vote_ticket(id, &req, person(), Decision::Approve)?;
+    let voter = person();
+    db.vote_ticket(id, &req, voter, Decision::Approve)?;
     drop(db);
     let db = open(&dir)?;
     assert!(db.take_ai_approval(1).is_err());
-    assert!(db.claim_ticket(id, &req, person()).is_err());
+    assert!(db
+        .claim_ticket(id, &req, Applicant::Person(person()))
+        .is_err());
     db.claim_ticket(id, &req, req.requester)?;
     assert!(db.claim_ticket(id, &req, req.requester).is_err());
     assert!(db.issue_ticket(&req).is_err());
     assert_eq!(counts(&db)?, ("claimed".into(), 1, 3));
+    assert_eq!(ticket_source(&db)?, "backend_ai");
+    let audit: String = db.conn.lock().expect("fixture").query_row(
+        "SELECT command FROM audit_logs WHERE event_type='approval_ticket' ORDER BY id LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(audit.contains("source=backend_ai"));
+    let actors: Vec<String> = db
+        .conn
+        .lock()
+        .expect("fixture")
+        .prepare(
+            "SELECT user FROM audit_logs WHERE event_type='approval_ticket' ORDER BY id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(actors.len(), 3);
+    assert_eq!(actors[0], req.requester.audit_id());
+    assert_eq!(actors[1], Applicant::Person(voter).audit_id());
+    assert_eq!(actors[2], req.requester.audit_id());
     let leaked: bool = db.conn.lock().expect("fixture").query_row(
         "SELECT EXISTS(SELECT 1 FROM audit_logs WHERE command LIKE '%private-input%')",
         [],
@@ -150,7 +186,11 @@ fn request_action_target_policy_and_actor_cannot_be_substituted() -> Result<(), 
             ..req.clone()
         },
         TicketRequest {
-            requester: person(),
+            requester: Applicant::BackendAiService(service()),
+            ..req.clone()
+        },
+        TicketRequest {
+            requester: Applicant::Person(person()),
             ..req.clone()
         },
         TicketRequest {
@@ -206,6 +246,51 @@ fn request_action_target_policy_and_actor_cannot_be_substituted() -> Result<(), 
 }
 
 #[test]
+fn human_and_backend_sources_are_bound_and_human_applicant_cannot_self_review(
+) -> Result<(), AppError> {
+    let (_dir, db, base) = fixture(Quorum::Single)?;
+    let shared_id = Uuid::new_v4();
+    let human = Subject::synthetic(shared_id);
+    let service = ServiceId::synthetic(shared_id);
+    let human_req = TicketRequest {
+        requester: Applicant::Person(human),
+        ..base.clone()
+    };
+    let id = db.issue_ticket(&human_req)?;
+    assert_eq!(ticket_source(&db)?, "human");
+    assert!(db
+        .vote_ticket(id, &human_req, human, Decision::Approve)
+        .is_err());
+
+    let service_req = TicketRequest {
+        requester: Applicant::BackendAiService(service),
+        request_id: Uuid::new_v4(),
+        ..base
+    };
+    assert!(db
+        .vote_ticket(id, &service_req, person(), Decision::Approve)
+        .is_err());
+    let voter = person();
+    db.vote_ticket(id, &human_req, voter, Decision::Approve)?;
+    assert!(db
+        .claim_ticket(id, &human_req, Applicant::BackendAiService(service))
+        .is_err());
+    db.claim_ticket(id, &human_req, Applicant::Person(human))?;
+
+    let service_ticket = db.issue_ticket(&service_req)?;
+    db.vote_ticket(service_ticket, &service_req, voter, Decision::Approve)?;
+    assert!(db
+        .claim_ticket(service_ticket, &service_req, Applicant::Person(human))
+        .is_err());
+    db.claim_ticket(
+        service_ticket,
+        &service_req,
+        Applicant::BackendAiService(service),
+    )?;
+    Ok(())
+}
+
+#[test]
 fn expiration_is_exclusive_even_after_quorum() -> Result<(), AppError> {
     for approved in [false, true] {
         let (_dir, db, req) = fixture(Quorum::Single)?;
@@ -220,7 +305,7 @@ fn expiration_is_exclusive_even_after_quorum() -> Result<(), AppError> {
             db.vote_ticket(id, &req, person(), Decision::Approve)?;
             (req.requester, Operation::Claim)
         } else {
-            (person(), Operation::Vote(Decision::Approve))
+            (Applicant::Person(person()), Operation::Vote(Decision::Approve))
         };
         assert!(db
             .transition_ticket(id, &req, actor, op, || now() + 300)
@@ -282,7 +367,7 @@ fn v31_upgrade_is_repeatable_and_old_snapshot_keeps_legacy_rows() -> Result<(), 
     {
         let conn = db.conn.lock().expect("fixture");
         schema::migrate(&conn)?;
-        assert_eq!(schema::get_version(&conn)?, 32);
+        assert_eq!(schema::get_version(&conn)?, 33);
     }
     assert_eq!(counts(&db)?, ("absent".into(), 0, 0));
     let id = db.issue_ticket(&req)?;
@@ -297,6 +382,123 @@ fn v31_upgrade_is_repeatable_and_old_snapshot_keeps_legacy_rows() -> Result<(), 
         .vote_ticket(id, &req, person(), Decision::Approve)
         .is_err());
     assert_eq!(counts(&db)?, ("absent".into(), 0, 1));
+    Ok(())
+}
+
+#[test]
+fn v32_ticket_rows_backfill_human_source_and_restore_without_replay() -> Result<(), AppError> {
+    let (dir, db, base) = fixture(Quorum::Single)?;
+    let legacy_person = person();
+    let req = TicketRequest {
+        requester: Applicant::Person(legacy_person),
+        ..base
+    };
+    let id = db.issue_ticket(&req)?;
+
+    // 构造一个真实 v32 形状的合成快照，验证 v32 旧票升级时只补来源字段。
+    sql(
+        &db,
+        "PRAGMA foreign_keys=OFF;
+         CREATE TEMP TABLE old_ticket_rows AS SELECT * FROM ai_approval_tickets;
+         CREATE TEMP TABLE old_vote_rows AS SELECT * FROM ai_approval_votes;
+         DROP TRIGGER ai_ticket_immutable;
+         DROP TRIGGER ai_vote_immutable;
+         DROP TABLE ai_approval_votes;
+         DROP TABLE ai_approval_tickets;
+         CREATE TABLE ai_approval_tickets (
+             ticket_id TEXT PRIMARY KEY NOT NULL,
+             request_id TEXT NOT NULL UNIQUE,
+             requester TEXT NOT NULL,
+             action_sha256 BLOB NOT NULL CHECK(length(action_sha256)=32),
+             server_id INTEGER NOT NULL,
+             asset_instance_id TEXT NOT NULL,
+             target_sha256 BLOB NOT NULL CHECK(length(target_sha256)=32),
+             policy_revision TEXT NOT NULL,
+             required_votes INTEGER NOT NULL CHECK(required_votes IN (1,2)),
+             requested_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL CHECK(expires_at=requested_at+300),
+             status TEXT NOT NULL DEFAULT 'pending'
+                 CHECK(status IN ('pending','approved','rejected','expired','claimed','invalidated')),
+             claimed_at INTEGER,
+             CHECK((status='claimed')=(claimed_at IS NOT NULL)
+             )
+         ) STRICT;
+         CREATE TABLE ai_approval_votes (
+             ticket_id TEXT NOT NULL REFERENCES ai_approval_tickets(ticket_id),
+             subject TEXT NOT NULL,
+             decision TEXT NOT NULL CHECK(decision IN ('approve','reject')),
+             decided_at INTEGER NOT NULL,
+             PRIMARY KEY(ticket_id,subject)
+         ) STRICT;
+         CREATE TRIGGER ai_ticket_immutable
+         BEFORE UPDATE OF ticket_id,request_id,requester,action_sha256,server_id,
+             asset_instance_id,target_sha256,policy_revision,required_votes,requested_at,expires_at
+         ON ai_approval_tickets BEGIN SELECT RAISE(ABORT,'immutable approval ticket'); END;
+         CREATE TRIGGER ai_vote_immutable BEFORE UPDATE ON ai_approval_votes
+         BEGIN SELECT RAISE(ABORT,'immutable approval vote'); END;
+         INSERT INTO ai_approval_tickets
+           SELECT ticket_id,request_id,requester,action_sha256,server_id,asset_instance_id,
+                  target_sha256,policy_revision,required_votes,requested_at,expires_at,status,claimed_at
+           FROM old_ticket_rows;
+         INSERT INTO ai_approval_votes SELECT * FROM old_vote_rows;
+         DROP TABLE old_ticket_rows;
+         DROP TABLE old_vote_rows;
+         PRAGMA user_version=32;
+         PRAGMA foreign_keys=ON;",
+    )?;
+    let old_v32 = db.export_snapshot()?;
+
+    let rollback_path = dir.path().join("migration-rollback-v32.db");
+    std::fs::write(&rollback_path, &old_v32)?;
+    let rollback = rusqlite::Connection::open(&rollback_path)?;
+    rollback.execute_batch(
+        "ALTER TABLE ai_approval_tickets ADD COLUMN source_type TEXT NOT NULL DEFAULT 'human';
+         PRAGMA user_version=32;",
+    )?;
+    assert!(schema::migrate(&rollback).is_err());
+    assert_eq!(schema::get_version(&rollback)?, 32);
+    let has_source: bool = rollback.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_approval_tickets') WHERE name='source_type')",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(has_source);
+    assert_eq!(rollback.query_row::<i64, _, _>(
+        "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='ai_ticket_immutable'",
+        [],
+        |r| r.get(0),
+    )?, 1);
+    assert_eq!(rollback.query_row::<i64, _, _>(
+        "SELECT count(*) FROM ai_approval_tickets",
+        [],
+        |r| r.get(0),
+    )?, 1);
+    drop(rollback);
+
+    let legacy_path = dir.path().join("legacy-v32.db");
+    std::fs::write(&legacy_path, &old_v32)?;
+    let migrated = Database::init(legacy_path.to_str().expect("legacy path"))?;
+    assert_eq!(ticket_source(&migrated)?, "human");
+    assert!(migrated
+        .vote_ticket(id, &req, legacy_person, Decision::Approve)
+        .is_err());
+    let other_person = person();
+    migrated.vote_ticket(id, &req, other_person, Decision::Approve)?;
+    let migrated_status: String = migrated.conn.lock().expect("fixture").query_row(
+        "SELECT status FROM ai_approval_tickets",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(migrated_status, "approved");
+
+    let (_local_dir, local, _) = fixture(Quorum::Single)?;
+    local.restore_snapshot(&old_v32)?;
+    assert_eq!(ticket_source(&local)?, "human");
+    assert_eq!(counts(&local)?.0, "invalidated");
+    assert!(local
+        .vote_ticket(id, &req, person(), Decision::Approve)
+        .is_err());
+    assert!(local.claim_ticket(id, &req, req.requester).is_err());
     Ok(())
 }
 

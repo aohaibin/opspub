@@ -284,6 +284,8 @@ fn v30_upgrade_reopen_and_restore_preserve_legacy_rows_and_references() {
             "DROP TRIGGER mqtt_connection_insert;
          DROP TRIGGER mqtt_connection_update;
          DROP TABLE mqtt_connection_generations;
+         DROP TABLE ai_approval_votes;
+         DROP TABLE ai_approval_tickets;
          PRAGMA user_version = 30;
          INSERT INTO database_connections (id, name, server_id, engine, host, port, credentials_ref)
          VALUES (1, 'one', 0, 'MQTT', 'a.invalid', 8883, 'legacy-account'),

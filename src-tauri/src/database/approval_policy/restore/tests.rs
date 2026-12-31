@@ -53,6 +53,8 @@ fn old_snapshot_retains_explicit_false_and_local_mode() -> Result<(), AppError> 
         "DROP INDEX idx_audit_logs_approval_event;
         ALTER TABLE audit_logs DROP COLUMN approval_id;
         ALTER TABLE audit_logs DROP COLUMN event_type;
+        DROP TABLE ai_approval_votes;
+        DROP TABLE ai_approval_tickets;
         PRAGMA user_version=28;",
     )?;
     db.restore_snapshot(&old.export_snapshot()?)?;

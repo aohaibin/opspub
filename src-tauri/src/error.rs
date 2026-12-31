@@ -39,6 +39,9 @@ pub enum AppError {
     #[error("数据库错误: {0}")]
     Database(#[from] rusqlite::Error),
 
+    #[error("本机数据库版本为 {actual}，此版本最多支持 {supported}。请安装支持该数据库的新版本，不要删除或降级数据。")]
+    DatabaseTooNew { actual: i32, supported: i32 },
+
     #[error("JSON 解析错误: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -96,6 +99,7 @@ impl From<AppError> for CommandError {
         let code = match &err {
             AppError::Io(_) => "IO_ERROR",
             AppError::Database(_) => "DATABASE_ERROR",
+            AppError::DatabaseTooNew { .. } => "DATABASE_TOO_NEW",
             AppError::Json(_) => "JSON_ERROR",
             AppError::NotFound(_) => "NOT_FOUND",
             AppError::InvalidInput(_) => "INVALID_INPUT",

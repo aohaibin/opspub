@@ -7,7 +7,7 @@ use super::{lock_state, now, Database, AI_APPROVAL_TIMEOUT_SECONDS, LOCK_KEY};
 use crate::database::{approval_policy::read_rows, server_identity::is_asset_instance_id};
 use crate::error::AppError;
 use crate::models::approval_policy::{valid_revision, ApprovalMode, ApprovalPolicy, GatePolicy};
-use crate::models::approval_ticket::{Decision, Quorum, Subject, TicketRequest};
+use crate::models::approval_ticket::{Applicant, Decision, Quorum, Subject, TicketRequest};
 
 #[cfg(test)]
 mod tests;
@@ -65,17 +65,21 @@ fn audit(
     tx: &Connection,
     ticket: &str,
     req: &TicketRequest,
-    actor: Subject,
+    actor: Applicant,
     event: &str,
     at: i64,
 ) -> Result<(), AppError> {
     // 每次投票独立关联，整库恢复按事件去重；不把票号塞入旧的整数 approval_id。
     let id = Uuid::new_v4().to_string();
     let description = format!(
-        "ticket={ticket} request={} asset={} revision={} required={}",
-        req.request_id, req.asset_instance_id, req.policy_revision, req.quorum as i64
+        "ticket={ticket} request={} source={} asset={} revision={} required={}",
+        req.request_id,
+        req.requester.source_type(),
+        req.asset_instance_id,
+        req.policy_revision,
+        req.quorum as i64
     );
-    let subject = actor.id();
+    let subject = actor.audit_id();
     let fields = params![id, description, subject, event, at];
     one(tx.execute(
         "INSERT INTO audit_logs(task_id,event_type,server_alias,command,user,result,created_at)
@@ -114,13 +118,14 @@ fn state(
     tx.query_row(
         "SELECT status,requested_at,expires_at,
             (SELECT count(DISTINCT subject) FROM ai_approval_votes v
-             WHERE v.ticket_id=t.ticket_id AND decision='approve' AND subject<>t.requester
+             WHERE v.ticket_id=t.ticket_id AND decision='approve'
+               AND NOT (t.source_type='human' AND subject=t.requester)
                AND decided_at>=t.requested_at AND decided_at<t.expires_at),
             (SELECT count(*) FROM ai_approval_votes v WHERE v.ticket_id=t.ticket_id AND decision='reject')
-         FROM ai_approval_tickets t WHERE ticket_id=?1 AND request_id=?2 AND requester=?3
-            AND action_sha256=?4 AND server_id=?5 AND asset_instance_id=?6 AND target_sha256=?7
-            AND policy_revision=?8 AND required_votes=?9",
-        params![ticket,req.request_id.to_string(),req.requester.id(),req.action.bytes(),req.server_id,
+         FROM ai_approval_tickets t WHERE ticket_id=?1 AND request_id=?2 AND source_type=?3 AND requester=?4
+            AND action_sha256=?5 AND server_id=?6 AND asset_instance_id=?7 AND target_sha256=?8
+            AND policy_revision=?9 AND required_votes=?10",
+        params![ticket,req.request_id.to_string(),req.requester.source_type(),req.requester.id(),req.action.bytes(),req.server_id,
                 req.asset_instance_id,target,req.policy_revision,req.quorum as i64],
         |r| Ok(State{status:r.get(0)?,requested_at:r.get(1)?,expires_at:r.get(2)?,approvals:r.get(3)?,rejections:r.get(4)?}),
     ).optional()?.ok_or_else(denied)
@@ -143,10 +148,10 @@ impl Database {
         let id = Uuid::new_v4();
         let ticket = id.to_string();
         one(tx.execute(
-            "INSERT INTO ai_approval_tickets(ticket_id,request_id,requester,action_sha256,server_id,
+            "INSERT INTO ai_approval_tickets(ticket_id,request_id,source_type,requester,action_sha256,server_id,
              asset_instance_id,target_sha256,policy_revision,required_votes,requested_at,expires_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![ticket,req.request_id.to_string(),req.requester.id(),req.action.bytes(),req.server_id,
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![ticket,req.request_id.to_string(),req.requester.source_type(),req.requester.id(),req.action.bytes(),req.server_id,
                 req.asset_instance_id,&target[..],req.policy_revision,req.quorum as i64,at,at+AI_APPROVAL_TIMEOUT_SECONDS],
         )?)?;
         audit(&tx, &ticket, req, req.requester, "issued", at)?;
@@ -163,6 +168,7 @@ impl Database {
         Ok(id)
     }
 
+    /// 只有后端解析出的人员 Subject 能投票，服务来源没有投票分支。
     pub(crate) fn vote_ticket(
         &self,
         id: Uuid,
@@ -170,14 +176,21 @@ impl Database {
         actor: Subject,
         decision: Decision,
     ) -> Result<(), AppError> {
-        self.transition_ticket(id, req, actor, Operation::Vote(decision), now)
+        self.transition_ticket(
+            id,
+            req,
+            Applicant::Person(actor),
+            Operation::Vote(decision),
+            now,
+        )
     }
 
+    /// 领取者必须是申请票时绑定的原申请人员。
     pub(crate) fn claim_ticket(
         &self,
         id: Uuid,
         req: &TicketRequest,
-        actor: Subject,
+        actor: Applicant,
     ) -> Result<(), AppError> {
         self.transition_ticket(id, req, actor, Operation::Claim, now)
     }
@@ -186,7 +199,7 @@ impl Database {
         &self,
         id: Uuid,
         req: &TicketRequest,
-        actor: Subject,
+        actor: Applicant,
         op: Operation,
         clock: fn() -> i64,
     ) -> Result<(), AppError> {

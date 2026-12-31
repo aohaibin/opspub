@@ -971,6 +971,8 @@ mod tests {
                  ALTER TABLE audit_logs DROP COLUMN event_type;
                  ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
                  ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
+                 DROP TABLE ai_approval_votes;
+                 DROP TABLE ai_approval_tickets;
                  PRAGMA user_version=28;",
             ).expect("synthetic legacy schema");
             crate::database::schema::migrate(&conn).expect("upgrade legacy schema");
@@ -1005,6 +1007,8 @@ mod tests {
                      ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
                      INSERT INTO audit_logs (server_alias,command,task_id)
                      VALUES ('old','old-command','old-task');
+                     DROP TABLE ai_approval_votes;
+                     DROP TABLE ai_approval_tickets;
                      PRAGMA user_version=28;",
                 ).expect("partial historical audit schema");
                 if missing_finished_at {
@@ -1035,6 +1039,8 @@ mod tests {
              ALTER TABLE audit_logs ADD COLUMN task_id INTEGER;
              ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
              ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
+             DROP TABLE ai_approval_votes;
+             DROP TABLE ai_approval_tickets;
              PRAGMA user_version=28;",
         ).expect("incompatible historical column");
         let error = crate::database::schema::migrate(&conn).expect_err("incompatible schema");

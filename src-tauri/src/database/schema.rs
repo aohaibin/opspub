@@ -4,7 +4,7 @@ use super::server_identity::{is_asset_instance_id, new_asset_instance_id};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 32;
+pub const SCHEMA_VERSION: i32 = 33;
 
 const MCP_ASSET_SCOPE_SCHEMA: &str = "
     CREATE TABLE mcp_asset_identities (
@@ -57,17 +57,22 @@ pub fn set_version(conn: &Connection, version: i32) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 执行数据库迁移
-pub fn migrate(conn: &Connection) -> Result<(), AppError> {
-    let mut version = get_version(conn)?;
+pub(super) fn compatible_version(conn: &Connection) -> Result<i32, AppError> {
+    let version = get_version(conn)?;
 
     if version > SCHEMA_VERSION {
-        return Err(AppError::Custom(format!(
-            "数据库版本({})高于应用支持的版本({}), 请升级应用",
-            version, SCHEMA_VERSION
-        )));
+        return Err(AppError::DatabaseTooNew {
+            actual: version,
+            supported: SCHEMA_VERSION,
+        });
     }
 
+    Ok(version)
+}
+
+/// 执行数据库迁移（备份恢复也会直接调用，必须独立检查版本）。
+pub fn migrate(conn: &Connection) -> Result<(), AppError> {
+    let mut version = compatible_version(conn)?;
     while version < SCHEMA_VERSION {
         match version {
             0 => migrate_v0_to_v1(conn)?,
@@ -102,6 +107,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             29 => migrate_v29_to_v30(conn)?,
             30 => migrate_v30_to_v31(conn)?,
             31 => migrate_v31_to_v32(conn)?,
+            32 => migrate_v32_to_v33(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -110,6 +116,28 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
     }
 
     log::info!("数据库迁移完成, 当前版本: {}", version);
+    Ok(())
+}
+
+/// v32 -> v33：为审批票保存后端确认的来源类型。v32 没有来源字段，申请方字段明确代表人员，
+/// 因此旧票只能保守回填为人工申请，不能凭空授予后端服务身份。
+fn migrate_v32_to_v33(conn: &Connection) -> Result<(), AppError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if get_version(&tx)? != 32 {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "ALTER TABLE ai_approval_tickets
+             ADD COLUMN source_type TEXT NOT NULL DEFAULT 'human'
+             CHECK(source_type IN ('human','backend_ai'));
+         DROP TRIGGER IF EXISTS ai_ticket_immutable;
+         CREATE TRIGGER ai_ticket_immutable
+         BEFORE UPDATE OF ticket_id,request_id,requester,source_type,action_sha256,server_id,
+             asset_instance_id,target_sha256,policy_revision,required_votes,requested_at,expires_at
+         ON ai_approval_tickets BEGIN SELECT RAISE(ABORT,'immutable approval ticket'); END;",
+    )?;
+    set_version(&tx, 33)?;
+    tx.commit()?;
     Ok(())
 }
 

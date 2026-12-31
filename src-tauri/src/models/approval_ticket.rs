@@ -18,6 +18,49 @@ impl Subject {
     }
 }
 
+/// 后端服务身份。生产适配器接入前不提供外部构造路径。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServiceId(Uuid);
+
+impl ServiceId {
+    pub(crate) fn id(self) -> String {
+        self.0.to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic(id: Uuid) -> Self {
+        assert!(!id.is_nil());
+        Self(id)
+    }
+}
+
+/// 申请方同时携带身份类别和身份 ID，来源类型由此枚举派生。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Applicant {
+    Person(Subject),
+    BackendAiService(ServiceId),
+}
+
+impl Applicant {
+    pub(crate) fn source_type(self) -> &'static str {
+        match self {
+            Self::Person(_) => "human",
+            Self::BackendAiService(_) => "backend_ai",
+        }
+    }
+
+    pub(crate) fn id(self) -> String {
+        match self {
+            Self::Person(subject) => subject.id(),
+            Self::BackendAiService(service) => service.id(),
+        }
+    }
+
+    pub(crate) fn audit_id(self) -> String {
+        format!("{}:{}", self.source_type(), self.id())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Quorum {
     Single = 1,
@@ -33,7 +76,7 @@ pub(crate) enum Decision {
 #[derive(Clone)]
 pub(crate) struct TicketRequest {
     pub request_id: Uuid,
-    pub requester: Subject,
+    pub requester: Applicant,
     pub action: ActionDigest,
     pub server_id: i64,
     pub asset_instance_id: String,

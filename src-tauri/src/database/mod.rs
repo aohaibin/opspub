@@ -253,6 +253,8 @@ impl Database {
     /// 初始化数据库（创建或打开 + 自动迁移）
     pub fn init(db_path: &str) -> Result<Self, AppError> {
         let conn = Connection::open(db_path)?;
+        // 先拦截来自新版的数据库，避免旧客户端改写它的日志模式。
+        schema::compatible_version(&conn)?;
 
         // 启用 WAL 模式提升并发性能
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -1367,6 +1369,8 @@ mod backup_snapshot_tests {
                      ALTER TABLE ai_approvals DROP COLUMN finished_at;
                      ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
                      ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
+                     DROP TABLE ai_approval_votes;
+                     DROP TABLE ai_approval_tickets;
                      PRAGMA user_version=28;",
                 ).expect("partial v28 schema");
             }
@@ -1409,6 +1413,8 @@ mod backup_snapshot_tests {
                 &format!(
                     "ALTER TABLE mcp_operation_tasks DROP COLUMN audit_status;
                      ALTER TABLE mcp_operation_tasks DROP COLUMN execution_audit;
+                     DROP TABLE ai_approval_votes;
+                     DROP TABLE ai_approval_tickets;
                      PRAGMA user_version=29;
                      {outbox_row}"
                 ),
@@ -1467,6 +1473,8 @@ mod backup_snapshot_tests {
                 PRIMARY KEY (approval_id,event_type)
              );
              INSERT INTO mcp_execution_audits VALUES (1,'execution_finished');
+             DROP TABLE ai_approval_votes;
+             DROP TABLE ai_approval_tickets;
              PRAGMA user_version=29;",
         );
         let directory = tempfile::tempdir().expect("target directory");

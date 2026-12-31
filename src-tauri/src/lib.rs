@@ -8,6 +8,7 @@ mod models;
 // 从而不误报 dead_code，同时骨架仍参与编译检查、不会悄悄烂掉。
 pub mod remote;
 mod services;
+mod startup;
 pub mod shared;
 mod state;
 mod tray;
@@ -80,8 +81,8 @@ pub fn run() {
         // ─── 应用初始化 ─────────────────────────────
         .setup(|app| {
             // 初始化数据库（存放在应用数据目录）
-            let data_dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&data_dir)?;
+            let data_dir = app.path().app_data_dir().unwrap_or_else(|_| startup::fail(startup::DATA_DIR));
+            std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| startup::fail(startup::DATA_DIR));
 
             // 开发与生产使用同一 app_data_dir，但用不同文件名隔离数据
             // 避免开发环境污染生产环境的真实数据（DB / 同名锁文件等）
@@ -93,13 +94,14 @@ pub fn run() {
             let db_path = data_dir.join(db_filename);
             let db_path_str = db_path.to_string_lossy().to_string();
 
+            // setup 返回 Err 时框架会 panic，此时前端还无法展示错误。
             let db = database::Database::init(&db_path_str)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+                .unwrap_or_else(|e| startup::fail(&startup::database_message(&e)));
 
             let verifier = ai_profile::client::Verifier::new()
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+                .unwrap_or_else(|_| startup::fail("身份验证组件初始化失败，请检查本机环境后重试。"));
 
-            log::info!("数据库初始化完成: {}", db_path_str);
+            log::info!("数据库初始化完成");
 
             // 注册全局状态
             app.manage(AppState::new(db, verifier));
@@ -110,6 +112,11 @@ pub fn run() {
             app.manage(services::database_agent::desktop::DesktopHost::new(
                 &db_path.with_extension("agent-cleanup.pending"),
             ));
+
+            // 在启动后台任务前完成所有可能中止应用的初始化。
+            tray::setup_tray(app).unwrap_or_else(|_| startup::fail("系统托盘初始化失败，请重新启动应用。"));
+            services::app_logo::restore(app.handle());
+            log::info!("系统托盘初始化完成");
 
             match services::copilot::recover_mcp_tasks_on_startup(app.handle()) {
                 Ok(0) => {}
@@ -142,11 +149,6 @@ pub fn run() {
                 // MCP 端点异常不应阻止主界面启动，页面会显示可诊断的错误状态并允许重试。
                 log::warn!("MCP HTTP 端点启动失败: {}", error);
             }
-
-            // 初始化系统托盘
-            tray::setup_tray(app)?;
-            services::app_logo::restore(app.handle());
-            log::info!("系统托盘初始化完成");
 
             // 开发模式下给窗口标题加 [DEV] 后缀，避免与生产版本混淆
             #[cfg(debug_assertions)]
@@ -377,7 +379,7 @@ pub fn run() {
             commands::mcp::test_mcp_token,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building tauri application")
+        .unwrap_or_else(|_| startup::fail("桌面运行环境初始化失败，请检查应用安装和系统运行组件。"))
         .run(|app, event| {
             if matches!(
                 event,
